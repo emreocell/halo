@@ -10,11 +10,14 @@ result. The model comes from the public Hub, or from the merged SFT smoke model 
     modal run docs_over_priors/modal/run_eval.py --stage cua-references --cua-n 40   # CPU: CodeUpdateArena reference check
     modal run docs_over_priors/modal/run_eval.py --stage eval --n 16 --seeds "0"     # 1x H100
     modal run docs_over_priors/modal/run_eval.py --stage eval --model smoke-sft --out result.json
+    modal run docs_over_priors/modal/run_eval.py --stage eval --external code_update_arena --completions-out base.jsonl
+    modal volume get halo-dop-smoke eval_out/base.jsonl ./base.jsonl
 
 `--model` takes `base`, `smoke-sft` or any Hub id or Volume path.
 """
 
 import json
+import re
 import subprocess
 import sys
 import threading
@@ -191,6 +194,7 @@ def main(
     external: str = "",
     cua_n: int = 150,
     out: str = "",
+    completions_out: str = "",
 ) -> None:
     """`out` is a local path (outside the repository) that receives the full result JSON of an eval stage."""
     target = resolve_model(model)
@@ -219,6 +223,11 @@ def main(
         ]
         for name in external.split():
             arguments += ["--external", name]
+        if completions_out:
+            if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*", completions_out):
+                raise ValueError("--completions-out requires a filename under eval_out")
+            filename = completions_out.removesuffix(".jsonl") + ".jsonl"
+            arguments += ["--completions-out", f"{VOLUME_MOUNT}/eval_out/{filename}"]
         result = evaluate.remote(target, arguments, time.time())
         if out and result["result"] is not None:
             Path(out).write_text(json.dumps(result["result"], indent=2) + "\n", encoding="utf-8")

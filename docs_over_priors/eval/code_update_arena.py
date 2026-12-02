@@ -679,7 +679,13 @@ def summarize_references(rows: list[dict], checks: dict[str, ReferenceCheck]) ->
     }
 
 
-def run(options: Options, generate: Callable[[list[list[dict]], int, int], list[str]], workers: int) -> dict:
+def run(
+    options: Options,
+    generate: Callable[[list[list[dict]], int, int], list[str]],
+    workers: int,
+    *,
+    record: Callable[[dict], None] | None = None,
+) -> dict:
     """Score the documented and the undocumented condition on the items whose reference solution passes.
 
     `generate(prompts, seed, max_new_tokens)` returns one answer text per prompt. Raises ExternalEvalUnavailable when
@@ -708,6 +714,28 @@ def run(options: Options, generate: Callable[[list[list[dict]], int, int], list[
         with ThreadPoolExecutor(max_workers=workers) as executor:
             judged = list(executor.map(lambda pair: score_candidate(*pair), zip(scorable, texts, strict=True)))
         scores[condition] = {row["prog_syn_id"]: score for row, score in zip(scorable, judged, strict=True)}
+        if record is not None:
+            for row, text, score in zip(scorable, texts, judged, strict=True):
+                update = row["update"]
+                record(
+                    {
+                        "benchmark": "code_update_arena",
+                        "id": row["prog_syn_id"],
+                        "package": update["package"],
+                        "update_type": update["update_type"],
+                        "api_path": update["api_path"],
+                        "signature": update["signature"],
+                        "condition": condition,
+                        "status": score.status,
+                        "error": next(iter(score.detail.splitlines()), ""),
+                        "text": text,
+                        "code": extract_solution(text),
+                        "new_all": score.passed,
+                        "old_all": not score.upass if score.passed else None,
+                        "upass": score.upass,
+                        "reference_upass": checks[row["prog_syn_id"]].stale_fails,
+                    }
+                )
     result["conditions"] = {name: summarize_condition(condition_scores) for name, condition_scores in scores.items()}
     result["paired"] = summarize_pairs(scores)
     result["by_package"] = summarize_packages(scorable, checks, scores)

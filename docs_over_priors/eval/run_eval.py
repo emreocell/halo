@@ -443,11 +443,13 @@ def write_outputs(result: dict, rows: list[dict], path: Path, completions_path: 
                 handle.write(json.dumps(row, ensure_ascii=True) + "\n")
 
 
-def run_external(name: str, args: argparse.Namespace, generator: Generator) -> dict:
+def run_external(
+    name: str, args: argparse.Namespace, generator: Generator, record: Callable[[dict], None] | None = None
+) -> dict:
     """Run one external benchmark; an unavailable one is reported as skipped, never as passed."""
     module = EXTERNAL_EVALS[name]
     try:
-        return module.run(module.options_from_args(args), _text_generator(generator), args.workers)
+        return module.run(module.options_from_args(args), _text_generator(generator), args.workers, record=record)
     except code_update_arena.ExternalEvalUnavailable as error:
         _log(f"external eval {name} skipped: {error}")
         return {"status": "skipped", "reason": str(error)}
@@ -513,7 +515,7 @@ def main(argv: list[str] | None = None, *, load_generator=load_hf_generator, bui
     sys.stdout.flush()
     external = result["external"]
     for name in args.external:
-        external[name] = run_external(name, args, generator)
+        external[name] = run_external(name, args, generator, rows.append if args.completions_out else None)
         sys.stdout.write(f"{EXTERNAL_EVALS[name].format_summary(external[name])}\n")
     if external:
         result["generation"] = generator.describe()
