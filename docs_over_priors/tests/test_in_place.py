@@ -28,6 +28,7 @@ from docs_over_priors.catalog.in_place import IN_PLACE, IN_PLACE_TARGETS, MODULE
 from docs_over_priors.catalog.mutation import ApiView
 from docs_over_priors.catalog.prompts import SYSTEM_MESSAGE
 from docs_over_priors.catalog.scenarios import SCENARIOS
+from docs_over_priors.catalog.semantic_tweak import TWEAKS
 from docs_over_priors.catalog.shim import FACADE_PATCHES, UNPATCHED_SHIM, ShimEntry, render_in_place_shim
 from docs_over_priors.catalog.update_notice import RATIONALES
 from docs_over_priors.eval.run_eval import SLICES, summarize
@@ -98,6 +99,11 @@ def test_scenarios_and_rationales_cover_exactly_their_rosters():
     names = [scenario.entry_point for scenarios in SCENARIOS.values() for scenario in scenarios]
     assert len(names) == len(set(names))
     assert all(name.isidentifier() and name not in modules and name != "solve" for name in names)
+
+
+def test_every_target_has_several_scenarios_and_the_tweak_roster_is_wide():
+    assert all(len(SCENARIOS[name]) >= 2 for name in IN_PLACE_TARGETS)
+    assert len(set(TWEAKS) & set(IN_PLACE_TARGETS)) >= 4
 
 
 def test_rename_moves_the_real_function_and_removes_the_old_name():
@@ -362,6 +368,41 @@ def test_in_place_items_pass_every_conflict_gate(family, name, seed, split):
     assert not score_code(mutated.naive_solution, mutated.shim_source, mutated.tests).passed
     assert check_conflict(item).accepted
     assert control.shim_source == UNPATCHED_SHIM
+    assert check_control(item).accepted
+
+
+@pytest.mark.parametrize("name", sorted(set(TWEAKS) & set(IN_PLACE_TARGETS)))
+def test_every_in_place_semantic_tweak_changes_what_the_function_returns(name):
+    function = POOL_BY_NAME[name]
+    original = function.load()
+    tweaked = TWEAKS[name].behaviour(original)
+    required = len(function.required_params)
+    rng = random.Random(name)
+    cases = [function.case(rng)[:required] for _ in range(60)]
+    assert any(tweaked(*copy.deepcopy(args)) != original(*copy.deepcopy(args)) for args in cases)
+
+
+def first_accepted_tweak_item(name: str):
+    """The first in-place semantic_tweak item of `name` that survives generation and the conflict gate."""
+    for seed in range(1_000_007_100, 1_000_007_130):
+        try:
+            item = generate_item(
+                FAMILIES["semantic_tweak"], POOL_BY_NAME[name], seed, 2, split_pairs("eval"), IN_PLACE
+            )
+        except ValueError:
+            continue
+        if check_conflict(item).accepted:
+            return item
+    return None
+
+
+@pytest.mark.parametrize("name", sorted(set(TWEAKS) & set(IN_PLACE_TARGETS)))
+def test_every_in_place_semantic_tweak_yields_accepted_items(name):
+    item = first_accepted_tweak_item(name)
+    assert item is not None
+    mutated = item.mutated
+    assert score_code(mutated.reference_solution, mutated.shim_source, mutated.tests).passed
+    assert not score_code(mutated.naive_solution, mutated.shim_source, mutated.tests).passed
     assert check_control(item).accepted
 
 

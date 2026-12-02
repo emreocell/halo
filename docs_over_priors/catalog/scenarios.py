@@ -29,9 +29,21 @@ SCENARIOS: dict[str, tuple[Scenario, ...]] = {
         Scenario("A sports league counts the distinct teams it can form from its roster.", "count_team_pairings"),
         Scenario("A lottery operator reports how many unordered tickets a draw allows.", "count_ticket_draws"),
     ),
+    "copysign": (
+        Scenario(
+            "A physics tool restores the direction of a measurement from a reference reading.", "apply_direction"
+        ),
+        Scenario("A ledger tool books a magnitude as a credit or a debit following another entry.", "sign_the_entry"),
+    ),
     "findall": (
         Scenario("A log analyser pulls tokens that match a pattern out of a log line.", "extract_log_tokens"),
         Scenario("A support tool collects ticket codes from the body of an email.", "collect_ticket_codes"),
+    ),
+    "fmod": (
+        Scenario("A gear-train model tracks the leftover rotation after whole turns of a shaft.", "leftover_rotation"),
+        Scenario(
+            "A scheduler computes how far into a repeating shift a worker's clock reading falls.", "shift_offset"
+        ),
     ),
     "indent": (
         Scenario("A code generator indents a generated block before embedding it.", "indent_generated_block"),
