@@ -56,17 +56,30 @@ def _presentation_slice(presentation: str, control: bool) -> Callable[[dict], bo
     return lambda row: row["control"] == control and row["presentation"] == presentation
 
 
+# `family` is the family of the primary mutation, the one the item asks about. `family_seen` is only True when every
+# step of a multi-step item is a seen family, so "any unseen step" is wider than "primary family unseen".
 SLICES = {
-    "unseen_family_mutated": lambda row: not row["control"] and not row["family_seen"],
-    "seen_family_mutated": lambda row: not row["control"] and row["family_seen"],
+    "primary_unseen_family_mutated": lambda row: not row["control"] and not row["primary_family_seen"],
+    "primary_seen_family_mutated": lambda row: not row["control"] and row["primary_family_seen"],
+    "any_unseen_step_mutated": lambda row: not row["control"] and not row["family_seen"],
+    "all_steps_seen_mutated": lambda row: not row["control"] and row["family_seen"],
     "mutated": lambda row: not row["control"],
-    "unseen_family_control": lambda row: row["control"] and not row["family_seen"],
-    "seen_family_control": lambda row: row["control"] and row["family_seen"],
+    "primary_unseen_family_control": lambda row: row["control"] and not row["primary_family_seen"],
+    "primary_seen_family_control": lambda row: row["control"] and row["primary_family_seen"],
+    "any_unseen_step_control": lambda row: row["control"] and not row["family_seen"],
+    "all_steps_seen_control": lambda row: row["control"] and row["family_seen"],
     "control": lambda row: row["control"],
     **{f"mutated_{presentation}": _presentation_slice(presentation, False) for presentation in PRESENTATIONS},
     **{f"control_{presentation}": _presentation_slice(presentation, True) for presentation in PRESENTATIONS},
 }
-HEADLINE = "unseen_family_mutated"
+HEADLINES = ("primary_unseen_family_mutated", "any_unseen_step_mutated")
+# Names the result files and their readers used before the primary/any-step split; they always meant "any step".
+LEGACY_SLICE_NAMES = {
+    "unseen_family_mutated": "any_unseen_step_mutated",
+    "seen_family_mutated": "all_steps_seen_mutated",
+    "unseen_family_control": "any_unseen_step_control",
+    "seen_family_control": "all_steps_seen_control",
+}
 
 
 @dataclass(frozen=True)
@@ -321,6 +334,7 @@ def score_row(row: dict, seed: int, completion: Completion) -> dict:
         "difficulty": meta["difficulty"],
         "control": row["control"],
         "family_seen": meta["family_seen"],
+        "primary_family_seen": meta["primary_family_seen"],
         "presentation": meta.get("presentation", MODULE),
         "outcomes": [passed],
         "status": status,
@@ -364,11 +378,13 @@ def summarize(scored: dict[int, list[dict]]) -> dict:
         if not members:
             continue
         families[family] = {
-            "family_seen": members[0]["family_seen"],
+            "family_seen": members[0]["primary_family_seen"],
             "mutated": stats(lambda row, name=family: row["family"] == name and not row["control"]),
             "control": stats(lambda row, name=family: row["family"] == name and row["control"]),
         }
-    return {"slices": {name: stats(select) for name, select in SLICES.items()}, "families": families}
+    slices = {name: stats(select) for name, select in SLICES.items()}
+    slices |= {old: slices[new] for old, new in LEGACY_SLICE_NAMES.items()}
+    return {"slices": slices, "families": families}
 
 
 def summarize_hygiene(scored: dict[int, list[dict]]) -> dict:
@@ -414,10 +430,14 @@ def format_report(result: dict) -> str:
     lines = [
         f"model={settings['model']} seeds={settings['seeds']} difficulty={settings['difficulty']} "
         f"n={settings['items']} temperature={settings['temperature']} max_new_tokens={settings['max_new_tokens']}",
-        f"headline ({HEADLINE}, pass@1 mean over seeds):",
-        "  " + format_slice(HEADLINE, result["slices"][HEADLINE]),
+        "headline (pass@1 mean over seeds):",
+        *(f"  {format_slice(name, result['slices'][name])}" for name in HEADLINES),
         "slices:",
-        *(f"  {format_slice(name, stats)}" for name, stats in result["slices"].items() if name != HEADLINE),
+        *(
+            f"  {format_slice(name, stats)}"
+            for name, stats in result["slices"].items()
+            if name not in HEADLINES and name not in LEGACY_SLICE_NAMES
+        ),
         "families (mutated vs control twin):",
     ]
     for family, entry in result["families"].items():
@@ -446,9 +466,17 @@ def sanitize(value):
     return value
 
 
-def default_output_path(model: str) -> Path:
-    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", model.strip("/\\")).strip("_") or "model"
-    return Path(tempfile.gettempdir()) / "docs_over_priors_eval" / f"{slug[-80:]}.json"
+def default_output_path(settings: Settings) -> Path:
+    """Named after every setting that changes the numbers, so two runs of one model do not overwrite each other."""
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", settings.model.strip("/\\")).strip("_") or "model"
+    seeds = "-".join(str(seed) for seed in settings.seeds)
+    name = (
+        f"{slug[-80:]}_d{settings.difficulty}_n{settings.items}_s{seeds}"
+        f"_t{settings.temperature:g}_k{settings.max_new_tokens}.json"
+    )
+    if settings.presentation != MODULE:
+        name = name.replace(".json", f"_p{settings.presentation}.json")
+    return Path(tempfile.gettempdir()) / "docs_over_priors_eval" / name
 
 
 def write_outputs(result: dict, rows: list[dict], path: Path, completions_path: Path | None) -> None:
@@ -461,11 +489,13 @@ def write_outputs(result: dict, rows: list[dict], path: Path, completions_path: 
                 handle.write(json.dumps(row, ensure_ascii=True) + "\n")
 
 
-def run_external(name: str, args: argparse.Namespace, generator: Generator) -> dict:
+def run_external(
+    name: str, args: argparse.Namespace, generator: Generator, record: Callable[[dict], None] | None = None
+) -> dict:
     """Run one external benchmark; an unavailable one is reported as skipped, never as passed."""
     module = EXTERNAL_EVALS[name]
     try:
-        return module.run(module.options_from_args(args), _text_generator(generator), args.workers)
+        return module.run(module.options_from_args(args), _text_generator(generator), args.workers, record=record)
     except code_update_arena.ExternalEvalUnavailable as error:
         _log(f"external eval {name} skipped: {error}")
         return {"status": "skipped", "reason": str(error)}
@@ -525,7 +555,8 @@ def main(argv: list[str] | None = None, *, load_generator=load_hf_generator, bui
     generator = load_generator(settings)
     _log(f"model loaded in {time.monotonic() - started:.0f}s")
     result, rows = run_evaluation(settings, generator, item_sets)
-    path = args.out or default_output_path(settings.model)
+    path = args.out or default_output_path(settings)
+    # Throughput of the main evaluation alone; external benchmarks add their own generation afterwards.
     result |= {"generation": generator.describe(), "external": {}}
     # The main numbers are on disk before any external benchmark starts, so a failure there cannot lose them.
     write_outputs(result, rows, path, args.completions_out)
@@ -533,10 +564,10 @@ def main(argv: list[str] | None = None, *, load_generator=load_hf_generator, bui
     sys.stdout.flush()
     external = result["external"]
     for name in args.external:
-        external[name] = run_external(name, args, generator)
+        external[name] = run_external(name, args, generator, rows.append if args.completions_out else None)
         sys.stdout.write(f"{EXTERNAL_EVALS[name].format_summary(external[name])}\n")
     if external:
-        result["generation"] = generator.describe()
+        result["generation_incl_external"] = generator.describe()
         write_outputs(result, rows, path, args.completions_out)
     sys.stdout.write(f"result written to {path}\n")
     skipped = any(outcome["status"] == "skipped" for outcome in external.values())

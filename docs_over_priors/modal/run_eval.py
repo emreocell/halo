@@ -10,11 +10,14 @@ result. The model comes from the public Hub, or from the merged SFT smoke model 
     modal run docs_over_priors/modal/run_eval.py --stage cua-references --cua-n 40   # CPU: CodeUpdateArena reference check
     modal run docs_over_priors/modal/run_eval.py --stage eval --n 16 --seeds "0"     # 1x H100
     modal run docs_over_priors/modal/run_eval.py --stage eval --model smoke-sft --out result.json
+    modal run docs_over_priors/modal/run_eval.py --stage eval --external code_update_arena --completions-out base.jsonl
+    modal volume get halo-dop-smoke eval_out/base.jsonl ./base.jsonl
 
 `--model` takes `base`, `smoke-sft` or any Hub id or Volume path.
 """
 
 import json
+import re
 import subprocess
 import sys
 import threading
@@ -73,12 +76,16 @@ def resolve_model(name: str) -> str:
     return MODELS.get(name, name)
 
 
-def sample_gpu_memory(stop: threading.Event, peaks: list[int]) -> None:
+def sample_gpu_memory(stop: threading.Event, peaks: list[int], errors: list[str]) -> None:
+    query = ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"]
     while not stop.is_set():
-        query = ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"]
-        out = subprocess.run(query, capture_output=True, text=True, check=False).stdout.split()
-        if out:
-            peaks.append(max(int(value) for value in out))
+        try:
+            out = subprocess.run(query, capture_output=True, text=True, check=False, timeout=15).stdout.split()
+            if out:
+                peaks.append(max(int(value) for value in out))
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
+            errors.append(f"{type(error).__name__}: {error}")
+            return
         stop.wait(GPU_POLL_SECONDS)
 
 
@@ -156,8 +163,9 @@ def evaluate(model: str, arguments: list[str], submitted_at: float) -> dict:
     out_path = f"{VOLUME_MOUNT}/eval/result-{int(time.time())}.json"
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     peaks: list[int] = []
+    errors: list[str] = []
     stop = threading.Event()
-    sampler = threading.Thread(target=sample_gpu_memory, args=(stop, peaks), daemon=True)
+    sampler = threading.Thread(target=sample_gpu_memory, args=(stop, peaks, errors), daemon=True)
     sampler.start()
     started = time.monotonic()
     done = run_module("docs_over_priors.eval.run_eval", ["--model", model, "--out", out_path, *arguments])
@@ -172,6 +180,7 @@ def evaluate(model: str, arguments: list[str], submitted_at: float) -> dict:
         "run_eval_wall_seconds": round(wall_seconds, 1),
         "function_total_seconds": round(time.monotonic() - entered, 1),
         "nvidia_smi_peak_mib": max(peaks) if peaks else None,
+        "memory_sampling_errors": errors,
         "stdout": done.stdout[-STDOUT_TAIL_CHARS:],
         "stderr_tail": done.stderr[-STDOUT_TAIL_CHARS:],
         "result": result,
@@ -191,6 +200,7 @@ def main(
     external: str = "",
     cua_n: int = 150,
     out: str = "",
+    completions_out: str = "",
 ) -> None:
     """`out` is a local path (outside the repository) that receives the full result JSON of an eval stage."""
     target = resolve_model(model)
@@ -219,6 +229,11 @@ def main(
         ]
         for name in external.split():
             arguments += ["--external", name]
+        if completions_out:
+            if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*", completions_out):
+                raise ValueError("--completions-out requires a filename under eval_out")
+            filename = completions_out.removesuffix(".jsonl") + ".jsonl"
+            arguments += ["--completions-out", f"{VOLUME_MOUNT}/eval_out/{filename}"]
         result = evaluate.remote(target, arguments, time.time())
         if out and result["result"] is not None:
             Path(out).write_text(json.dumps(result["result"], indent=2) + "\n", encoding="utf-8")

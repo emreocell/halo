@@ -2,7 +2,8 @@
 
 JSON has no tuples and only string keys, so both are tagged: every JSON object on
 the wire is a tag, `{"tuple": [...]}` or `{"dict": [[key, value], ...]}`. Only exact
-builtin types encode; a subclass or any other object raises `TypeError`.
+builtin types encode; a subclass or any other object raises `TypeError`, and an
+integer too large to survive JSON text raises `ValueError`.
 
 Standalone on purpose (standard library only): the sandbox child imports this
 file from its own directory, outside the package.
@@ -11,11 +12,16 @@ file from its own directory, outside the package.
 TUPLE_TAG = "tuple"
 DICT_TAG = "dict"
 SCALARS = (bool, int, float, str)
+# json.dumps and json.loads refuse integers past the interpreter's 4300-digit text limit;
+# 14000 bits is about 4200 digits, so everything that encodes also round-trips.
+MAX_INT_BITS = 14_000
 
 
 def encode(value):
-    """JSON-ready form of a plain value; raises TypeError for anything else."""
+    """JSON-ready form of a plain value; raises TypeError for anything else and ValueError for an oversized int."""
     kind = type(value)
+    if kind is int and value.bit_length() > MAX_INT_BITS:
+        raise ValueError("integer is too large for the wire format")
     if value is None or kind in SCALARS:
         return value
     if kind is list:

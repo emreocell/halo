@@ -1,4 +1,5 @@
 import json
+import subprocess
 import urllib.error
 
 import pytest
@@ -46,7 +47,11 @@ def make_rows(family_name: str, seed: int) -> list[dict]:
                 "reference_solution": parts.reference_solution,
                 "naive_solution": parts.naive_solution,
                 # Novelty is pinned here: this test is about slicing, while the generator decides it per step.
-                "meta": {**parts.meta, "family_seen": family_name == SEEN_FAMILY},
+                "meta": {
+                    **parts.meta,
+                    "family_seen": family_name == SEEN_FAMILY,
+                    "primary_family_seen": family_name == SEEN_FAMILY,
+                },
             }
         )
     return rows
@@ -79,7 +84,7 @@ class ScriptedGenerator:
         return [Completion(text, 7, False) for text in answers]
 
     def describe(self) -> dict:
-        return {"scripted": True}
+        return {"scripted": True, "calls": len(self.calls)}
 
 
 def scripted_answers(rows_by_seed, answer) -> dict[int, list[str]]:
@@ -165,18 +170,58 @@ def test_evaluation_slices_seen_unseen_controls_and_families(rows_by_seed):
     generator = ScriptedGenerator(scripted_answers(rows_by_seed, answer))
     result, scored_rows = run_eval.run_evaluation(settings_for((1, 2)), generator, item_sets)
     slices = result["slices"]
-    assert slices["seen_family_mutated"]["mean"] == 1.0
-    assert slices["seen_family_control"]["mean"] == 0.0
-    assert slices["unseen_family_mutated"]["mean"] == 0.0
-    assert slices["unseen_family_control"]["mean"] == 1.0
+    assert slices["primary_seen_family_mutated"]["mean"] == 1.0
+    assert slices["primary_seen_family_control"]["mean"] == 0.0
+    assert slices["primary_unseen_family_mutated"]["mean"] == 0.0
+    assert slices["primary_unseen_family_control"]["mean"] == 1.0
+    assert slices["any_unseen_step_mutated"]["total"] == slices["primary_unseen_family_mutated"]["total"]
     assert slices["mutated"]["mean"] == 0.5
-    assert slices["unseen_family_mutated"]["per_seed"] == [0.0, 0.0]
-    assert slices["unseen_family_mutated"]["std"] == 0.0
+    assert slices["primary_unseen_family_mutated"]["per_seed"] == [0.0, 0.0]
+    assert slices["primary_unseen_family_mutated"]["std"] == 0.0
     assert result["families"][SEEN_FAMILY]["family_seen"] is True
     assert result["families"][UNSEEN_FAMILY]["control"]["mean"] == 1.0
     assert [call[0] for call in generator.calls] == [1, 2]
     assert len(scored_rows) == sum(len(rows) for rows in rows_by_seed.values())
-    assert "unseen_family_mutated" in run_eval.format_report(result)
+    report = run_eval.format_report(result)
+    assert "primary_unseen_family_mutated" in report and "any_unseen_step_mutated" in report
+    assert not any(line.strip().startswith(tuple(run_eval.LEGACY_SLICE_NAMES)) for line in report.splitlines())
+
+
+def scored_row(family, *, family_seen, primary_family_seen, control, passed):
+    return {
+        "family": family,
+        "control": control,
+        "family_seen": family_seen,
+        "primary_family_seen": primary_family_seen,
+        "outcomes": [passed],
+    }
+
+
+def test_primary_and_any_step_novelty_are_reported_separately_with_their_own_n():
+    # `a` asks about a seen family but has an unseen distractor step; `b` asks about an unseen family.
+    scored = {
+        0: [
+            scored_row("rename", family_seen=False, primary_family_seen=True, control=False, passed=True),
+            scored_row("rename", family_seen=True, primary_family_seen=True, control=False, passed=True),
+            scored_row("semantic_tweak", family_seen=False, primary_family_seen=False, control=False, passed=False),
+            scored_row("rename", family_seen=False, primary_family_seen=True, control=True, passed=True),
+        ]
+    }
+    summary = run_eval.summarize(scored)
+    slices = summary["slices"]
+    assert slices["primary_unseen_family_mutated"]["total"] == [1]
+    assert slices["any_unseen_step_mutated"]["total"] == [2]
+    for old, new in run_eval.LEGACY_SLICE_NAMES.items():
+        assert slices[old] == slices[new]
+    assert slices["any_unseen_step_mutated"]["mean"] == 0.5
+    assert slices["primary_unseen_family_mutated"]["mean"] == 0.0
+    assert slices["primary_seen_family_mutated"]["total"] == [2]
+    assert slices["all_steps_seen_mutated"]["total"] == [1]
+    assert slices["primary_unseen_family_control"]["total"] == [0]
+    assert slices["any_unseen_step_control"]["total"] == [1]
+    # The first member of the family has an unseen step; the family itself is still a seen one.
+    assert summary["families"]["rename"]["family_seen"] is True
+    assert summary["families"]["semantic_tweak"]["family_seen"] is False
 
 
 def test_empty_overlong_and_unfinished_answers_earn_zero_without_crashing(rows_by_seed):
@@ -280,6 +325,38 @@ def test_main_writes_strict_json_and_is_deterministic(tmp_path, rows_by_seed, ca
     assert "headline" in printed and "result written to" in printed
 
 
+def test_main_keeps_eval_only_generation_next_to_the_cumulative_snapshot(tmp_path, rows_by_seed, monkeypatch):
+    class FakeExternal:
+        format_summary = staticmethod(lambda result: "fake external")
+        options_from_args = staticmethod(lambda args: None)
+
+        @staticmethod
+        def run(options, generate, workers, *, record=None):
+            generate([[{"role": "user", "content": "q"}]], 0, 8)
+            return {"status": "ok"}
+
+    class ExternalAwareGenerator(ScriptedGenerator):
+        def __call__(self, prompts, seed, max_new_tokens=None):
+            if seed == 0:
+                self.calls.append((seed, len(prompts), max_new_tokens))
+                return [Completion("", 1, False)]
+            return super().__call__(prompts, seed, max_new_tokens)
+
+    monkeypatch.setitem(run_eval.EXTERNAL_EVALS, "fake", FakeExternal)
+    answers = scripted_answers(rows_by_seed, lambda row: row["reference_solution"])
+    out = tmp_path / "external.json"
+    argv = ["--model", "m", "--seeds", "1", "2", "--n", "8", "--out", str(out), "--external", "fake"]
+    code = run_eval.main(
+        argv,
+        load_generator=lambda settings: ExternalAwareGenerator(answers),
+        build_rows=stub_build_rows(rows_by_seed),
+    )
+    result = json.loads(out.read_text(encoding="utf-8"))
+    assert code == 0
+    assert result["generation"] == {"scripted": True, "calls": 2}
+    assert result["generation_incl_external"] == {"scripted": True, "calls": 3}
+
+
 def test_main_marks_an_unavailable_external_eval_as_skipped(tmp_path, rows_by_seed, monkeypatch, capsys):
     def offline(path):
         raise cua.ExternalEvalUnavailable("no network in this test")
@@ -307,11 +384,17 @@ def test_argument_validation_rejects_repeated_seeds_and_bad_sizes():
     assert args.temperature == run_eval.DEFAULT_TEMPERATURE
 
 
-def test_default_output_path_is_outside_the_repository_and_named_after_the_model(tmp_path):
-    path = run_eval.default_output_path("org/model-8b:main")
-    assert path.name == "org_model-8b_main.json"
+def test_default_output_path_is_outside_the_repository_and_named_after_the_model_and_its_settings():
+    path = run_eval.default_output_path(Settings("org/model-8b:main", (0, 1), 3, 128, 700, 0.7, 4, 4))
+    assert path.name == "org_model-8b_main_d3_n128_s0-1_t0.7_k700.json"
     assert "docs_over_priors" not in path.parent.parent.parts
-    assert run_eval.default_output_path("/mnt/halo/merged/x/").name == "mnt_halo_merged_x.json"
+    assert run_eval.default_output_path(Settings("/mnt/halo/merged/x/", (2,), 1, 8, 64, 0.0, 4, 4)).name == (
+        "mnt_halo_merged_x_d1_n8_s2_t0_k64.json"
+    )
+    first = run_eval.default_output_path(settings_for((1, 2)))
+    assert first != run_eval.default_output_path(Settings("scripted/model", (1, 2), 3, 9, 700, 0.7, 4, 2))
+    assert first != run_eval.default_output_path(Settings("scripted/model", (1, 2), 3, 8, 700, 0.3, 4, 2))
+    assert first != run_eval.default_output_path(Settings("scripted/model", (1, 2), 2, 8, 700, 0.7, 4, 2))
 
 
 def test_each_seed_builds_its_own_eval_block_deterministically():
@@ -427,6 +510,122 @@ def test_candidate_scores_follow_the_two_sided_rule():
     assert (refused.status, refused.passed) == ("rejected", False)
 
 
+def stale_runner(stale_status, stale_stage="done"):
+    passing = cua.ProgramRun(cua.RAN, "done", (("check", True),), "")
+
+    def runner(row, solution, patched, limits, python):
+        if patched:
+            return passing
+        return cua.ProgramRun(stale_status, stale_stage, (), "no result within 10s")
+
+    return runner
+
+
+def test_stale_run_that_timed_out_or_crashed_is_not_counted_as_upass(monkeypatch):
+    row = cua_row()
+    for status in ("timeout", "crashed", "output_overflow"):
+        monkeypatch.setattr(cua, "run_program", stale_runner(status))
+        score = cua.score_candidate(row, fenced(GOOD_SOLUTION))
+        assert (score.status, score.passed, score.upass) == (cua.STALE_UNRUN, True, False)
+        assert status in score.detail
+        assert cua.check_reference(row) == cua.ReferenceCheck(True, False, stale_unrun=True)
+    monkeypatch.setattr(cua, "run_program", stale_runner(cua.STAGE_ERROR, "solution"))
+    assert cua.score_candidate(row, fenced(GOOD_SOLUTION)) == cua.CandidateScore("scored", True, True)
+    assert cua.check_reference(row) == cua.ReferenceCheck(True, True)
+
+
+def test_fresh_run_status_is_passed_through_for_timeouts_and_crashes(monkeypatch):
+    row = cua_row()
+    for status in ("timeout", "crashed", "output_overflow"):
+        monkeypatch.setattr(cua, "run_program", lambda *args, status=status: cua.ProgramRun(status, "", (), status))
+        assert cua.score_candidate(row, fenced(GOOD_SOLUTION)).status == status
+        assert cua.check_reference(row).reason == status
+    monkeypatch.setattr(cua, "run_program", lambda *args: cua.ProgramRun(cua.STAGE_ERROR, "tests", (), "boom"))
+    assert cua.score_candidate(row, fenced(GOOD_SOLUTION)).status == "failed"
+
+
+def test_summaries_leave_stale_unrun_items_out_of_the_upass_denominator():
+    scores = {
+        "documented": {
+            "a": cua.CandidateScore("scored", True, True),
+            "b": cua.CandidateScore(cua.STALE_UNRUN, True, False),
+            "c": cua.CandidateScore("failed", False, False),
+        },
+        "undocumented": {
+            "a": cua.CandidateScore("scored", True, False),
+            "b": cua.CandidateScore("scored", True, True),
+            "c": cua.CandidateScore("scored", True, True),
+        },
+    }
+    summary = cua.summarize_condition(scores["documented"])
+    assert (summary["pass"]["total"], summary["upass"]["total"], summary["upass"]["passed"]) == (3, 2, 1)
+    assert summary["stale_unrun"] == 1 and summary["statuses"][cua.STALE_UNRUN] == 1
+    pairs = cua.summarize_pairs(scores)
+    assert pairs["upass"] == {"documented_only": 1, "undocumented_only": 1, "both": 0}
+    assert pairs["upass_excluded_stale_unrun"] == 1
+    assert pairs["passed"]["both"] == 2
+    checks = {
+        "a": cua.ReferenceCheck(True, True),
+        "b": cua.ReferenceCheck(True, False, stale_unrun=True),
+        "c": cua.ReferenceCheck(True, True),
+    }
+    references = cua.summarize_references([{}, {}, {}], checks)
+    assert (references["upass_ceiling"], references["stale_unrun"]) == (2, 1)
+    assert "stale" in cua.format_summary(
+        {
+            "status": "ok",
+            "libraries": {},
+            "references": references,
+            "conditions": {"documented": summary},
+        }
+    )
+
+
+def test_screen_allows_a_parameter_named_like_a_banned_builtin():
+    assert cua.screen_candidate("def bmm(input, mat2):\n    return input @ mat2\n") == ""
+    assert cua.screen_candidate("def f(*, eval=None):\n    return eval\n") == ""
+    assert cua.screen_candidate("f = lambda input: input + 1\n") == ""
+    assert cua.screen_candidate("def f(xs):\n    return [input * 2 for input in xs]\n") == ""
+    assert cua.screen_candidate("def f(xs):\n    for input in xs:\n        yield input\n") == ""
+    assert cua.screen_candidate("def f(x):\n    input = x + 1\n    return input\n") == ""
+    assert cua.screen_candidate("class Layer:\n    def forward(self, input):\n        return input\n") == ""
+    assert cua.screen_candidate("model.eval()\nlayer(input=x)\n") == ""
+
+
+def test_screen_still_refuses_reads_and_calls_of_the_builtin():
+    assert cua.screen_candidate("eval('1')") == "use of 'eval'"
+    assert cua.screen_candidate("input()") == "use of 'input'"
+    assert cua.screen_candidate("x = eval\nx('1')") == "use of 'eval'"
+    assert cua.screen_candidate("def f(x):\n    return exec(x)\n") == "use of 'exec'"
+    assert cua.screen_candidate("def f(x):\n    return eval(x)\n") == "use of 'eval'"
+    assert cua.screen_candidate("def f(xs):\n    return list(map(eval, xs))\n") == "use of 'eval'"
+    # A parameter shadows only its own function; defaults and decorators run in the enclosing scope.
+    assert cua.screen_candidate("def f(input):\n    return input\n\ndef g():\n    return input()\n") == "use of 'input'"
+    assert cua.screen_candidate("def f(input=eval('1')):\n    return input\n") == "use of 'eval'"
+    assert cua.screen_candidate("def f(x):\n    global input\n    return input(x)\n") == "use of 'input'"
+    assert cua.screen_candidate("def f(x):\n    return [x for x in input('')]\n") == "use of 'input'"
+    assert cua.screen_candidate("def f(input):\n    return input\n\nprint(input)\n") == "use of 'input'"
+    assert cua.screen_candidate("def f(x):\n    return globals()\n") == "use of 'globals'"
+    assert cua.screen_candidate("if cond:\n    eval = 1\neval('1')\n") == "use of 'eval'"
+
+
+def test_probe_modules_reports_unknown_versions_when_the_probe_fails(monkeypatch):
+    def hang(*args, **kwargs):
+        raise subprocess.TimeoutExpired("python", 1)
+
+    monkeypatch.setattr(cua.subprocess, "run", hang)
+    assert cua.probe_modules() == dict.fromkeys(cua.PROBE_MODULES)
+    for stdout in ("not json\n", "[1, 2]\n", ""):
+        monkeypatch.setattr(
+            cua.subprocess, "run", lambda *args, stdout=stdout, **kwargs: subprocess.CompletedProcess([], 0, stdout, "")
+        )
+        assert cua.probe_modules() == dict.fromkeys(cua.PROBE_MODULES)
+    monkeypatch.setattr(
+        cua.subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess([], 0, '{"numpy": "2.0"}\n', "")
+    )
+    assert cua.probe_modules() == {"numpy": "2.0", "pandas": None, "sympy": None, "torch": None}
+
+
 def test_hostile_programs_time_out_fail_loudly_or_cannot_reach_the_network():
     row = cua_row()
     hang = cua.run_program(
@@ -472,6 +671,31 @@ def test_run_scores_both_conditions_and_reports_what_it_skipped(tmp_path, monkey
     assert len(result["dataset"]["sha256"]) == 64
     json.dumps(result, allow_nan=False)
     assert "UPass 2/2" in cua.format_summary(result)
+
+
+def test_run_reports_stale_unrun_items_and_keeps_them_out_of_the_upass_total(tmp_path, monkeypatch):
+    data = tmp_path / "arena.jsonl"
+    data.write_text(json.dumps(cua_row()) + "\n", encoding="utf-8")
+    monkeypatch.setattr(cua, "probe_modules", lambda python=None: {})
+    monkeypatch.setattr(cua, "run_program", stale_runner("timeout"))
+    records = []
+    result = cua.run(
+        cua.Options(data, tmp_path, 0, 256),
+        lambda prompts, seed, max_new_tokens: [fenced(GOOD_SOLUTION)] * len(prompts),
+        1,
+        record=records.append,
+    )
+    assert result["references"]["upass_ceiling"] == 0 and result["references"]["stale_unrun"] == 1
+    documented = result["conditions"]["documented"]
+    assert (documented["pass"]["passed"], documented["upass"]["total"], documented["stale_unrun"]) == (1, 0, 1)
+    assert documented["statuses"] == {cua.STALE_UNRUN: 1}
+    assert result["by_package"]["math"]["stale_unrun"] == {"documented": 1, "undocumented": 1}
+    assert result["by_package"]["math"]["reference_stale_unrun"] == 1
+    assert all(
+        (r["new_all"], r["old_all"], r["upass"], r["stale_unrun"]) == (True, None, False, True) for r in records
+    )
+    json.dumps(result, allow_nan=False)
+    assert "excluded from the UPass total" in cua.format_summary(result)
 
 
 def test_unobtainable_data_raises_the_dedicated_error(tmp_path, monkeypatch):

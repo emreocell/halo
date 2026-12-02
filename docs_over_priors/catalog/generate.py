@@ -20,6 +20,7 @@ from docs_over_priors.catalog.in_place import (
     real_view,
 )
 from docs_over_priors.catalog.mutation import MutationFamily, original_view
+from docs_over_priors.catalog.phrasing import prepare_phrasing
 from docs_over_priors.catalog.plan import Plan, PlannedStep, build_plan, control_plan
 from docs_over_priors.catalog.prompts import WORDINGS, build_in_place_prompt, build_prompt
 from docs_over_priors.catalog.scenarios import pick_scenario
@@ -89,12 +90,15 @@ def generate_item(
     layout_seed = f"layout-{seed}"
     layout = random.Random(layout_seed)
     band = layout.random() < profile.band
-    wording = layout.randrange(len(WORDINGS))
+    # Task phrasing is seeded separately; this draw only keeps the layout stream (distractors, order) unchanged.
+    layout.randrange(len(WORDINGS))
     distractors = pick_distractors(plan, layout.choice(profile.distractors), layout)
     examples = {other.name: usage_example(other, layout) if profile.examples else "" for other in distractors}
-    meta = _meta(plan, family, function, difficulty, band, wording, distractors, suites.differing)
+    meta = _meta(plan, family, function, difficulty, band, distractors, suites.differing)
     doc_style = resolve_doc_style(seed)
     meta["doc_style"] = doc_style
+    phrasing, example = prepare_phrasing(plan, seed, suites.mutated)
+    meta["task_phrasing"] = phrasing.name
 
     def render(shown: Plan, control: bool, tests) -> ItemParts:
         entries = [_step_entry(step) for step in shown.steps]
@@ -102,7 +106,7 @@ def generate_item(
         random.Random(layout_seed + "-order").shuffle(entries)
         changelogs = [NO_CHANGE_BULLET] if control else [step.mutation.changelog for step in plan.steps]
         doc = render_doc(entries, changelogs, version, band, random.Random(layout_seed + "-doc"), style=doc_style)
-        prompt = build_prompt(plan.solve_names, plan.task, doc, wording)
+        prompt = build_prompt(plan.solve_names, plan.task, doc, phrasing, example=example)
         shim_entries = [ShimEntry(step.function, step.mutation.view, step.mutation.shim_body) for step in shown.steps]
         shim_entries += [ShimEntry(other, original_view(other)) for other in distractors]
         reference = render_solution(shown, naive=False)
@@ -201,7 +205,7 @@ def _chars(prompt: list[dict[str, str]]) -> int:
     return sum(len(message["content"]) for message in prompt)
 
 
-def _meta(plan, family, function, difficulty, band, wording, distractors, differing) -> dict:
+def _meta(plan, family, function, difficulty, band, distractors, differing) -> dict:
     steps = [
         {"family": step.family.name, "function": step.function.name, "mode": step.mode, "details": step.mutation.details}
         for step in plan.steps
@@ -216,7 +220,6 @@ def _meta(plan, family, function, difficulty, band, wording, distractors, differ
         "family_seen": all(step.family.seen_in_training for step in plan.steps),
         "primary_family_seen": family.seen_in_training,
         "distractors": [other.name for other in distractors],
-        "wording": wording,
         "test_cases": CASES_PER_ITEM,
         "separating_cases": differing,
     }
