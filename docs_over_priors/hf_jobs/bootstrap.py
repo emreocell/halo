@@ -25,11 +25,15 @@ def main() -> None:
         bundle = hf_hub_download(repo_id, f"{prefix}/source.zip", repo_type="dataset", revision=revision)
         with ZipFile(bundle) as archive:
             archive.extractall(root / "source")
-        subprocess.run(
-            [sys.executable, "-m", "docs_over_priors.hf_jobs.worker", repo_id, prefix, revision, str(root)],
-            cwd=root / "source",
-            check=True,
-        )
+        try:
+            subprocess.run(
+                [sys.executable, "-m", "docs_over_priors.hf_jobs.worker", repo_id, prefix, revision, str(root)],
+                cwd=root / "source",
+                check=True,
+            )
+        except subprocess.CalledProcessError as error:
+            sys.stderr.write(f"Job worker exited with status {error.returncode}\n")
+            raise SystemExit(error.returncode) from None
 
 
 if __name__ == "__main__":

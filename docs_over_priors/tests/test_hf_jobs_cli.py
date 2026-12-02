@@ -36,10 +36,22 @@ def test_smoke_forwards_eval_options_without_enabling_cua(tmp_path: Path):
     assert request.options["model"] == BASE_MODEL
     assert request.options["save_completions"] is True
     assert request.options["arguments"][:6] == ["--seeds", "0", "--n", "8", "--difficulty", "3"]
-    assert request.options["arguments"][-2:] == ["--cua-n", "0"]
+    assert request.options["arguments"][-4:] == ["--cua-n", "0", "--cua-samples", "1"]
     assert "--external" not in request.options["arguments"]
     assert request.downloads == {"result.json": out, "completions.jsonl": completions}
     assert str(tmp_path) not in str(request.options)
+
+
+@pytest.mark.parametrize(("sample_args", "sample_count"), [([], "1"), (["--cua-samples", "5"], "5")])
+def test_forwards_cua_samples_to_eval_worker(tmp_path: Path, sample_args: list[str], sample_count: str):
+    args = build_parser().parse_args(
+        ["eval", "--external", "code_update_arena", "--out", str(tmp_path / "result.json"), *sample_args]
+    )
+    request = build_request(args, "example", RUN_ID)
+
+    arguments = request.options["arguments"]
+    index = arguments.index("--cua-samples")
+    assert arguments[index + 1] == sample_count
 
 
 def test_stage_artifact_uri_is_scoped_to_workspace_and_kind():

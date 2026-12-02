@@ -128,7 +128,7 @@ def test_a_pass_whose_stale_run_was_unavailable_is_neither_upass_nor_conflict_in
     path = tmp_path / "records.jsonl"
     path.write_text(json.dumps(cua_record(**unrun)), encoding="utf-8")
     sample = analysis.load_run(path)[("documented", "a")].samples[0]
-    assert (sample.category, sample.passed, sample.upass) == ("stale_run_unavailable", True, False)
+    assert (sample.category, sample.passed, sample.upass) == ("stale_run_unavailable", True, None)
     # Without the marker the same fields stay invalid: a pass needs a stale result.
     path.write_text(json.dumps(cua_record(new_all=True, old_all=None)), encoding="utf-8")
     with pytest.raises(ValueError, match="two-environment"):
@@ -268,6 +268,45 @@ def test_paired_cli_compares_per_item_fractions_when_there_are_several_samples(t
         {"id": "a", "before": "result_mismatch", "after": "upass", "before_fraction": 1 / 3, "after_fraction": 2 / 3}
     ]
     assert doc["category_delta_by_package"]["pkg"] == {"upass": 1, "result_mismatch": -1}
+
+
+def test_paired_cli_excludes_unavailable_upass_transitions(tmp_path, capsys):
+    upass = {"new_all": True, "old_all": False}
+    unrun = {"new_all": True, "old_all": None, "stale_unrun": True, "status": "stale_unrun"}
+    before = [cua_record("to-known", **unrun), cua_record("to-unknown", **upass), cua_record("pass-only", **unrun)]
+    after = [cua_record("to-known", **upass), cua_record("to-unknown", **unrun), cua_record("pass-only")]
+    base = write_records(tmp_path / "base.jsonl", before)
+    ref = write_records(tmp_path / "ref.jsonl", after)
+
+    analysis.main(["--runs", f"base={base}", f"ref={ref}"])
+
+    doc = json.loads(capsys.readouterr().out)["comparisons"]["ref"]["documented"]
+    assert doc["paired"] == 3
+    assert doc["pass"] == {
+        "fixed": [],
+        "broken": [{"id": "pass-only", "before": "stale_run_unavailable", "after": "result_mismatch"}],
+    }
+    assert doc["upass"] == {"fixed": [], "broken": []}
+
+
+def test_paired_cli_averages_upass_over_decided_samples(tmp_path, capsys):
+    upass = {"new_all": True, "old_all": False}
+    before = [
+        cua_record(sample=0, **upass),
+        cua_record(sample=1, new_all=True, stale_unrun=True, status="stale_unrun"),
+        cua_record(sample=2),
+    ]
+    after = [before[0], cua_record(sample=1, **upass), before[2]]
+    base = write_records(tmp_path / "base.jsonl", before)
+    ref = write_records(tmp_path / "ref.jsonl", after)
+
+    analysis.main(["--runs", f"base={base}", f"ref={ref}"])
+
+    doc = json.loads(capsys.readouterr().out)["comparisons"]["ref"]["documented"]
+    assert doc["pass"] == {"fixed": [], "broken": []}
+    assert doc["upass"]["fixed"] == [
+        {"id": "a", "before": "upass", "after": "upass", "before_fraction": 1 / 2, "after_fraction": 2 / 3}
+    ]
 
 
 def test_a_repeated_sample_index_or_an_invalid_one_is_refused(tmp_path):

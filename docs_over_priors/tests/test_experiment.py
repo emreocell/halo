@@ -3,10 +3,14 @@
 import ast
 import json
 import re
+import runpy
 import sys
 import threading
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
+from subprocess import CompletedProcess
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -191,6 +195,35 @@ experiment_sleeps: list[float] = []
 @pytest.fixture(autouse=True)
 def clear_sleeps():
     experiment_sleeps.clear()
+
+
+@pytest.fixture
+def modal_eval(monkeypatch, tmp_path):
+    volume = SimpleNamespace(reload=lambda: None, commit=lambda: None)
+    image = SimpleNamespace(imports=nullcontext)
+    for method in ("entrypoint", "env", "add_local_dir"):
+        setattr(image, method, lambda *args, **kwargs: image)
+
+    def local_function(**kwargs):
+        def decorate(function):
+            function.remote = function
+            return function
+
+        return decorate
+
+    modal = ModuleType("modal")
+    modal.App = lambda name: SimpleNamespace(function=local_function, local_entrypoint=local_function)
+    modal.Image = SimpleNamespace(from_registry=lambda name: image)
+    modal.Volume = SimpleNamespace(from_name=lambda *args, **kwargs: volume)
+    modal.is_local = lambda: True
+    hub = ModuleType("huggingface_hub")
+    hub.snapshot_download = None
+    for module in (modal, hub, ModuleType("torch"), ModuleType("transformers")):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    main = runpy.run_path(str(REPO_ROOT / "docs_over_priors/modal/run_eval.py"))["main"]
+    namespace = main.__globals__
+    monkeypatch.setitem(namespace, "VOLUME_MOUNT", tmp_path.as_posix())
+    return namespace
 
 
 def parse(tmp_path: Path, *extra: str, methods: tuple[str, ...] = ("ref", "rft", "grpo")) -> exp.Settings:
@@ -771,6 +804,118 @@ class TestCuaSamples:
 
 
 class TestEvalVerification:
+    @pytest.mark.parametrize("resume", [False, True])
+    def test_failed_modal_eval_preserves_diagnostics_but_does_not_complete_the_step(
+        self, tmp_path, modal_eval, monkeypatch, capsys, resume
+    ):
+        result = eval_fixture()
+        settings = parse(tmp_path, methods=("base",))
+        if resume:
+            assert make_experiment(settings, FakeRunner())[0].run("eval") == 0
+            (settings.results_dir / "eval_base.json").unlink()
+
+        def remote_eval(model, arguments, submitted_at):
+            assert option(arguments, "--completions-out").startswith(f"{tmp_path.as_posix()}/eval_out/")
+            return {
+                "returncode": 7,
+                "stdout": "partial scores",
+                "stderr_tail": "external eval failed",
+                "result": result,
+            }
+
+        monkeypatch.setattr(modal_eval["evaluate"], "remote", remote_eval)
+        runner = FakeRunner()
+        run_other_commands = runner.modal
+
+        def run_modal(argv):
+            if not any(arg.endswith("run_eval.py") for arg in argv):
+                return run_other_commands(argv)
+            try:
+                modal_eval["main"](
+                    stage="eval", out=option(argv, "--out"), completions_out=option(argv, "--completions-out")
+                )
+            except SystemExit as error:
+                return error.code
+            return 0
+
+        monkeypatch.setattr(runner, "modal", run_modal)
+        experiment, messages = make_experiment(settings, runner)
+
+        assert experiment.run("eval") == 1
+        assert any("eval-base exited with code 7" in message for message in messages)
+        assert json.loads(capsys.readouterr().out) == {
+            "returncode": 7,
+            "stdout": "partial scores",
+            "stderr_tail": "external eval failed",
+        }
+        assert json.loads(experiment.workspace.path("eval_base.json").read_text(encoding="utf-8")) == result
+        assert not experiment.workspace.is_done("eval-base", settings.output_name("base"))
+        assert not any("compare with:" in message for message in messages)
+        assert not runner.fetched
+
+    def test_failed_modal_cua_references_print_diagnostics_and_exit_nonzero(self, modal_eval, monkeypatch, capsys):
+        result = {"returncode": 4, "stdout": "reference summary", "stderr": "reference check failed"}
+        monkeypatch.setattr(modal_eval["cua_references"], "remote", lambda count: result)
+
+        with pytest.raises(SystemExit) as raised:
+            modal_eval["main"](stage="cua-references")
+
+        assert raised.value.code == 4
+        assert json.loads(capsys.readouterr().out) == result
+
+    def test_failed_modal_worker_cannot_read_another_invocations_result(self, modal_eval, monkeypatch):
+        paths = []
+
+        def run_module(module, arguments):
+            path = Path(option(arguments, "--out"))
+            paths.append(path)
+            if len(paths) == 1:
+                path.write_text('{"slices": {}}', encoding="utf-8")
+                return CompletedProcess(arguments, 0, "", "")
+            return CompletedProcess(arguments, 7, "", "worker failed before writing")
+
+        monkeypatch.setitem(modal_eval, "time", SimpleNamespace(time=lambda: 10, monotonic=lambda: 0))
+        monkeypatch.setitem(modal_eval, "run_module", run_module)
+        monkeypatch.setitem(modal_eval, "sample_gpu_memory", lambda stop, peaks, errors: None)
+
+        first = modal_eval["evaluate"]("base", [], 0)
+        second = modal_eval["evaluate"]("base", [], 0)
+
+        assert first["result"] == {"slices": {}}
+        assert second["returncode"] == 7
+        assert second["result"] is None
+        assert paths[0] != paths[1]
+
+    @pytest.mark.parametrize(
+        ("scorable", "missing_condition", "message"),
+        [(0, None, "scorable"), (143, "documented", "documented"), (143, "undocumented", "undocumented")],
+    )
+    def test_incomplete_cua_result_fails_the_eval_step(
+        self, tmp_path, monkeypatch, scorable, missing_condition, message
+    ):
+        result = eval_fixture()
+        cua = result["external"][exp.EXTERNAL_EVAL]
+        cua["references"]["scorable"] = scorable
+        if missing_condition:
+            del cua["conditions"][missing_condition]
+        runner = FakeRunner()
+        run_modal = runner.modal
+
+        def write_eval_result(argv):
+            if any(arg.endswith("run_eval.py") for arg in argv):
+                Path(option(argv, "--out")).write_text(json.dumps(result), encoding="utf-8")
+                return 0
+            return run_modal(argv)
+
+        monkeypatch.setattr(runner, "modal", write_eval_result)
+        settings = parse(tmp_path, methods=("base",))
+        experiment, messages = make_experiment(settings, runner)
+
+        assert experiment.run("eval") == 1
+        assert any(message in line and "FAILED base" in line for line in messages)
+        assert not experiment.workspace.is_done("eval-base", settings.output_name("base"))
+        assert not runner.fetched
+
     def test_a_skipped_external_eval_fails_the_step(self, tmp_path):
         settings = parse(tmp_path, methods=("base",))
         experiment, messages = make_experiment(settings, FakeRunner(external="skipped"))
