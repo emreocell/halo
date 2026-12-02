@@ -124,7 +124,11 @@ def parse_config(config_name: str, values: dict) -> None:
         if config_name == "grpo_offline"
         else (module.SFTScriptArguments, module.SFTConfig)
     )
-    HaloArgumentParser((*types, module.ModelArguments, module.ParallelismArguments)).parse_dict(values)
+    # The CPU preflight container has no GPU, and TrainingArguments refuses bf16 there unless use_cpu is set. The flag
+    # is applied to the parsed copy only: the values that reach the H100 run are unchanged.
+    HaloArgumentParser((*types, module.ModelArguments, module.ParallelismArguments)).parse_dict(
+        {**values, "use_cpu": True}
+    )
 
 
 def validate_messages(messages: list, role: str | None = None) -> None:
