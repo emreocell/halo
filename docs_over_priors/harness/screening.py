@@ -157,8 +157,37 @@ def _check_node(node: ast.AST) -> list[str]:
     return []
 
 
+def _check_format_field(field: str, node: ast.AST) -> list[str]:
+    """Apply the attribute rule to `{0.attr[key]}`; a dunder in the argument name or an index is refused too."""
+    found: list[str] = []
+    for kind, part in _split_format_field(field):
+        if kind == "attribute":
+            found.extend(_check_attribute(part, node))
+        elif "__" in part:
+            found.append(f"line {node.lineno}: format field '{field}' is not allowed")
+    return found
+
+
+def _split_format_field(field: str) -> list[tuple[str, str]]:
+    """The argument name, `.attribute` and `[index]` parts of a replacement field name, in order."""
+    parts: list[tuple[str, str]] = []
+    position = 0
+    while position < len(field):
+        if field[position] == "[":
+            end = field.find("]", position)
+            end = len(field) if end < 0 else end
+            parts.append(("index", field[position + 1 : end]))
+            position = end + 1
+            continue
+        start = position + 1 if field[position] == "." else position
+        end = min((i for i in (field.find(".", start), field.find("[", start)) if i >= 0), default=len(field))
+        parts.append(("attribute" if field[position] == "." else "name", field[start:end]))
+        position = end
+    return parts
+
+
 def _check_format_string(text: str, node: ast.AST) -> list[str]:
-    """Format fields that traverse attributes (`{0.attr}`) or name a dunder are refused; `{0}`, `{name}`, `{0[1]}` pass."""
+    """Format fields whose attribute path breaks the attribute rule are refused; `{0}`, `{0.year}`, `{0[1]}` pass."""
     found: list[str] = []
     pending = [(text, 0)]
     while pending:
@@ -168,8 +197,8 @@ def _check_format_string(text: str, node: ast.AST) -> list[str]:
         except ValueError:
             continue  # unbalanced braces: str.format raises on it too
         for _literal, field, spec, _conversion in parts:
-            if field is not None and ("." in field or "__" in field):
-                found.append(f"line {node.lineno}: format field '{field}' is not allowed")
+            if field is not None:
+                found.extend(_check_format_field(field, node))
             if spec and "{" in spec and depth < MAX_FORMAT_NESTING:
                 pending.append((spec, depth + 1))
             elif spec and "{" in spec:
