@@ -10,8 +10,10 @@ from zipfile import ZipFile
 import pytest
 
 hub = pytest.importorskip("huggingface_hub")
+httpx2 = pytest.importorskip("httpx2")
 bootstrap = import_module("docs_over_priors.hf_jobs.bootstrap")
 launcher = import_module("docs_over_priors.hf_jobs.__main__")
+hub_retry = import_module("docs_over_priors.hf_jobs.hub_retry")
 workspace = import_module("docs_over_priors.hf_jobs.workspace")
 worker = import_module("docs_over_priors.hf_jobs.worker")
 
@@ -21,7 +23,7 @@ def test_poller_uses_job_id_as_keyword(monkeypatch):
     terminal = SimpleNamespace(status=SimpleNamespace(stage="COMPLETED"))
     api.inspect_job.side_effect = [SimpleNamespace(status=None), terminal]
     monkeypatch.setattr(launcher, "sleep", Mock())
-    assert launcher.poll(api, "id", "owner") is terminal
+    assert launcher.poll(api, "id", "owner", "train") is terminal
     assert api.inspect_job.call_count == 2
     api.inspect_job.assert_called_with(job_id="id", namespace="owner")
 
@@ -117,3 +119,122 @@ def test_bootstrap_propagates_worker_exit_status(tmp_path: Path, monkeypatch, ca
 
     assert failure.value.code == 7
     assert "Job worker exited with status 7" in capsys.readouterr().err
+
+
+def hub_error(status: int):
+    response = httpx2.Response(status, request=httpx2.Request("GET", "https://huggingface.co/api/jobs"))
+    return hub.errors.HfHubHTTPError(f"HTTP {status}", response=response)
+
+
+@pytest.fixture
+def fake_clock(monkeypatch):
+    now = [0.0]
+    delays = []
+
+    def advance(seconds: float) -> None:
+        delays.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(hub_retry, "sleep", advance)
+    monkeypatch.setattr(hub_retry, "monotonic", lambda: now[0])
+    return delays
+
+
+def test_poller_survives_connection_resets_and_names_job_id(fake_clock, monkeypatch, capsys):
+    api = create_autospec(hub.HfApi, instance=True)
+    terminal = SimpleNamespace(status=SimpleNamespace(stage="COMPLETED"))
+    reset = httpx2.ConnectError("[WinError 10054] An existing connection was forcibly closed by the remote host")
+    api.inspect_job.side_effect = [reset, reset, terminal]
+    monkeypatch.setattr(launcher, "sleep", Mock())
+    assert launcher.poll(api, "job1", "owner", "merge") is terminal
+    assert fake_clock == [5, 10]
+    assert "--job-id job1" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("error", [httpx2.ConnectError("reset"), hub_error(503)])
+def test_persistent_failure_stops_at_the_bound_and_names_job_id(error, fake_clock, monkeypatch):
+    api = create_autospec(hub.HfApi, instance=True)
+    api.inspect_job.side_effect = error
+    monkeypatch.setattr(launcher, "sleep", Mock())
+    with pytest.raises(hub_retry.HubUnreachableError, match=r"--job-id job1") as failure:
+        launcher.poll(api, "job1", "owner", "eval")
+    assert failure.value.__cause__ is error
+    assert 0 < sum(fake_clock) <= hub_retry.RETRY_BUDGET_SECONDS
+    assert max(fake_clock) == hub_retry.MAX_DELAY_SECONDS
+
+
+@pytest.mark.parametrize("status", [401, 404])
+def test_non_transient_http_error_is_not_retried(status, fake_clock, monkeypatch):
+    api = create_autospec(hub.HfApi, instance=True)
+    api.inspect_job.side_effect = hub_error(status)
+    monkeypatch.setattr(launcher, "sleep", Mock())
+    with pytest.raises(hub.errors.HfHubHTTPError):
+        launcher.poll(api, "job1", "owner", "train")
+    assert api.inspect_job.call_count == 1
+    assert fake_clock == []
+
+
+def test_interrupt_is_not_swallowed_by_retry(fake_clock):
+    operation = Mock(side_effect=KeyboardInterrupt)
+    with pytest.raises(KeyboardInterrupt):
+        hub_retry.retry_transient(operation, action="waiting", stage="train", job_id="job1")
+    operation.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (httpx2.ConnectError("reset"), True),
+        (httpx2.ReadTimeout("slow"), True),
+        (httpx2.RemoteProtocolError("closed"), True),
+        (ConnectionResetError(), True),
+        (TimeoutError(), True),
+        (hub_error(429), True),
+        (hub_error(502), True),
+        (hub_error(401), False),
+        (hub_error(404), False),
+        (hub.errors.OfflineModeIsEnabled("offline"), False),
+        (httpx2.ProxyError("proxy"), False),
+        (ValueError("bad"), False),
+    ],
+)
+def test_transient_classification(error, expected):
+    assert hub_retry.is_transient(error) is expected
+
+
+def test_failed_cache_lookup_is_transient_only_when_its_cause_is():
+    transient = hub.errors.LocalEntryNotFoundError("lookup failed")
+    transient.__cause__ = httpx2.ConnectError("reset")
+    permanent = hub.errors.LocalEntryNotFoundError("lookup failed")
+    permanent.__cause__ = hub_error(401)
+    assert hub_retry.is_transient(transient)
+    assert not hub_retry.is_transient(permanent)
+    assert not hub_retry.is_transient(hub.errors.LocalEntryNotFoundError("offline"))
+
+
+def test_final_download_retries_a_connection_reset(tmp_path: Path, fake_clock, monkeypatch, capsys):
+    api = create_autospec(hub.HfApi, instance=True)
+    api.repo_info.return_value = SimpleNamespace(private=True, sha="revision")
+    terminal = SimpleNamespace(
+        status=SimpleNamespace(stage="COMPLETED"), created_at=None, finished_at=None, durations=None
+    )
+    monkeypatch.setattr(launcher, "poll", Mock(return_value=terminal))
+    download = Mock(side_effect=[httpx2.ReadError("reset"), None])
+    monkeypatch.setattr(launcher, "download_artifact", download)
+    args = launcher.build_parser().parse_args(["eval", "--out", str(tmp_path / "eval.json")])
+    request = launcher.build_request(args, "owner", "a1b2c3d4e5f6")
+    assert launcher.follow(api, request, "job1", 0.03, cancel_on_exit=False) == 0
+    assert download.call_count == 2
+    assert fake_clock == [5]
+    assert "--job-id job1" in capsys.readouterr().err
+
+
+def test_main_reports_unreachable_hub_with_failure_status(tmp_path: Path, fake_clock, monkeypatch, capsys):
+    api = Mock()
+    api.whoami.return_value = {"name": "owner"}
+    api.inspect_job.side_effect = httpx2.ConnectError("reset")
+    monkeypatch.setattr(launcher, "HfApi", Mock(return_value=api))
+    monkeypatch.setenv("HF_TOKEN", "test-fixture")
+    monkeypatch.setattr(launcher.sys, "argv", ["hf_jobs", "merge", "--job-id", "job1"])
+    assert launcher.main() == 1
+    assert "--job-id job1" in capsys.readouterr().err
