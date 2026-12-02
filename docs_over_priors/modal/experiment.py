@@ -145,6 +145,10 @@ class Settings:
         suffix = f"-a{self.attempt}" if self.attempt > 1 else ""
         return f"{self.name}-{method}{suffix}"
 
+    def completions_file(self, method: str) -> str:
+        """The per-item rows of an eval, named like the model so that attempts and experiments never overwrite each other."""
+        return f"{self.output_name(method)}.jsonl"
+
     def model_path(self, method: str) -> str:
         return "base" if method == "base" else f"{VOLUME_MOUNT}/merged/{self.output_name(method)}"
 
@@ -777,6 +781,9 @@ class Experiment:
                 self.require_done(f"merge-{method}", token, "run --stages train first")
             target = self.workspace.path(f"eval_{method}.json")
             self.step(f"eval-{method}", [target], lambda: self._evaluate(method, target), token)
+            # A separate step, so a failed download does not repeat the GPU evaluation.
+            rows = self.workspace.path(f"completions_{method}.jsonl")
+            self.step(f"fetch-completions-{method}", [rows], lambda: self._fetch_completions(method, rows), token)
 
     def require_done(self, step: str, token: str, hint: str) -> None:
         if not self.workspace.is_done(step, token):
@@ -797,11 +804,19 @@ class Experiment:
             "--stage", "eval", "--model", settings.model_path(method), "--seeds", " ".join(map(str, settings.eval_seeds)),
             "--n", str(settings.eval_n), "--difficulty", str(settings.eval_difficulty),
             "--presentation", settings.eval_presentation, "--out", str(target),
+            "--completions-out", settings.completions_file(method),
         ]  # fmt: skip
         if settings.cua_n:
             arguments += ["--external", EXTERNAL_EVAL, "--cua-n", str(settings.cua_n)]
         self.execute(f"eval-{method}", self.modal_script("run_eval.py", *arguments))
         verify_eval_result(target, bool(settings.cua_n), settings.eval_presentation)
+
+    def _fetch_completions(self, method: str, target: Path) -> None:
+        remote = f"eval_out/{self.settings.completions_file(method)}"
+        self.execute(
+            f"fetch-completions-{method}",
+            self.modal_argv("volume", "get", TRAINING_VOLUME, remote, str(target), "--force"),
+        )
 
     def finish(self) -> None:
         """Print the step timings and the estimated GPU spend, and leave them in `summary.json`."""

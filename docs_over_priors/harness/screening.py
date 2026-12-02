@@ -130,7 +130,8 @@ def find_violations(source: str) -> list[str]:
     # ast.walk is iterative, so the walk itself cannot exhaust the stack on a tree the parser accepted.
     nodes = list(ast.walk(tree))
     # A format string can reach the call through a variable, so once the module formats at all
-    # every string constant is read as a possible format string.
+    # every string constant is read as a possible format string. A string assembled at run time
+    # (("{0." + "__class__}").format(x)) is not seen; it still yields only a string, and the audit hook blocks the rest.
     formats = any(isinstance(node, ast.Attribute) and node.attr in FORMAT_METHODS for node in nodes)
     for node in nodes:
         violations.extend(_check_node(node))

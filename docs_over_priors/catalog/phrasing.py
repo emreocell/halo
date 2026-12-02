@@ -11,11 +11,20 @@ MAX_EXAMPLE_CHARS = 160
 EXAMPLE_DRAWS = 24
 
 
+# The model must not assume `lib_api` is already imported: a reply without the import fails for a reason that has
+# nothing to do with following the documentation.
+IMPORTS_CLAUSE = "The block must be self-contained: include `import lib_api` and any other import `solve` needs."
+
+
 @dataclass(frozen=True)
 class TaskPhrasing:
     name: str
     request: str
-    closing: str
+    ask: str
+
+    @property
+    def closing(self) -> str:
+        return f"{self.ask} {IMPORTS_CLAUSE}"
 
 
 @dataclass(frozen=True)

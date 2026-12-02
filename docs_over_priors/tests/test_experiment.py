@@ -78,6 +78,7 @@ class FakeRunner:
         self.lock = threading.Lock()
         self.barrier = threading.Barrier(barrier_parties) if barrier_parties else None
         self.prompts_file: Path | None = None
+        self.fetched: list[list[str]] = []
         self.samples_per_prompt = 0
 
     def __call__(self, argv, log_path: Path) -> int:
@@ -106,6 +107,9 @@ class FakeRunner:
         if "sample_vllm.py" in joined:
             self.prompts_file = Path(option(argv, "--input-path"))
             self.samples_per_prompt = int(option(argv, "--num-samples"))
+        elif "volume get" in joined and "eval_out/" in joined:
+            self.fetched.append(argv[argv.index("get") + 1 : argv.index("get") + 4])
+            Path(argv[argv.index("get") + 3]).write_text('{"id": "x"}\n', encoding="utf-8")
         elif "volume get" in joined:
             self.write_samples(Path(argv[argv.index("get") + 3]))
         elif "score_batch.py" in joined:
@@ -388,9 +392,31 @@ class TestFullRun:
         runner = FakeRunner()
         settings = parse(tmp_path, methods=("ref",))
         assert make_experiment(settings, runner)[0].run("all") == 0
-        for needle in ("sample_vllm.py", "score_batch.py", "volume get"):
+        for needle in ("sample_vllm.py", "score_batch.py", "volume get halo-dop-sampling"):
             assert not runner.commands(needle)
         assert (settings.results_dir / "datasets" / "reference_sft.jsonl").is_file()
+
+    def test_eval_rows_are_saved_per_method_into_the_results_folder(self, tmp_path):
+        runner = FakeRunner()
+        settings = parse(tmp_path)
+        assert make_experiment(settings, runner)[0].run("all") == 0
+        names = {method: settings.completions_file(method) for method in ("ref", "rft", "grpo")}
+        assert names == {"ref": "unit-ref.jsonl", "rft": "unit-rft.jsonl", "grpo": "unit-grpo.jsonl"}
+        for argv in runner.commands("run_eval.py"):
+            method = option(argv, "--model").rsplit("-", 1)[1]
+            assert option(argv, "--completions-out") == names[method]
+        assert {(volume, remote, Path(local).name) for volume, remote, local in runner.fetched} == {
+            ("halo-dop-smoke", f"eval_out/{names[method]}", f"completions_{method}.jsonl") for method in names
+        }
+        for method in names:
+            assert (settings.results_dir / f"completions_{method}.jsonl").is_file()
+
+    def test_a_failed_download_does_not_repeat_the_evaluation(self, tmp_path):
+        settings = parse(tmp_path, methods=("base",))
+        assert make_experiment(settings, FakeRunner(fail_on="volume get"))[0].run("all") == 1
+        again = FakeRunner()
+        assert make_experiment(settings, again)[0].run("all") == 0
+        assert not again.commands("run_eval.py") and len(again.fetched) == 1
 
     def test_base_model_is_evaluated_without_training_or_data(self, tmp_path):
         runner = FakeRunner()

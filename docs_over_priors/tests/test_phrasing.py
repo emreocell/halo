@@ -10,9 +10,11 @@ from docs_over_priors.build.splits import split_functions, split_pairs
 from docs_over_priors.catalog import FAMILIES
 from docs_over_priors.catalog.hidden_tests import build_suites
 from docs_over_priors.catalog.phrasing import (
+    IMPORTS_CLAUSE,
     MAX_EXAMPLE_CHARS,
     TASK_PHRASINGS,
     WORKED_EXAMPLE,
+    WorkedExample,
     prepare_phrasing,
     select_phrasing,
 )
@@ -64,7 +66,7 @@ def test_each_style_renders_for_every_family_with_the_answer_contract(example_pl
     assert "`solve`" in closing
     assert request.count("```python") == 1
     assert bool(EXAMPLE_LINE.search(body)) == (style == WORKED_EXAMPLE)
-    assert len(request) <= len(plan.task) + len(", ".join(plan.solve_names)) + 400
+    assert len(request) <= len(plan.task) + len(", ".join(plan.solve_names)) + 400 + len(IMPORTS_CLAUSE)
 
 
 def test_worked_example_is_public_deterministic_and_matches_both_references(example_plan):
@@ -140,3 +142,14 @@ def test_parallel_worked_example_can_show_the_first_value_when_the_second_change
 def test_legacy_positional_wordings_still_render(wording):
     prompt = build_prompt(("items",), "Return the result.", "Library documentation", wording)
     assert prompt[1]["content"].endswith(WORDINGS[wording].closing)
+
+
+@pytest.mark.parametrize("style", TASK_PHRASINGS, ids=lambda style: style.name)
+def test_every_module_prompt_closes_by_asking_for_the_imports(style):
+    example = WorkedExample((1,), 2) if style == WORKED_EXAMPLE else None
+    user = build_prompt(("items",), "Return the result.", "Library documentation", style, example=example)[1][
+        "content"
+    ]
+    closing = user.rsplit("\n\n", 1)[1]
+    assert closing == style.closing
+    assert "include `import lib_api`" in closing and "any other import" in closing
