@@ -76,12 +76,16 @@ def resolve_model(name: str) -> str:
     return MODELS.get(name, name)
 
 
-def sample_gpu_memory(stop: threading.Event, peaks: list[int]) -> None:
+def sample_gpu_memory(stop: threading.Event, peaks: list[int], errors: list[str]) -> None:
+    query = ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"]
     while not stop.is_set():
-        query = ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"]
-        out = subprocess.run(query, capture_output=True, text=True, check=False).stdout.split()
-        if out:
-            peaks.append(max(int(value) for value in out))
+        try:
+            out = subprocess.run(query, capture_output=True, text=True, check=False, timeout=15).stdout.split()
+            if out:
+                peaks.append(max(int(value) for value in out))
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
+            errors.append(f"{type(error).__name__}: {error}")
+            return
         stop.wait(GPU_POLL_SECONDS)
 
 
@@ -159,8 +163,9 @@ def evaluate(model: str, arguments: list[str], submitted_at: float) -> dict:
     out_path = f"{VOLUME_MOUNT}/eval/result-{int(time.time())}.json"
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     peaks: list[int] = []
+    errors: list[str] = []
     stop = threading.Event()
-    sampler = threading.Thread(target=sample_gpu_memory, args=(stop, peaks), daemon=True)
+    sampler = threading.Thread(target=sample_gpu_memory, args=(stop, peaks, errors), daemon=True)
     sampler.start()
     started = time.monotonic()
     done = run_module("docs_over_priors.eval.run_eval", ["--model", model, "--out", out_path, *arguments])
@@ -175,6 +180,7 @@ def evaluate(model: str, arguments: list[str], submitted_at: float) -> dict:
         "run_eval_wall_seconds": round(wall_seconds, 1),
         "function_total_seconds": round(time.monotonic() - entered, 1),
         "nvidia_smi_peak_mib": max(peaks) if peaks else None,
+        "memory_sampling_errors": errors,
         "stdout": done.stdout[-STDOUT_TAIL_CHARS:],
         "stderr_tail": done.stderr[-STDOUT_TAIL_CHARS:],
         "result": result,

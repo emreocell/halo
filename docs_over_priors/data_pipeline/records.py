@@ -9,13 +9,17 @@ def read_jsonl(path: Path) -> list[dict]:
         return [json.loads(line) for line in handle if line.strip()]
 
 
-def load_items(paths: list[Path]) -> list[dict]:
-    """Read item files; a repeated id or an unmutated control twin is refused, as neither belongs in training data."""
+def load_items(paths: list[Path], *, allow_controls: bool = False) -> list[dict]:
+    """Read item files; a repeated id is refused, and so is an unmutated control twin unless `allow_controls`.
+
+    Training data must not hold control twins. Eval files built with controls hold them as well, and their prompts count
+    for the overlap check.
+    """
     items: list[dict] = []
     seen: set[str] = set()
     for path in paths:
         for row in read_jsonl(path):
-            if row["control"]:
+            if row["control"] and not allow_controls:
                 raise ValueError(f"{path}: control twin {row['id']!r} is not training data")
             if row["id"] in seen:
                 raise ValueError(f"{path}: duplicate item id {row['id']!r}")

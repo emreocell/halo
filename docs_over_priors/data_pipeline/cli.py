@@ -68,7 +68,9 @@ def run_score_input(args: argparse.Namespace) -> None:
 
 def run_datasets(args: argparse.Namespace) -> None:
     items = load_items(args.items)
-    eval_items = load_items(args.eval_items) if args.eval_items else None
+    eval_items = load_items(args.eval_items, allow_controls=True) if args.eval_items is not None else None
+    if eval_items is not None and not eval_items:
+        raise ValueError("--eval-items holds no rows, so there is nothing to check the training items against")
     check_train_items(items, eval_items)
     groups = join_groups(items, load_samples(args.samples), load_scores(args.scores))
 

@@ -28,7 +28,7 @@ def test_eval_cli_records_cua_conditions_alongside_synthetic_answers(tmp_path, m
         "family": "rename",
         "function": "example",
         "control": False,
-        "meta": {"difficulty": 3, "family_seen": True},
+        "meta": {"difficulty": 3, "family_seen": True, "primary_family_seen": True},
         "prompt": [{"role": "system", "content": run_eval.SYSTEM_MESSAGE}],
         "tests": "",
         "shim_source": "",
@@ -120,6 +120,19 @@ def cua_record(item="a", **changes):
 )
 def test_classify_recorded_symptoms(fields, category):
     assert analysis.classify(cua_record(**fields)) == category
+
+
+def test_a_pass_whose_stale_run_was_unavailable_is_neither_upass_nor_conflict_insensitive(tmp_path):
+    unrun = {"new_all": True, "old_all": None, "stale_unrun": True, "status": "stale_unrun"}
+    assert analysis.classify(cua_record(**unrun)) == "stale_run_unavailable"
+    path = tmp_path / "records.jsonl"
+    path.write_text(json.dumps(cua_record(**unrun)), encoding="utf-8")
+    outcome = analysis.load_run(path)[("documented", "a")]
+    assert (outcome.category, outcome.passed, outcome.upass) == ("stale_run_unavailable", True, False)
+    # Without the marker the same fields stay invalid: a pass needs a stale result.
+    path.write_text(json.dumps(cua_record(new_all=True, old_all=None)), encoding="utf-8")
+    with pytest.raises(ValueError, match="two-environment"):
+        analysis.load_run(path)
 
 
 def test_rename_requires_an_old_call_without_a_new_call():
