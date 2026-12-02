@@ -1,0 +1,306 @@
+[
+  {
+    "id": "general-calendar-elapsed-days",
+    "category": "calendar",
+    "difficulty": "easy",
+    "split": "replay",
+    "signature": "solve(received, filed)",
+    "prompt": "Return the signed number of calendar days from received to filed. Inputs are valid Gregorian date strings of the form YYYY-MM-DD. Same-day filing gives zero and filing before receipt gives a negative result.",
+    "reference_solution": "from datetime import date\n\ndef solve(received, filed):\n    return (date.fromisoformat(filed) - date.fromisoformat(received)).days\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": ["2024-02-28", "2024-03-01"], "expected": 2},
+        {"args": ["2023-02-28", "2023-03-01"], "expected": 1},
+        {"args": ["2025-01-01", "2024-12-31"], "expected": -1},
+        {"args": ["2000-02-29", "2000-02-29"], "expected": 0},
+        {"args": ["1900-02-28", "1900-03-02"], "expected": 2},
+        {"args": ["0001-01-01", "0001-02-01"], "expected": 31}
+      ]
+    }
+  },
+  {
+    "id": "general-calendar-month-end",
+    "category": "calendar",
+    "difficulty": "easy",
+    "split": "replay",
+    "signature": "solve(year, month)",
+    "prompt": "Return the last day number of the specified Gregorian year and month. Year is an integer from 1 through 9999 and month is from 1 through 12. Apply Gregorian leap year rules, including for century years.",
+    "reference_solution": "from calendar import monthrange\n\ndef solve(year, month):\n    return monthrange(year, month)[1]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [2024, 2], "expected": 29},
+        {"args": [2100, 2], "expected": 28},
+        {"args": [2000, 2], "expected": 29},
+        {"args": [2025, 4], "expected": 30},
+        {"args": [1, 12], "expected": 31},
+        {"args": [9999, 9], "expected": 30}
+      ]
+    }
+  },
+  {
+    "id": "general-calendar-offset-dates",
+    "category": "calendar",
+    "difficulty": "easy",
+    "split": "eval",
+    "signature": "solve(dates, days)",
+    "prompt": "Shift each Gregorian date in dates by the same signed integer number of days. Inputs and outputs use YYYY-MM-DD, and all results are valid years 1 through 9999. Preserve input list order and duplicates. An empty input yields [].",
+    "reference_solution": "from datetime import date, timedelta\n\ndef solve(dates, days):\n    if not dates:\n        return []\n    offset = timedelta(days=days)\n    return [(date.fromisoformat(value) + offset).isoformat() for value in dates]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], 1000000000000], "expected": []},
+        {"args": [["2024-02-28", "2023-02-28"], 1], "expected": ["2024-02-29", "2023-03-01"]},
+        {"args": [["2024-01-01"], -1], "expected": ["2023-12-31"]},
+        {"args": [["2026-01-01", "2026-01-01"], 0], "expected": ["2026-01-01", "2026-01-01"]},
+        {"args": [["0001-01-03"], -2], "expected": ["0001-01-01"]},
+        {"args": [["2025-12-31", "2000-01-01"], 60], "expected": ["2026-03-01", "2000-03-01"]}
+      ]
+    }
+  },
+  {
+    "id": "general-calendar-same-week-start",
+    "category": "calendar",
+    "difficulty": "easy",
+    "split": "replay",
+    "signature": "solve(days)",
+    "prompt": "For each Gregorian date string, return the date of the Monday on or before it. Both inputs and outputs use YYYY-MM-DD. Preserve order and duplicates, including Mondays themselves. An empty list produces [].",
+    "reference_solution": "from datetime import date, timedelta\n\ndef solve(days):\n    result = []\n    for value in days:\n        day = date.fromisoformat(value)\n        result.append((day - timedelta(days=day.weekday())).isoformat())\n    return result\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[]], "expected": []},
+        {"args": [["2024-03-03"]], "expected": ["2024-02-26"]},
+        {"args": [["2024-01-01", "2024-01-02"]], "expected": ["2024-01-01", "2024-01-01"]},
+        {"args": [["2023-01-01"]], "expected": ["2022-12-26"]},
+        {"args": [["2024-02-29", "2024-03-04"]], "expected": ["2024-02-26", "2024-03-04"]},
+        {"args": [["0001-01-01", "0001-01-07"]], "expected": ["0001-01-01", "0001-01-01"]}
+      ]
+    }
+  },
+  {
+    "id": "general-calendar-within-quarter",
+    "category": "calendar",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(value)",
+    "prompt": "Find the Gregorian calendar quarter containing the YYYY-MM-DD date value. Return [quarter number, day number within quarter], both one-based with January starting quarter 1. Include leap days. The input is a valid date.",
+    "reference_solution": "from datetime import date\n\ndef solve(value):\n    day = date.fromisoformat(value)\n    quarter = (day.month - 1) // 3\n    first = date(day.year, quarter * 3 + 1, 1)\n    return [quarter + 1, (day - first).days + 1]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": ["2024-02-29"], "expected": [1, 60]},
+        {"args": ["2023-03-01"], "expected": [1, 60]},
+        {"args": ["2024-04-01"], "expected": [2, 1]},
+        {"args": ["2024-12-31"], "expected": [4, 92]},
+        {"args": ["2025-07-01"], "expected": [3, 1]},
+        {"args": ["0001-01-01"], "expected": [1, 1]}
+      ]
+    }
+  },
+  {
+    "id": "general-calendar-weekday-appointment",
+    "category": "calendar",
+    "difficulty": "medium",
+    "split": "eval",
+    "signature": "solve(year, month, weekday, ordinal)",
+    "prompt": "Return the YYYY-MM-DD date of the ordinal occurrence of weekday in the given Gregorian year and month. Monday is 0 and Sunday is 6, and ordinal starts at 1. If that occurrence is outside the month return None. Year and month are valid, and ordinal is positive.",
+    "reference_solution": "from calendar import monthrange\nfrom datetime import date\n\ndef solve(year, month, weekday, ordinal):\n    first_weekday, length = monthrange(year, month)\n    day = 1 + (weekday - first_weekday) % 7 + 7 * (ordinal - 1)\n    return date(year, month, day).isoformat() if day <= length else None\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [2024, 2, 3, 5], "expected": "2024-02-29"},
+        {"args": [2023, 2, 3, 5], "expected": null},
+        {"args": [2024, 1, 0, 1], "expected": "2024-01-01"},
+        {"args": [2023, 1, 6, 1], "expected": "2023-01-01"},
+        {"args": [2025, 12, 4, 4], "expected": "2025-12-26"},
+        {"args": [1, 1, 6, 1], "expected": "0001-01-07"}
+      ]
+    }
+  },
+  {
+    "id": "general-calendar-weekend-policy",
+    "category": "calendar",
+    "difficulty": "easy",
+    "split": "replay",
+    "signature": "solve(dates)",
+    "prompt": "Return the Gregorian date strings that fall on Saturday or Sunday. Keep input order and duplicates. All strings are valid YYYY-MM-DD dates. Return [] when no date qualifies.",
+    "reference_solution": "from datetime import date\n\ndef solve(dates):\n    return [value for value in dates if date.fromisoformat(value).weekday() >= 5]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[]], "expected": []},
+        {"args": [["2024-02-29"]], "expected": []},
+        {"args": [["2024-03-03", "2024-03-02", "2024-03-01"]], "expected": ["2024-03-03", "2024-03-02"]},
+        {"args": [["2000-01-01", "2000-01-01"]], "expected": ["2000-01-01", "2000-01-01"]},
+        {"args": [["2023-12-31", "2024-01-01"]], "expected": ["2023-12-31"]},
+        {"args": [["0001-01-01", "0001-01-07"]], "expected": ["0001-01-07"]}
+      ]
+    }
+  },
+  {
+    "id": "general-calendar-month-hop",
+    "category": "calendar",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(value, months)",
+    "prompt": "Move the given Gregorian YYYY-MM-DD date by months whole calendar months, allowing a negative offset. Preserve the day number when possible and otherwise use the last day of the target month. Return YYYY-MM-DD. The target year is between 1 and 9999.",
+    "reference_solution": "from calendar import monthrange\nfrom datetime import date\n\ndef solve(value, months):\n    original = date.fromisoformat(value)\n    year, month_index = divmod(original.year * 12 + original.month - 1 + months, 12)\n    month = month_index + 1\n    day = min(original.day, monthrange(year, month)[1])\n    return date(year, month, day).isoformat()\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": ["2024-01-31", 1], "expected": "2024-02-29"},
+        {"args": ["2023-03-31", -1], "expected": "2023-02-28"},
+        {"args": ["2020-02-29", 12], "expected": "2021-02-28"},
+        {"args": ["2025-12-10", 14], "expected": "2027-02-10"},
+        {"args": ["2025-01-01", -13], "expected": "2023-12-01"},
+        {"args": ["0001-01-31", 0], "expected": "0001-01-31"}
+      ]
+    }
+  },
+  {
+    "id": "general-calendar-weekly-coverage",
+    "category": "calendar",
+    "difficulty": "medium",
+    "split": "eval",
+    "signature": "solve(start, end, weekday)",
+    "prompt": "Count occurrences of weekday between Gregorian dates start and end inclusive. Both are YYYY-MM-DD strings and weekday ranges from 0 for Monday to 6 for Sunday. If end precedes start, return zero.",
+    "reference_solution": "from datetime import date\n\ndef solve(start, end, weekday):\n    first = date.fromisoformat(start)\n    length = (date.fromisoformat(end) - first).days\n    offset = (weekday - first.weekday()) % 7\n    return max(0, 1 + (length - offset) // 7)\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": ["2024-01-01", "2024-01-01", 0], "expected": 1},
+        {"args": ["2024-01-01", "2024-01-01", 1], "expected": 0},
+        {"args": ["2024-02-28", "2024-03-14", 3], "expected": 3},
+        {"args": ["2024-03-02", "2024-01-01", 0], "expected": 0},
+        {"args": ["2024-01-07", "2024-01-14", 6], "expected": 2},
+        {"args": ["0001-01-01", "9999-12-31", 4], "expected": 521723}
+      ]
+    }
+  },
+  {
+    "id": "general-calendar-day-number",
+    "category": "calendar",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(year, ordinal)",
+    "prompt": "Convert a one-based day number within a Gregorian year to a YYYY-MM-DD date string. Year is valid (1 through 9999). Return None when ordinal is below 1 or exceeds the number of days in that year, including the leap day when applicable.",
+    "reference_solution": "from calendar import isleap\nfrom datetime import date, timedelta\n\ndef solve(year, ordinal):\n    if not 1 <= ordinal <= 365 + isleap(year):\n        return None\n    return (date(year, 1, 1) + timedelta(days=ordinal - 1)).isoformat()\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [2024, 60], "expected": "2024-02-29"},
+        {"args": [2023, 60], "expected": "2023-03-01"},
+        {"args": [2000, 366], "expected": "2000-12-31"},
+        {"args": [1900, 366], "expected": null},
+        {"args": [2024, 0], "expected": null},
+        {"args": [9999, 365], "expected": "9999-12-31"},
+        {"args": [1, 1], "expected": "0001-01-01"}
+      ]
+    }
+  },
+  {
+    "id": "general-calendar-next-weekday",
+    "category": "calendar",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(value, weekday)",
+    "prompt": "Return a YYYY-MM-DD string for the first occurrence of weekday strictly after the valid Gregorian date value. Weekday is 0 for Monday through 6 for Sunday. A matching input weekday advances seven days. The result is within years 1 through 9999.",
+    "reference_solution": "from datetime import date, timedelta\n\ndef solve(value, weekday):\n    day = date.fromisoformat(value)\n    offset = (weekday - day.weekday()) % 7 or 7\n    return (day + timedelta(days=offset)).isoformat()\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": ["2024-02-28", 3], "expected": "2024-02-29"},
+        {"args": ["2024-02-29", 3], "expected": "2024-03-07"},
+        {"args": ["2023-12-31", 0], "expected": "2024-01-01"},
+        {"args": ["2024-01-04", 0], "expected": "2024-01-08"},
+        {"args": ["2000-02-27", 1], "expected": "2000-02-29"},
+        {"args": ["0001-01-01", 6], "expected": "0001-01-07"}
+      ]
+    }
+  },
+  {
+    "id": "general-calendar-closed-business-days",
+    "category": "calendar",
+    "difficulty": "medium",
+    "split": "eval",
+    "signature": "solve(start, end, holidays)",
+    "prompt": "Count Monday-through-Friday days from start to end inclusive, excluding dates in holidays. All dates are Gregorian YYYY-MM-DD strings. Duplicate holidays count only once, and weekend or out-of-range holidays have no effect. A reversed range counts zero.",
+    "reference_solution": "from datetime import date\n\ndef solve(start, end, holidays):\n    first, last = date.fromisoformat(start), date.fromisoformat(end)\n    if first > last:\n        return 0\n    weeks, spare = divmod((last - first).days + 1, 7)\n    weekday_count = weeks * 5 + sum((first.weekday() + offset) % 7 < 5 for offset in range(spare))\n    closed = {date.fromisoformat(value) for value in holidays}\n    return weekday_count - sum(first <= day <= last and day.weekday() < 5 for day in closed)\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": ["2024-01-01", "2024-01-07", ["2024-01-01", "2024-01-01", "2024-01-06"]], "expected": 4},
+        {"args": ["2024-01-06", "2024-01-07", []], "expected": 0},
+        {"args": ["2024-02-28", "2024-03-04", ["2024-02-29", "2024-01-01"]], "expected": 3},
+        {"args": ["2024-01-03", "2024-01-02", []], "expected": 0},
+        {"args": ["2023-12-29", "2024-01-01", []], "expected": 2},
+        {"args": ["2025-01-01", "2025-01-01", ["2025-01-01"]], "expected": 0},
+        {"args": ["9999-12-31", "9999-12-31", []], "expected": 1}
+      ]
+    }
+  },
+  {
+    "id": "general-calendar-daily-booked-minutes",
+    "category": "calendar",
+    "difficulty": "hard",
+    "split": "replay",
+    "signature": "solve(appointments, dates)",
+    "prompt": "For each Gregorian date in dates, return the sum of appointment minutes on that day. An appointment is a pair of YYYY-MM-DDTHH:MM strings with no time zone and start <= end. Its interval includes the start and excludes the end. Split overnight appointments at midnight and count overlapping appointments separately, including duplicates. Return the totals in date-list order, preserving repeated dates. No appointments gives zero for each date; no dates gives []. There can be up to 50,000 appointments and 50,000 dates.",
+    "reference_solution": "from bisect import bisect_right\nfrom collections import Counter\nfrom datetime import date, datetime\n\ndef solve(appointments, dates):\n    def minute_position(value):\n        stamp = datetime.fromisoformat(value)\n        return stamp.toordinal() * 1440 + stamp.hour * 60 + stamp.minute\n\n    changes = Counter()\n    for start, end in appointments:\n        changes[minute_position(start)] += 1\n        changes[minute_position(end)] -= 1\n\n    positions = sorted(changes)\n    totals = []\n    active_counts = []\n    total = active = previous = 0\n    for position in positions:\n        total += active * (position - previous)\n        active += changes[position]\n        totals.append(total)\n        active_counts.append(active)\n        previous = position\n\n    def minutes_before(position):\n        index = bisect_right(positions, position) - 1\n        if index < 0:\n            return 0\n        return totals[index] + active_counts[index] * (position - positions[index])\n\n    result = []\n    for value in dates:\n        midnight = date.fromisoformat(value).toordinal() * 1440\n        result.append(minutes_before(midnight + 1440) - minutes_before(midnight))\n    return result\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], ["2024-02-28"]], "expected": [0]},
+        {"args": [[["2024-01-01T01:00", "2024-01-01T02:00"]], []], "expected": []},
+        {"args": [[["2024-02-28T23:50", "2024-03-01T00:15"]], ["2024-02-29", "2024-03-01", "2024-02-28"]], "expected": [1440, 15, 10]},
+        {"args": [[["2024-01-01T02:00", "2024-01-01T04:00"], ["2024-01-01T02:00", "2024-01-01T04:00"]], ["2024-01-01", "2024-01-01", "2024-01-02"]], "expected": [240, 240, 0]},
+        {"args": [[["2024-01-01T23:00", "2024-01-02T00:00"], ["2024-01-02T01:00", "2024-01-02T01:00"]], ["2024-01-02", "2024-01-01"]], "expected": [0, 60]},
+        {"args": [[["9999-12-31T00:00", "9999-12-31T23:59"]], ["9999-12-31"]], "expected": [1439]},
+        {"args": [[["2024-01-01T03:00", "2024-01-01T04:00"], ["2024-01-01T02:40", "2024-01-01T03:10"]], ["2024-01-01"]], "expected": [90]}
+      ]
+    }
+  },
+  {
+    "id": "general-calendar-billable-months",
+    "category": "calendar",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(start, end, minimum_days)",
+    "prompt": "Return all Gregorian months that share at least minimum_days calendar days with the inclusive date range from start to end. Output YYYY-MM strings in chronological order. The date strings are valid YYYY-MM-DD, minimum_days is positive, and a reversed date range gives [].",
+    "reference_solution": "from calendar import monthrange\nfrom datetime import date\n\ndef solve(start, end, minimum_days):\n    first, last = date.fromisoformat(start), date.fromisoformat(end)\n    if first > last:\n        return []\n    months = []\n    begin = first.year * 12 + first.month - 1\n    finish = last.year * 12 + last.month - 1\n    for index in range(begin, finish + 1):\n        year, month_index = divmod(index, 12)\n        month = month_index + 1\n        month_start = date(year, month, 1)\n        month_end = date(year, month, monthrange(year, month)[1])\n        if (min(month_end, last) - max(month_start, first)).days + 1 >= minimum_days:\n            months.append(month_start.isoformat()[:7])\n    return months\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": ["2024-01-31", "2024-03-02", 2], "expected": ["2024-02", "2024-03"]},
+        {"args": ["2024-02-01", "2024-03-31", 29], "expected": ["2024-02", "2024-03"]},
+        {"args": ["2023-02-01", "2023-03-31", 29], "expected": ["2023-03"]},
+        {"args": ["2024-02-02", "2024-02-01", 1], "expected": []},
+        {"args": ["9999-12-31", "9999-12-31", 1], "expected": ["9999-12"]},
+        {"args": ["0001-01-01", "0001-01-31", 32], "expected": []},
+        {"args": ["2023-12-29", "2024-01-03", 3], "expected": ["2023-12", "2024-01"]}
+      ]
+    }
+  },
+  {
+    "id": "general-calendar-cycle-closure",
+    "category": "calendar",
+    "difficulty": "hard",
+    "split": "eval",
+    "signature": "solve(first, stride, start, end, closed)",
+    "prompt": "A recurring service happens on Gregorian date first and every stride days after it. Return the number of occurrences in the inclusive range start to end, excluding any dates in closed. Dates are valid YYYY-MM-DD strings and stride is positive. Repeated closures count once; closures off the schedule or outside the range have no effect. A reversed range returns zero.",
+    "reference_solution": "from datetime import date\n\ndef solve(first, stride, start, end, closed):\n    origin = date.fromisoformat(first).toordinal()\n    lower = max(origin, date.fromisoformat(start).toordinal())\n    upper = date.fromisoformat(end).toordinal()\n    initial = (lower - origin + stride - 1) // stride\n    final = (upper - origin) // stride\n    if initial > final:\n        return 0\n    exclusions = {date.fromisoformat(value).toordinal() for value in closed}\n    blocked = sum(lower <= value <= upper and (value - origin) % stride == 0 for value in exclusions)\n    return final - initial + 1 - blocked\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": ["2024-02-28", 2, "2024-02-27", "2024-03-03", []], "expected": 3},
+        {"args": ["2024-01-02", 3, "2024-01-03", "2024-01-11", ["2024-01-05", "2024-01-05", "2024-01-06"]], "expected": 2},
+        {"args": ["2024-01-10", 1, "2024-01-01", "2024-01-09", []], "expected": 0},
+        {"args": ["2024-01-01", 1, "2024-01-03", "2024-01-02", []], "expected": 0},
+        {"args": ["0001-01-01", 1000, "0001-01-01", "9999-12-31", ["0001-01-01"]], "expected": 3652},
+        {"args": ["2024-02-29", 365, "2024-02-29", "2026-03-01", ["2024-02-29", "2025-02-28"]], "expected": 1}
+      ]
+    }
+  }
+]

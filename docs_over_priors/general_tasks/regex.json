@@ -1,0 +1,305 @@
+[
+  {
+    "id": "general-regex-crate-labels",
+    "category": "regex",
+    "difficulty": "easy",
+    "split": "replay",
+    "signature": "solve(text)",
+    "prompt": "Extract crate IDs from text. An ID is exactly two ASCII uppercase letters, a hyphen, and three ASCII digits. It must not touch an ASCII letter, digit or underscore on either side. Return all matches in left-to-right order, keeping duplicates. Return an empty list when none match.",
+    "reference_solution": "import re\n\ndef solve(text):\n    return re.findall(r\"(?<![A-Za-z0-9_])[A-Z]{2}-[0-9]{3}(?![A-Za-z0-9_])\", text)\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [""], "expected": []},
+        {"args": ["AB-001, ZX-992"], "expected": ["AB-001", "ZX-992"]},
+        {"args": ["xAB-001 _BC-953 AB-1234"], "expected": []},
+        {"args": ["AB-123 AB-123"], "expected": ["AB-123", "AB-123"]},
+        {"args": ["\u00e9CD-111\u754c aa-123"], "expected": ["CD-111"]},
+        {"args": ["[AA-000]-QQ-222"], "expected": ["AA-000", "QQ-222"]}
+      ]
+    }
+  },
+  {
+    "id": "general-regex-indent-tabs",
+    "category": "regex",
+    "difficulty": "easy",
+    "split": "replay",
+    "signature": "solve(text)",
+    "prompt": "Convert each run of consecutive ASCII spaces to one space if that run contains fewer than four spaces, or to one tab if it contains at least four. Apply this even at the beginning or end of text. Leave other characters, including existing tabs and newlines, intact. Empty text stays empty.",
+    "reference_solution": "import re\n\ndef solve(text):\n    return re.sub(r\" +\", lambda match: \"\\t\" if len(match[0]) >= 4 else \" \", text)\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [""], "expected": ""},
+        {"args": [" aa  bb   "], "expected": " aa bb "},
+        {"args": ["    xx     "], "expected": "\txx\t"},
+        {"args": ["a   \t    b"], "expected": "a \t\tb"},
+        {"args": ["  \n  "], "expected": " \n "},
+        {"args": ["c\u00a0  d"], "expected": "c\u00a0 d"}
+      ]
+    }
+  },
+  {
+    "id": "general-regex-numeric-tags",
+    "category": "regex",
+    "difficulty": "easy",
+    "split": "eval",
+    "signature": "solve(text)",
+    "prompt": "Return pairs [tag, integer] for each complete marker of the form [tag:integer] in arbitrary text. Tag uses one or more lowercase ASCII letters and the integer is ASCII digits with an optional leading minus. Spaces are forbidden inside markers. Leading zeroes are allowed. Keep match order and duplicates, and return an empty list when there are no complete markers.",
+    "reference_solution": "import re\n\ndef solve(text):\n    return [[tag, int(value)] for tag, value in re.findall(r\"\\[([a-z]+):(-?[0-9]+)\\]\", text)]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [""], "expected": []},
+        {"args": ["[rpm:045] [rpm:-9]"], "expected": [["rpm", 45], ["rpm", -9]]},
+        {"args": ["[A:8] [r:+4] [r: 1]"], "expected": []},
+        {"args": ["x[n:0]y[n:0]"], "expected": [["n", 0], ["n", 0]]},
+        {"args": ["[[a:1]] [b:\u0662]"], "expected": [["a", 1]]},
+        {"args": ["broken [mode:02 [s:-000]"], "expected": [["s", 0]]}
+      ]
+    }
+  },
+  {
+    "id": "general-regex-paired-words",
+    "category": "regex",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(text)",
+    "prompt": "Find runs of the same ASCII word repeated immediately with exactly one space between adjacent copies. A word is a maximal run of ASCII letters. Compare case-sensitively. For each maximal run with at least two copies, return the word once. Preserve the encounter order and include separate runs of the same word separately. Return [] if none repeat.",
+    "reference_solution": "import re\n\ndef solve(text):\n    pattern = r\"(?<![A-Za-z])([A-Za-z]+)(?: \\1)+(?![A-Za-z])\"\n    return re.findall(pattern, text)\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [""], "expected": []},
+        {"args": ["go go go, up up"], "expected": ["go", "up"]},
+        {"args": ["red Red RED"], "expected": []},
+        {"args": ["a aax a a"], "expected": ["a"]},
+        {"args": ["B  B D D\nD D"], "expected": ["D", "D"]},
+        {"args": ["go go, go go"], "expected": ["go", "go"]},
+        {"args": ["ha ha haha"], "expected": ["ha"]}
+      ]
+    }
+  },
+  {
+    "id": "general-regex-rack-codes",
+    "category": "regex",
+    "difficulty": "easy",
+    "split": "replay",
+    "signature": "solve(lines)",
+    "prompt": "Return the zero-based indexes of strings that are entirely valid rack codes. A code has uppercase R, two ASCII digits, a colon, and one to three lowercase ASCII letters. No surrounding whitespace or newline is allowed. Keep index order and return [] if none qualify.",
+    "reference_solution": "import re\n\ndef solve(lines):\n    pattern = re.compile(r\"R[0-9]{2}:[a-z]{1,3}\")\n    return [index for index, line in enumerate(lines) if pattern.fullmatch(line)]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[]], "expected": []},
+        {"args": [["R00:a", "R99:abc"]], "expected": [0, 1]},
+        {"args": [["R00:", "r01:a", "R00:abcd"]], "expected": []},
+        {"args": [["R01:b\n", " R01:c", "R06:a"]], "expected": [2]},
+        {"args": [["R\uff11\uff12:a", "R00:\u00e9", "R99:z", "R99:z"]], "expected": [2, 3]},
+        {"args": [["R33:q", "R3:q", "R44:xy"]], "expected": [0, 2]}
+      ]
+    }
+  },
+  {
+    "id": "general-regex-inline-emphasis",
+    "category": "regex",
+    "difficulty": "medium",
+    "split": "eval",
+    "signature": "solve(text)",
+    "prompt": "Return the zero-based start offsets of complete emphasis markers formed by **, one or more ASCII letters, and **. Each pair of delimiters must consist of exactly two asterisks, so a delimiter cannot be next to another asterisk. Return offsets in increasing order and [] when there are no markers.",
+    "reference_solution": "import re\n\ndef solve(text):\n    pattern = r\"(?<!\\*)\\*\\*[A-Za-z]+\\*\\*(?!\\*)\"\n    return [match.start() for match in re.finditer(pattern, text)]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [""], "expected": []},
+        {"args": ["**Hi**"], "expected": [0]},
+        {"args": ["a **X** b **Y**"], "expected": [2, 10]},
+        {"args": ["***a*** **b***"], "expected": []},
+        {"args": ["**\u00e9** **x y** **z**"], "expected": [14]},
+        {"args": ["**** **a****b**"], "expected": []},
+        {"args": ["!**word**."], "expected": [1]}
+      ]
+    }
+  },
+  {
+    "id": "general-regex-trail-speeds",
+    "category": "regex",
+    "difficulty": "easy",
+    "split": "replay",
+    "signature": "solve(text)",
+    "prompt": "Extract integer speed readings ending in km/h, optionally with one ASCII space before km/h. The reading has one or more ASCII digits. It may not start immediately after an ASCII letter, digit or underscore, and km/h may not end immediately before one. Return the integers in text order, keeping repeats. No matches gives [].",
+    "reference_solution": "import re\n\ndef solve(text):\n    pattern = r\"(?<![A-Za-z0-9_])([0-9]+) ?km/h(?![A-Za-z0-9_])\"\n    return [int(value) for value in re.findall(pattern, text)]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [""], "expected": []},
+        {"args": ["7 km/h; 18km/h"], "expected": [7, 18]},
+        {"args": ["007km/h 007km/h"], "expected": [7, 7]},
+        {"args": ["v45km/h 3  km/h 10km/hx"], "expected": []},
+        {"args": ["-6km/h 5KM/H"], "expected": [6]},
+        {"args": ["\u00e95km/h\u754c \u0663km/h"], "expected": [5]}
+      ]
+    }
+  },
+  {
+    "id": "general-regex-inverted-groups",
+    "category": "regex",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(line)",
+    "prompt": "Rewrite each nonoverlapping coordinate marker @x,y as @y,x, where x and y each contain an optional ASCII minus and then one or more ASCII digits. A marker cannot be followed immediately by an ASCII letter, digit, underscore or comma. Preserve the original numeric spelling, all other characters and the order of markers. Empty input remains empty.",
+    "reference_solution": "import re\n\ndef solve(line):\n    pattern = r\"@(-?[0-9]+),(-?[0-9]+)(?![A-Za-z0-9_,])\"\n    return re.sub(pattern, r\"@\\2,\\1\", line)\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [""], "expected": ""},
+        {"args": ["go @1,2 then @-3,4"], "expected": "go @2,1 then @4,-3"},
+        {"args": ["@01,-00"], "expected": "@-00,01"},
+        {"args": ["@1,2a @1,23x @1,2,3"], "expected": "@1,2a @1,23x @1,2,3"},
+        {"args": ["@@7,-8\n@1,1"], "expected": "@@-8,7\n@1,1"},
+        {"args": ["@1,\u0662 and @5,6\u00e9"], "expected": "@1,\u0662 and @6,5\u00e9"}
+      ]
+    }
+  },
+  {
+    "id": "general-regex-serial-overlap",
+    "category": "regex",
+    "difficulty": "medium",
+    "split": "eval",
+    "signature": "solve(text)",
+    "prompt": "Find every three-character fragment made of an ASCII uppercase letter, then an ASCII digit, then the exact same letter as the first. Matches may overlap and need no boundaries. Return [zero-based start, fragment] pairs in increasing start order, or [] when none match.",
+    "reference_solution": "import re\n\ndef solve(text):\n    return [[match.start(), match[1]] for match in re.finditer(r\"(?=(([A-Z])[0-9]\\2))\", text)]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [""], "expected": []},
+        {"args": ["A1A2A"], "expected": [[0, "A1A"], [2, "A2A"]]},
+        {"args": ["B0BC4C"], "expected": [[0, "B0B"], [3, "C4C"]]},
+        {"args": ["a1a A\u0661A A1B"], "expected": []},
+        {"args": ["XXD9D!"], "expected": [[2, "D9D"]]},
+        {"args": ["Z9Z Z9Z"], "expected": [[0, "Z9Z"], [4, "Z9Z"]]}
+      ]
+    }
+  },
+  {
+    "id": "general-regex-dated-heading",
+    "category": "regex",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(lines)",
+    "prompt": "Extract dated headings from a list of strings. A heading starts at the very first character with four ASCII digits, slash, two digits, slash, two digits, exactly one ASCII space and one or more ASCII capital letters. The capital letters must consume the rest of the string. Do not validate calendar dates. Return [date string, label] pairs in input order, or [] when no heading qualifies.",
+    "reference_solution": "import re\n\ndef solve(lines):\n    pattern = re.compile(r\"([0-9]{4}/[0-9]{2}/[0-9]{2}) ([A-Z]+)\")\n    result = []\n    for line in lines:\n        match = pattern.fullmatch(line)\n        if match:\n            result.append([match[1], match[2]])\n    return result\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[]], "expected": []},
+        {"args": [["2024/02/29 OPEN", "2024/20/99 END"]], "expected": [["2024/02/29", "OPEN"], ["2024/20/99", "END"]]},
+        {"args": [[" 2024/01/02 A", "2024/01/02 A\n"]], "expected": []},
+        {"args": [["9876/00/00 X"]], "expected": [["9876/00/00", "X"]]},
+        {"args": [["0001/02/03  A", "0001/02/03 A B", "0001/02/03 C"]], "expected": [["0001/02/03", "C"]]},
+        {"args": [["2026/01/02 A", "2026/01/02 A", "2026/1/02 A"]], "expected": [["2026/01/02", "A"], ["2026/01/02", "A"]]}
+      ]
+    }
+  },
+  {
+    "id": "general-regex-marked-sections",
+    "category": "regex",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(text)",
+    "prompt": "Extract the contents between matching lowercase named tags of the form <name>content</name>. A name is one or more ASCII lowercase letters. Content can contain spaces, newlines or be empty, but cannot contain < or >. Ignore anything else and return [name, content] pairs for nonoverlapping matches in text order, or [] if none match.",
+    "reference_solution": "import re\n\ndef solve(text):\n    return [list(pair) for pair in re.findall(r\"<([a-z]+)>([^<>]*)</\\1>\", text)]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [""], "expected": []},
+        {"args": ["<a></a><note>a\nb</note>"], "expected": [["a", ""], ["note", "a\nb"]]},
+        {"args": ["<x>one</y>"], "expected": []},
+        {"args": ["<a><b>inside</b></a>"], "expected": [["b", "inside"]]},
+        {"args": ["<foo> x </foo> <Foo>N</Foo>"], "expected": [["foo", " x "]]},
+        {"args": ["<a>1</a><a>2</a>"], "expected": [["a", "1"], ["a", "2"]]}
+      ]
+    }
+  },
+  {
+    "id": "general-regex-masked-comments",
+    "category": "regex",
+    "difficulty": "hard",
+    "split": "eval",
+    "signature": "solve(lines)",
+    "prompt": "Parse lines formatted as an ASCII uppercase label, then = and a double-quoted value. Inside quotes, a backslash escapes exactly the next character (including a quote or backslash) and is omitted. Outside quotes the only allowable trailing text is optional ASCII spaces and an optional # comment. Values may be empty. Lines have no newlines. Return [label, decoded value] pairs in input order and skip malformed lines.",
+    "reference_solution": "import re\n\ndef solve(lines):\n    pattern = re.compile(r'([A-Z]+)=\"((?:[^\"\\\\]|\\\\.)*)\" *(?:#.*)?')\n    result = []\n    for line in lines:\n        match = pattern.fullmatch(line)\n        if match:\n            result.append([match[1], re.sub(r'\\\\(.)', r'\\1', match[2])])\n    return result\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[]], "expected": []},
+        {"args": [["A=\"\"", "MODE=\"on\" # test"]], "expected": [["A", ""], ["MODE", "on"]]},
+        {"args": [["R=\"a\\\"b\\\\c\"", "T=\"#\"#outer"]], "expected": [["R", "a\"b\\c"], ["T", "#"]]},
+        {"args": [["bad=\"x\"", "A =\"y\"", "R=\"z\" junk"]], "expected": []},
+        {"args": [["A=\"unterminated", "B=\"ok\"  ", "C=\"end\\\""]], "expected": [["B", "ok"]]},
+        {"args": [["X=\"\\z\"", "X=\"x\""]], "expected": [["X", "z"], ["X", "x"]]}
+      ]
+    }
+  },
+  {
+    "id": "general-regex-prefix-context",
+    "category": "regex",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(text)",
+    "prompt": "Find bracketed labels [abc] whose content has one or more lowercase ASCII letters. Count backslashes immediately before the opening bracket: an odd count escapes the marker and it is skipped, while an even count permits it. Return [opening bracket index, label] in text order. Return [] for no matches.",
+    "reference_solution": "import re\n\ndef solve(text):\n    result = []\n    for match in re.finditer(r\"\\[([a-z]+)\\]\", text):\n        start = match.start()\n        previous = start\n        while previous and text[previous - 1] == \"\\\\\":\n            previous -= 1\n        if (start - previous) % 2 == 0:\n            result.append([start, match[1]])\n    return result\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [""], "expected": []},
+        {"args": ["[abc]x[ab]"], "expected": [[0, "abc"], [6, "ab"]]},
+        {"args": ["\\[a] \\\\[b] \\\\\\[c]"], "expected": [[7, "b"]]},
+        {"args": ["[A] [] [a1]"], "expected": []},
+        {"args": ["[[hi]]"], "expected": [[1, "hi"]]},
+        {"args": ["x\\y[a][b]"], "expected": [[3, "a"], [6, "b"]]}
+      ]
+    }
+  },
+  {
+    "id": "general-regex-log-spans",
+    "category": "regex",
+    "difficulty": "hard",
+    "split": "replay",
+    "signature": "solve(text)",
+    "prompt": "Read newline-separated event logs. Extract lines starting with an ASCII unsigned integer, one space, one of OPEN or CLOSE, one space and a lowercase ASCII label. The entire line must match. Pair each CLOSE with the latest prior unpaired OPEN of the same label; ignore events without a partner. Return [label, open integer, close integer] rows in closing-line order. Integer fields are identifiers and need not be increasing. Empty text gives [].",
+    "reference_solution": "import re\nfrom collections import defaultdict\n\ndef solve(text):\n    waiting = defaultdict(list)\n    pairs = []\n    pattern = re.compile(r\"([0-9]+) (OPEN|CLOSE) ([a-z]+)\")\n    for line in text.split(\"\\n\"):\n        match = pattern.fullmatch(line)\n        if match:\n            number, phase, label = match.groups()\n            if phase == \"OPEN\":\n                waiting[label].append(int(number))\n            elif waiting[label]:\n                pairs.append([label, waiting[label].pop(), int(number)])\n    return pairs\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [""], "expected": []},
+        {"args": ["1 OPEN a\n2 CLOSE a"], "expected": [["a", 1, 2]]},
+        {"args": ["1 OPEN a\n2 OPEN a\n3 CLOSE a\n4 CLOSE a"], "expected": [["a", 2, 3], ["a", 1, 4]]},
+        {"args": ["7 CLOSE x\n0 OPEN x\n6 CLOSE x\n1 OPEN z"], "expected": [["x", 0, 6]]},
+        {"args": ["1 OPEN A\n2 CLOSE A\n0009 OPEN q\n1 CLOSE q"], "expected": [["q", 9, 1]]},
+        {"args": ["1 OPEN a\n2 OPEN b\n3 CLOSE b\n4 CLOSE a\n5 CLOSE b"], "expected": [["b", 2, 3], ["a", 1, 4]]}
+      ]
+    }
+  },
+  {
+    "id": "general-regex-redact-column",
+    "category": "regex",
+    "difficulty": "hard",
+    "split": "eval",
+    "signature": "solve(text)",
+    "prompt": "In newline-separated text, a field starts at a line beginning or immediately after a semicolon. Redact each unquoted field of the exact form CODE= followed by one or more ASCII digits and ending at a semicolon or line end. Replace only the digits with the same number of * characters. A semicolon inside a double-quoted region does not start a field. Quotes can occur anywhere, toggle quote state, and never contain escapes. Reset quote state each line. Preserve all delimiters and other text; empty text stays empty.",
+    "reference_solution": "import re\n\ndef solve(text):\n    pattern = re.compile(r'CODE=([0-9]+)')\n    result = []\n    for line in text.split(\"\\n\"):\n        start = 0\n        quoted = False\n        parts = []\n        for index, char in enumerate(line):\n            if char == '\"':\n                quoted = not quoted\n            elif char == \";\" and not quoted:\n                field = line[start:index]\n                match = pattern.fullmatch(field)\n                parts.append(\"CODE=\" + \"*\" * len(match[1]) if match else field)\n                start = index + 1\n        field = line[start:]\n        match = pattern.fullmatch(field)\n        parts.append(\"CODE=\" + \"*\" * len(match[1]) if match else field)\n        result.append(\";\".join(parts))\n    return \"\\n\".join(result)\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [""], "expected": ""},
+        {"args": ["CODE=11;CODE=3;"], "expected": "CODE=**;CODE=*;"},
+        {"args": ["\"text;CODE=9\";CODE=7"], "expected": "\"text;CODE=9\";CODE=*"},
+        {"args": ["CODE=\u0662;CODE=7 ; XCODE=1"], "expected": "CODE=\u0662;CODE=7 ; XCODE=1"},
+        {"args": ["\"oops;CODE=8\nCODE=42"], "expected": "\"oops;CODE=8\nCODE=**"},
+        {"args": ["FIELD=\"x\";CODE=25\n;CODE=0"], "expected": "FIELD=\"x\";CODE=**\n;CODE=*"},
+        {"args": ["CODE=042\"suffix\";CODE=9"], "expected": "CODE=042\"suffix\";CODE=*"}
+      ]
+    }
+  }
+]

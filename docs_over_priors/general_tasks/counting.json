@@ -1,0 +1,304 @@
+[
+  {
+    "id": "general-counting-inventory-delta",
+    "category": "counting",
+    "difficulty": "easy",
+    "split": "replay",
+    "signature": "solve(received, shipped)",
+    "prompt": "Count received minus shipped units per product name, where each list entry represents one unit. Return a dictionary whose keys are product names and values are integer balances. Include negative balances but omit zero balances. Both lists may be empty.",
+    "reference_solution": "from collections import Counter\n\ndef solve(received, shipped):\n    totals = Counter(received)\n    totals.subtract(shipped)\n    return {name: count for name, count in totals.items() if count}\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], []], "expected": {"dict": []}},
+        {"args": [["a", "a"], ["a"]], "expected": {"dict": [["a", 1]]}},
+        {"args": [["x"], ["x"]], "expected": {"dict": []}},
+        {"args": [[], ["y", "a", "y"]], "expected": {"dict": [["y", -2], ["a", -1]]}},
+        {"args": [["k", "x"], ["q", "q", "x"]], "expected": {"dict": [["k", 1], ["q", -2]]}},
+        {"args": [["A", "a"], []], "expected": {"dict": [["A", 1], ["a", 1]]}}
+      ]
+    }
+  },
+  {
+    "id": "general-counting-two-visits",
+    "category": "counting",
+    "difficulty": "easy",
+    "split": "replay",
+    "signature": "solve(visitors)",
+    "prompt": "Return visitor IDs that appear exactly twice, ordered by the position of their first occurrence. IDs are case-sensitive strings and empty strings are valid. An empty list or no matches yields [].",
+    "reference_solution": "from collections import Counter\n\ndef solve(visitors):\n    return [visitor for visitor, count in Counter(visitors).items() if count == 2]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[]], "expected": []},
+        {"args": [["x", "y", "y", "x"]], "expected": ["x", "y"]},
+        {"args": [["a", "a", "a", "b", "b"]], "expected": ["b"]},
+        {"args": [["", "", "A", "a"]], "expected": [""]},
+        {"args": [["u", "v"]], "expected": []},
+        {"args": [["b", "a", "b", "c", "a", "c"]], "expected": ["b", "a", "c"]}
+      ]
+    }
+  },
+  {
+    "id": "general-counting-remaining-copies",
+    "category": "counting",
+    "difficulty": "easy",
+    "split": "eval",
+    "signature": "solve(stock, used)",
+    "prompt": "For every name in used, remove the earliest still available occurrence of that name from stock. Ignore requests that have no matching copy. Return the remaining names in original stock order; either input list may be empty.",
+    "reference_solution": "from collections import Counter\n\ndef solve(stock, used):\n    pending = Counter(used)\n    remaining = []\n    for name in stock:\n        if pending[name]:\n            pending[name] -= 1\n        else:\n            remaining.append(name)\n    return remaining\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], ["x"]], "expected": []},
+        {"args": [["x", "y", "x", "y"], ["x"]], "expected": ["y", "x", "y"]},
+        {"args": [["a", "b"], []], "expected": ["a", "b"]},
+        {"args": [["q", "q", "a"], ["q", "q", "q"]], "expected": ["a"]},
+        {"args": [["A", "a", ""], ["", "a"]], "expected": ["A"]},
+        {"args": [["a", "b", "a", "c", "b"], ["b", "a", "b"]], "expected": ["a", "c"]}
+      ]
+    }
+  },
+  {
+    "id": "general-counting-vote-leaders",
+    "category": "counting",
+    "difficulty": "easy",
+    "split": "replay",
+    "signature": "solve(votes)",
+    "prompt": "Return all candidate IDs tied for the highest count of votes, ordered by first vote appearance for each candidate. Votes is a list of case-sensitive strings. With no votes return [].",
+    "reference_solution": "from collections import Counter\n\ndef solve(votes):\n    counts = Counter(votes)\n    most = max(counts.values(), default=0)\n    return [candidate for candidate, count in counts.items() if count == most]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[]], "expected": []},
+        {"args": [["X"]], "expected": ["X"]},
+        {"args": [["b", "a", "a", "b", "c"]], "expected": ["b", "a"]},
+        {"args": [["u", "v", "w"]], "expected": ["u", "v", "w"]},
+        {"args": [["z", "a", "z", "a", "a"]], "expected": ["a"]},
+        {"args": [["", "b", ""]], "expected": [""]}
+      ]
+    }
+  },
+  {
+    "id": "general-counting-association-counts",
+    "category": "counting",
+    "difficulty": "easy",
+    "split": "replay",
+    "signature": "solve(records)",
+    "prompt": "Each [topic, reader] record is a visit. Return a dictionary from topic to the number of distinct readers for that topic. Repeated visits by the same reader to one topic count once. Topics and readers are case-sensitive strings. Empty input gives {}.",
+    "reference_solution": "from collections import defaultdict\n\ndef solve(records):\n    readers = defaultdict(set)\n    for topic, reader in records:\n        readers[topic].add(reader)\n    return {topic: len(names) for topic, names in readers.items()}\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[]], "expected": {"dict": []}},
+        {"args": [[["t", "u"]]], "expected": {"dict": [["t", 1]]}},
+        {"args": [[["t", "u"], ["t", "u"]]], "expected": {"dict": [["t", 1]]}},
+        {"args": [[["t", "u"], ["s", "u"], ["s", "v"]]], "expected": {"dict": [["t", 1], ["s", 2]]}},
+        {"args": [[["", ""], ["", "X"], ["", "x"]]], "expected": {"dict": [["", 3]]}},
+        {"args": [[["b", "q"], ["a", "p"], ["b", "p"]]], "expected": {"dict": [["b", 2], ["a", 1]]}}
+      ]
+    }
+  },
+  {
+    "id": "general-counting-coattendance",
+    "category": "counting",
+    "difficulty": "medium",
+    "split": "eval",
+    "signature": "solve(sessions)",
+    "prompt": "Each session is a list of attendee names. Count sessions attended together by each unordered pair of different names. Repeated names within a session count once. Return [first name, second name, count] rows with each pair internally in ascending Python string order, and sort rows by that pair. Empty inputs or no pairs give [].",
+    "reference_solution": "from collections import Counter\nfrom itertools import combinations\n\ndef solve(sessions):\n    counts = Counter()\n    for session in sessions:\n        counts.update(combinations(sorted(set(session)), 2))\n    return [[first, second, count] for (first, second), count in sorted(counts.items())]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[]], "expected": []},
+        {"args": [[[], ["a"]]], "expected": []},
+        {"args": [[["z", "a", "z"]]], "expected": [["a", "z", 1]]},
+        {"args": [[["c", "a", "b"], ["b", "a"], ["c"]]], "expected": [["a", "b", 2], ["a", "c", 1], ["b", "c", 1]]},
+        {"args": [[["A", "a"], ["a", "A"]]], "expected": [["A", "a", 2]]},
+        {"args": [[["c", "b"], ["a", "a", "b"]]], "expected": [["a", "b", 1], ["b", "c", 1]]}
+      ]
+    }
+  },
+  {
+    "id": "general-counting-status-transitions",
+    "category": "counting",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(states)",
+    "prompt": "Count changes between adjacent case-sensitive state strings. Return [old state, new state, count] rows ordered by when each transition first occurred. Ignore adjacent equal states. A list with no state changes gives [].",
+    "reference_solution": "from collections import Counter\n\ndef solve(states):\n    transitions = Counter((old, new) for old, new in zip(states, states[1:]) if old != new)\n    return [[old, new, count] for (old, new), count in transitions.items()]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[]], "expected": []},
+        {"args": [["a", "a"]], "expected": []},
+        {"args": [["z", "b", "z", "b"]], "expected": [["z", "b", 2], ["b", "z", 1]]},
+        {"args": [["a", "b", "b", "c"]], "expected": [["a", "b", 1], ["b", "c", 1]]},
+        {"args": [["", "ok", "", ""]], "expected": [["", "ok", 1], ["ok", "", 1]]},
+        {"args": [["Hi", "hi"]], "expected": [["Hi", "hi", 1]]}
+      ]
+    }
+  },
+  {
+    "id": "general-counting-bounded-frequency",
+    "category": "counting",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(labels, lower, upper)",
+    "prompt": "Return labels whose total frequency lies between lower and upper inclusive. Both bounds are integers. Order by descending frequency, breaking ties by ascending Python string order. The labels are strings and a reversed interval or empty list returns [].",
+    "reference_solution": "from collections import Counter\n\ndef solve(labels, lower, upper):\n    counts = Counter(labels)\n    wanted = [label for label in counts if lower <= counts[label] <= upper]\n    return sorted(wanted, key=lambda label: (-counts[label], label))\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], 0, 9], "expected": []},
+        {"args": [["b", "a", "c", "c"], 1, 2], "expected": ["c", "a", "b"]},
+        {"args": [["q", "a", "q"], 2, 2], "expected": ["q"]},
+        {"args": [["x"], 2, 1], "expected": []},
+        {"args": [["", "b", "", "b", "a"], 0, 3], "expected": ["", "b", "a"]},
+        {"args": [["a", "b", "b", "c", "c", "c"], 1, 2], "expected": ["b", "a"]}
+      ]
+    }
+  },
+  {
+    "id": "general-counting-return-codes",
+    "category": "counting",
+    "difficulty": "medium",
+    "split": "eval",
+    "signature": "solve(batches)",
+    "prompt": "For every integer status code found in the batch lists, count how many batches contain it an odd number of times. Omit codes with a zero count. Return [code, odd-batch count] rows sorted by ascending numeric code. An empty input or no qualifying code gives [].",
+    "reference_solution": "from collections import Counter\n\ndef solve(batches):\n    totals = Counter()\n    for batch in batches:\n        totals.update(code for code, count in Counter(batch).items() if count % 2)\n    return [[code, count] for code, count in sorted(totals.items())]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[]], "expected": []},
+        {"args": [[[], [0, 0]]], "expected": []},
+        {"args": [[[3, 3, 3], [3], [2, 2]]], "expected": [[3, 2]]},
+        {"args": [[[-2, 0, 1], [1, -2, -2], [0]]], "expected": [[-2, 1], [0, 2], [1, 2]]},
+        {"args": [[[2, 3, 2, 3], [4]]], "expected": [[4, 1]]},
+        {"args": [[[5], [1], [-4]]], "expected": [[-4, 1], [1, 1], [5, 1]]}
+      ]
+    }
+  },
+  {
+    "id": "general-counting-shortage-at-close",
+    "category": "counting",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(orders, shipments)",
+    "prompt": "Each [product, quantity] entry uses a string name and a nonnegative integer. Return [product, unshipped quantity] for products whose total ordered quantity exceeds total shipped. Ignore surplus shipments. Order by the first occurrence of a product in orders, even if that occurrence had quantity zero. No shortage gives [].",
+    "reference_solution": "from collections import Counter\n\ndef solve(orders, shipments):\n    balances = Counter()\n    for product, quantity in orders:\n        balances[product] += quantity\n    for product, quantity in shipments:\n        balances[product] -= quantity\n    return [[product, quantity] for product, quantity in balances.items() if quantity > 0]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], [["p", 3]]], "expected": []},
+        {"args": [[["b", 3], ["a", 1], ["b", 2]], [["b", 2]]], "expected": [["b", 3], ["a", 1]]},
+        {"args": [[["a", 3]], [["a", 4]]], "expected": []},
+        {"args": [[["b", 0], ["a", 2], ["b", 3]], []], "expected": [["b", 3], ["a", 2]]},
+        {"args": [[["x", 7]], [["x", 5], ["x", 2]]], "expected": []},
+        {"args": [[["k", 0], ["q", 9]], [["z", 7], ["q", 4]]], "expected": [["q", 5]]}
+      ]
+    }
+  },
+  {
+    "id": "general-counting-character-stock",
+    "category": "counting",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(letters, requests)",
+    "prompt": "Count how many request strings can each be assembled from letters. Every character consumes one matching character, with case and whitespace significant. The same stock is available afresh per request. An empty request is feasible and duplicate requests are counted independently. No requests gives zero.",
+    "reference_solution": "from collections import Counter\n\ndef solve(letters, requests):\n    stock = Counter(letters)\n    return sum(not (Counter(request) - stock) for request in requests)\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": ["", []], "expected": 0},
+        {"args": ["", ["", "a", ""]], "expected": 2},
+        {"args": ["aab", ["aba", "aaa", "ab", "ab"]], "expected": 3},
+        {"args": ["a A", ["A a", "Aa", "aa", " "]], "expected": 3},
+        {"args": ["\u00e9\u00e9", ["\u00e9", "\u00e9\u00e9\u00e9"]], "expected": 1},
+        {"args": ["rst", ["trs", "z", ""]], "expected": 2}
+      ]
+    }
+  },
+  {
+    "id": "general-counting-balance-pairs",
+    "category": "counting",
+    "difficulty": "medium",
+    "split": "eval",
+    "signature": "solve(values, total)",
+    "prompt": "Count pairs of distinct list positions whose integer values sum to total. A pair is unordered, so each index pair counts once. Repeated values at different positions are separate choices. With fewer than two values, return zero.",
+    "reference_solution": "from collections import Counter\n\ndef solve(values, total):\n    seen = Counter()\n    pairs = 0\n    for value in values:\n        pairs += seen[total - value]\n        seen[value] += 1\n    return pairs\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], 0], "expected": 0},
+        {"args": [[6], 12], "expected": 0},
+        {"args": [[3, 3, 3, 3], 6], "expected": 6},
+        {"args": [[-2, -1, 0, 1, 2, 2], 0], "expected": 3},
+        {"args": [[1, 2, 4, 7], 20], "expected": 0},
+        {"args": [[1, 2, 2, 1, 3, 0], 3], "expected": 5}
+      ]
+    }
+  },
+  {
+    "id": "general-counting-distinct-windows",
+    "category": "counting",
+    "difficulty": "hard",
+    "split": "replay",
+    "signature": "solve(labels, width)",
+    "prompt": "Return the number of distinct string labels in each contiguous window of exactly width entries, in order by start position. Width is a positive integer. Return [] if there is no full window. The list can contain up to 100,000 entries.",
+    "reference_solution": "from collections import Counter\n\ndef solve(labels, width):\n    counts = Counter()\n    result = []\n    for index, label in enumerate(labels):\n        counts[label] += 1\n        if index >= width:\n            old = labels[index - width]\n            counts[old] -= 1\n            if counts[old] == 0:\n                del counts[old]\n        if index + 1 >= width:\n            result.append(len(counts))\n    return result\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], 1], "expected": []},
+        {"args": [["a", "b", "a", "a", "c"], 3], "expected": [2, 2, 2]},
+        {"args": [["", ""], 2], "expected": [1]},
+        {"args": [["z"], 2], "expected": []},
+        {"args": [["a", "b", "c"], 1], "expected": [1, 1, 1]},
+        {"args": [["a", "a", "b", "c", "c", "a"], 2], "expected": [1, 2, 2, 1, 2]}
+      ]
+    }
+  },
+  {
+    "id": "general-counting-shortest-order-cover",
+    "category": "counting",
+    "difficulty": "hard",
+    "split": "replay",
+    "signature": "solve(stream, required)",
+    "prompt": "Find the shortest contiguous portion of a product stream containing all names in required with at least their required multiplicities. Return [start, exclusive end] using zero-based indexes. Break ties by earliest start. Empty required gives [0, 0]; an impossible nonempty request gives None.",
+    "reference_solution": "from collections import Counter\n\ndef solve(stream, required):\n    if not required:\n        return [0, 0]\n    missing = len(required)\n    need = Counter(required)\n    left = 0\n    best = None\n    for right, label in enumerate(stream, 1):\n        if need[label] > 0:\n            missing -= 1\n        need[label] -= 1\n        while missing == 0:\n            if best is None or right - left < best[1] - best[0]:\n                best = [left, right]\n            leaving = stream[left]\n            need[leaving] += 1\n            if need[leaving] > 0:\n                missing += 1\n            left += 1\n    return best\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], []], "expected": [0, 0]},
+        {"args": [[], ["x"]], "expected": null},
+        {"args": [["a", "z", "a", "b", "a"], ["a", "a", "b"]], "expected": [2, 5]},
+        {"args": [["b", "a", "a", "b"], ["a", "b"]], "expected": [0, 2]},
+        {"args": [["x", "x", "y"], ["y"]], "expected": [2, 3]},
+        {"args": [["u", "v"], ["v", "v"]], "expected": null},
+        {"args": [["q", "a", "z", "b"], ["b", "a"]], "expected": [1, 4]}
+      ]
+    }
+  },
+  {
+    "id": "general-counting-sum-segments",
+    "category": "counting",
+    "difficulty": "hard",
+    "split": "eval",
+    "signature": "solve(values, target)",
+    "prompt": "Count all nonempty contiguous segments of the integer list whose sum is target. Count segments separately by their start and end positions. Negative values and zeros are allowed, and an empty list contributes zero. The list may hold up to 100,000 entries.",
+    "reference_solution": "from collections import Counter\n\ndef solve(values, target):\n    prefixes = Counter({0: 1})\n    total = result = 0\n    for value in values:\n        total += value\n        result += prefixes[total - target]\n        prefixes[total] += 1\n    return result\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], 0], "expected": 0},
+        {"args": [[0, 0, 0], 0], "expected": 6},
+        {"args": [[2, -2, 2, -2], 0], "expected": 4},
+        {"args": [[1, 2, 3], 3], "expected": 2},
+        {"args": [[-4, -1, -4, 2], -5], "expected": 2},
+        {"args": [[1, 1, 1, 1], 2], "expected": 3},
+        {"args": [[5, 10], -5], "expected": 0}
+      ]
+    }
+  }
+]

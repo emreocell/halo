@@ -1,0 +1,312 @@
+[
+  {
+    "id": "general-strings-initial-board",
+    "category": "strings",
+    "difficulty": "easy",
+    "split": "replay",
+    "signature": "solve(names)",
+    "prompt": "Make a list of badges from names. For each name, split on whitespace and join the uppercase first character of each word with periods, without a trailing period. Keep input order and duplicates. Blank names make empty badges; an empty list makes no badges.",
+    "reference_solution": "def solve(names):\n    return [\".\".join(word[0].upper() for word in name.split()) for name in names]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[]], "expected": []},
+        {"args": [["  "]], "expected": [""]},
+        {"args": [["Ari", "noor ali"]], "expected": ["A", "N.A"]},
+        {"args": [["m. smith", "Ari", "Ari"]], "expected": ["M.S", "A", "A"]},
+        {"args": [["\u00e9va\t\u00f8le"]], "expected": ["\u00c9.\u00d8"]},
+        {"args": [["Luz  de\nSol", "  J.K. "]], "expected": ["L.D.S", "J"]}
+      ]
+    }
+  },
+  {
+    "id": "general-strings-discard-annotation",
+    "category": "strings",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(text)",
+    "prompt": "An editorial note starts at the first unescaped #. A # is escaped when immediately preceded by an odd number of consecutive backslashes. Return everything before the note, preserving whitespace and backslashes exactly. Return the whole string when there is no note, including for empty text.",
+    "reference_solution": "def solve(text):\n    slashes = 0\n    for index, char in enumerate(text):\n        if char == \"#\" and slashes % 2 == 0:\n            return text[:index]\n        slashes = slashes + 1 if char == \"\\\\\" else 0\n    return text\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [""], "expected": ""},
+        {"args": ["top # note"], "expected": "top "},
+        {"args": ["# all"], "expected": ""},
+        {"args": ["side\\#tag # note"], "expected": "side\\#tag "},
+        {"args": ["a\\\\#b"], "expected": "a\\\\"},
+        {"args": ["one\\\\\\#two"], "expected": "one\\\\\\#two"},
+        {"args": ["a\t b"], "expected": "a\t b"}
+      ]
+    }
+  },
+  {
+    "id": "general-strings-redact-tail",
+    "category": "strings",
+    "difficulty": "easy",
+    "split": "eval",
+    "signature": "solve(labels, visible)",
+    "prompt": "For each label, replace every character except its last visible characters with *. Visible is a nonnegative integer; when zero, mask everything. Labels shorter than or equal to visible are kept. Return a list in input order, including empty strings; no labels gives an empty list.",
+    "reference_solution": "def solve(labels, visible):\n    result = []\n    for label in labels:\n        hidden = max(0, len(label) - visible)\n        result.append(\"*\" * hidden + label[hidden:])\n    return result\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], 4], "expected": []},
+        {"args": [["abc", ""], 0], "expected": ["***", ""]},
+        {"args": [["ABCDE", "xy"], 2], "expected": ["***DE", "xy"]},
+        {"args": [["\u754c\u9762", "abc"], 1], "expected": ["*\u9762", "**c"]},
+        {"args": [["ab", "cd"], 2], "expected": ["ab", "cd"]},
+        {"args": [["", "123"], 9], "expected": ["", "123"]}
+      ]
+    }
+  },
+  {
+    "id": "general-strings-opening-caption",
+    "category": "strings",
+    "difficulty": "easy",
+    "split": "replay",
+    "signature": "solve(lines, fallback)",
+    "prompt": "Find the first nonblank line of a caption and return it stripped of surrounding whitespace. Blank means empty after stripping with Python's whitespace rules. If all lines are blank or there are no lines, return fallback exactly as supplied.",
+    "reference_solution": "def solve(lines, fallback):\n    for line in lines:\n        caption = line.strip()\n        if caption:\n            return caption\n    return fallback\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], "  none "], "expected": "  none "},
+        {"args": [["\t", "", " / "], "-"], "expected": "/"},
+        {"args": [[" first ", "later"], ""], "expected": "first"},
+        {"args": [["\u2003", " ", "e  f"], "z"], "expected": "e  f"},
+        {"args": [["\n", "\t"], "empty"], "expected": "empty"},
+        {"args": [["0", "1"], "x"], "expected": "0"}
+      ]
+    }
+  },
+  {
+    "id": "general-strings-label-names",
+    "category": "strings",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(labels)",
+    "prompt": "Remove duplicate product labels under Unicode casefolding after trimming surrounding whitespace. Drop labels that are empty after trimming. Keep the trimmed spelling of the first occurrence and return the resulting labels in encounter order. An empty input gives an empty list.",
+    "reference_solution": "def solve(labels):\n    seen = set()\n    result = []\n    for label in labels:\n        clean = label.strip()\n        folded = clean.casefold()\n        if clean and folded not in seen:\n            seen.add(folded)\n            result.append(clean)\n    return result\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[]], "expected": []},
+        {"args": [[" Hi ", "hI", "HOW"]], "expected": ["Hi", "HOW"]},
+        {"args": [["Stra\u00dfe", "STRASSE ", "\u00e9", "e"]], "expected": ["Stra\u00dfe", "\u00e9", "e"]},
+        {"args": [["", " ", "\t"]], "expected": []},
+        {"args": [["B", "a", "b", "A", "C"]], "expected": ["B", "a", "C"]},
+        {"args": [["alpha beta", "alpha  beta"]], "expected": ["alpha beta", "alpha  beta"]}
+      ]
+    }
+  },
+  {
+    "id": "general-strings-revision-window",
+    "category": "strings",
+    "difficulty": "medium",
+    "split": "eval",
+    "signature": "solve(old, new)",
+    "prompt": "Two versions of a text share an unchanged beginning and ending. First remove their longest common prefix, then their longest common suffix from the remaining strings. Return [prefix length, removed middle, inserted middle]. The suffix cannot reuse a character from the prefix. Identical strings give their length and two empty strings.",
+    "reference_solution": "def solve(old, new):\n    left = 0\n    while left < min(len(old), len(new)) and old[left] == new[left]:\n        left += 1\n    right = 0\n    while right < min(len(old), len(new)) - left and old[-1 - right] == new[-1 - right]:\n        right += 1\n    return [left, old[left:len(old) - right], new[left:len(new) - right]]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": ["", ""], "expected": [0, "", ""]},
+        {"args": ["abc", "abc"], "expected": [3, "", ""]},
+        {"args": ["cat blue", "cat red"], "expected": [4, "blue", "red"]},
+        {"args": ["oooo", "oo"], "expected": [2, "oo", ""]},
+        {"args": ["", "go"], "expected": [0, "", "go"]},
+        {"args": ["new cat", "old cat"], "expected": [0, "new", "old"]},
+        {"args": ["abc", "ab"], "expected": [2, "c", ""]}
+      ]
+    }
+  },
+  {
+    "id": "general-strings-relay-word",
+    "category": "strings",
+    "difficulty": "easy",
+    "split": "replay",
+    "signature": "solve(text)",
+    "prompt": "Return the center character of the longest whitespace-delimited word in text. For an even length return the two center characters in their original order. At equal lengths use the first word. Return an empty string if no word is present. Punctuation is part of a word.",
+    "reference_solution": "def solve(text):\n    words = text.split()\n    if not words:\n        return \"\"\n    word = max(words, key=len)\n    return word[(len(word) - 1) // 2:len(word) // 2 + 1]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [""], "expected": ""},
+        {"args": [" a \t bbb cc "], "expected": "b"},
+        {"args": ["test task"], "expected": "es"},
+        {"args": ["st ops-s"], "expected": "s"},
+        {"args": ["\u00e9\u00e0\u00ef\u016f"], "expected": "\u00e0\u00ef"},
+        {"args": ["one, two!"], "expected": "ne"},
+        {"args": ["x"], "expected": "x"}
+      ]
+    }
+  },
+  {
+    "id": "general-strings-repeat-spans",
+    "category": "strings",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(text, threshold)",
+    "prompt": "Find maximal runs of identical characters in text with length at least the positive integer threshold. Return [start index, end index] pairs in text order, with zero-based starts and exclusive ends. Matching is case-sensitive and includes whitespace. Return an empty list if nothing qualifies.",
+    "reference_solution": "from itertools import groupby\n\ndef solve(text, threshold):\n    bounds = []\n    start = 0\n    for _, run in groupby(text):\n        end = start + sum(1 for _ in run)\n        if end - start >= threshold:\n            bounds.append([start, end])\n        start = end\n    return bounds\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": ["", 1], "expected": []},
+        {"args": ["aaa", 3], "expected": [[0, 3]]},
+        {"args": ["aaABBbbb", 2], "expected": [[0, 2], [3, 5], [5, 8]]},
+        {"args": ["aba", 2], "expected": []},
+        {"args": ["abc", 1], "expected": [[0, 1], [1, 2], [2, 3]]},
+        {"args": ["\t\txxx ", 2], "expected": [[0, 2], [2, 5]]},
+        {"args": ["\u00e9\u00e9\u00e9\u00e9", 5], "expected": []}
+      ]
+    }
+  },
+  {
+    "id": "general-strings-quoted-fields",
+    "category": "strings",
+    "difficulty": "medium",
+    "split": "eval",
+    "signature": "solve(line)",
+    "prompt": "Split a line on unescaped commas. A backslash removes the special meaning of the next character and is itself omitted. Keep a terminal backslash literally. Preserve empty fields, whitespace and field order. An empty line has a single empty field.",
+    "reference_solution": "def solve(line):\n    fields = []\n    field = []\n    escaped = False\n    for char in line:\n        if escaped:\n            field.append(char)\n            escaped = False\n        elif char == \"\\\\\":\n            escaped = True\n        elif char == \",\":\n            fields.append(\"\".join(field))\n            field.clear()\n        else:\n            field.append(char)\n    if escaped:\n        field.append(\"\\\\\")\n    return fields + [\"\".join(field)]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [""], "expected": [""]},
+        {"args": [",a,, "], "expected": ["", "a", "", " "]},
+        {"args": ["x\\,y,z"], "expected": ["x,y", "z"]},
+        {"args": ["k\\\\,q"], "expected": ["k\\", "q"]},
+        {"args": ["abc\\"], "expected": ["abc\\"]},
+        {"args": ["\\x,\\,\\,"], "expected": ["x", ",,"]},
+        {"args": ["\\\\\\,,"], "expected": ["\\,", ""]}
+      ]
+    }
+  },
+  {
+    "id": "general-strings-checksum-label",
+    "category": "strings",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(text)",
+    "prompt": "Strip leading and trailing whitespace from text and lowercase ASCII letters. Replace each maximal sequence of characters other than ASCII letters and digits with a single hyphen, then remove edge hyphens. Return the resulting label or 'untitled' when it is empty. Discard non-ASCII letters using the same separator rule.",
+    "reference_solution": "def solve(text):\n    parts = []\n    word = []\n    for char in text:\n        if \"A\" <= char <= \"Z\" or \"a\" <= char <= \"z\" or \"0\" <= char <= \"9\":\n            word.append(char.lower())\n        elif word:\n            parts.append(\"\".join(word))\n            word.clear()\n    if word:\n        parts.append(\"\".join(word))\n    return \"-\".join(parts) or \"untitled\"\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [""], "expected": "untitled"},
+        {"args": ["-- ??"], "expected": "untitled"},
+        {"args": [" First__Draft 2 "], "expected": "first-draft-2"},
+        {"args": ["a\u212ab \u00dfx"], "expected": "a-b-x"},
+        {"args": ["Already-There"], "expected": "already-there"},
+        {"args": ["ABC\uff11\uff120"], "expected": "abc-0"},
+        {"args": ["--Z--"], "expected": "z"}
+      ]
+    }
+  },
+  {
+    "id": "general-strings-version-letter",
+    "category": "strings",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(text, alphabet, step)",
+    "prompt": "Rotate each character found in alphabet by step places around that alphabet, wrapping at both ends. Alphabet contains distinct characters. Leave other characters in place and keep case distinctions. An empty alphabet leaves text unchanged. Text and alphabet are strings and step is any integer.",
+    "reference_solution": "def solve(text, alphabet, step):\n    if not alphabet:\n        return text\n    rotation = step % len(alphabet)\n    mapping = str.maketrans(alphabet, alphabet[rotation:] + alphabet[:rotation])\n    return text.translate(mapping)\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": ["", "abc", 1], "expected": ""},
+        {"args": ["cab?", "abc", 1], "expected": "abc?"},
+        {"args": ["abab", "ab", -3], "expected": "baba"},
+        {"args": ["AAB", "", 5], "expected": "AAB"},
+        {"args": ["a\u0100bA", "a\u0100b", 4], "expected": "\u0100baA"},
+        {"args": ["same", "esam", 8], "expected": "same"}
+      ]
+    }
+  },
+  {
+    "id": "general-strings-balance-line",
+    "category": "strings",
+    "difficulty": "medium",
+    "split": "eval",
+    "signature": "solve(text)",
+    "prompt": "Return the zero-based positions of unmatched parentheses in increasing order. Pair each ) with the most recent unmatched ( that came before it. Ignore other characters. Report both extra closing and extra opening positions and return an empty list if all parentheses match.",
+    "reference_solution": "def solve(text):\n    opening = []\n    extra = []\n    for index, char in enumerate(text):\n        if char == \"(\":\n            opening.append(index)\n        elif char == \")\":\n            if opening:\n                opening.pop()\n            else:\n                extra.append(index)\n    return sorted(extra + opening)\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [""], "expected": []},
+        {"args": [")x("], "expected": [0, 2]},
+        {"args": ["(())"], "expected": []},
+        {"args": ["a(())((x"], "expected": [5, 6]},
+        {"args": ["(()"], "expected": [0]},
+        {"args": [")())("], "expected": [0, 3, 4]},
+        {"args": ["()(word)"], "expected": []}
+      ]
+    }
+  },
+  {
+    "id": "general-strings-indent-snippet",
+    "category": "strings",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(text, prefix)",
+    "prompt": "Reindent a snippet whose lines are separated by newline characters. A line is blank if it contains only ASCII spaces or is empty. Find the smallest number of leading ASCII spaces on any nonblank line, remove that many spaces from each nonblank line and prepend prefix to each. Replace blank lines with empty lines. Preserve newline positions, including a final newline. Tabs count as non-space content.",
+    "reference_solution": "def solve(text, prefix):\n    lines = text.split(\"\\n\")\n    widths = [len(line) - len(line.lstrip(\" \")) for line in lines if line.strip(\" \")]\n    indent = min(widths, default=0)\n    return \"\\n\".join(prefix + line[indent:] if line.strip(\" \") else \"\" for line in lines)\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": ["", "> "], "expected": ""},
+        {"args": ["   \n ", "."], "expected": "\n"},
+        {"args": ["  a\n    b\n", "> "], "expected": "> a\n>   b\n"},
+        {"args": ["\ta\n  b", "|"], "expected": "|\ta\n|  b"},
+        {"args": ["    a  \n b \n  ", ""], "expected": "   a  \nb \n"},
+        {"args": [" x\n\ny", "++"], "expected": "++ x\n\n++y"}
+      ]
+    }
+  },
+  {
+    "id": "general-strings-mosaic-search",
+    "category": "strings",
+    "difficulty": "hard",
+    "split": "replay",
+    "signature": "solve(text, fragments)",
+    "prompt": "Read fragments from left to right and concatenate them conceptually. Find the zero-based start positions of all occurrences of text in that concatenation, including overlapping occurrences and matches crossing fragment boundaries. Return starts in increasing order. Empty text has no matches, as does empty concatenated input.",
+    "reference_solution": "def solve(text, fragments):\n    if not text:\n        return []\n    border = [0] * len(text)\n    matched = 0\n    for index in range(1, len(text)):\n        while matched and text[index] != text[matched]:\n            matched = border[matched - 1]\n        if text[index] == text[matched]:\n            matched += 1\n        border[index] = matched\n    result = []\n    offset = 0\n    matched = 0\n    for fragment in fragments:\n        for char in fragment:\n            while matched and char != text[matched]:\n                matched = border[matched - 1]\n            if char == text[matched]:\n                matched += 1\n                if matched == len(text):\n                    result.append(offset + 1 - matched)\n                    matched = border[matched - 1]\n            offset += 1\n    return result\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": ["", ["abc"]], "expected": []},
+        {"args": ["aba", ["a", "", "ba", "ba"]], "expected": [0, 2]},
+        {"args": ["aa", ["aaaa"]], "expected": [0, 1, 2]},
+        {"args": ["z", []], "expected": []},
+        {"args": ["xy", ["zz", "x", "y", "xy"]], "expected": [2, 4]},
+        {"args": ["ababa", ["aba", "ca", "ba", "ba"]], "expected": [4]},
+        {"args": ["\u00e9", ["\u00e9", "e\u00e9"]], "expected": [0, 2]}
+      ]
+    }
+  },
+  {
+    "id": "general-strings-expand-braces",
+    "category": "strings",
+    "difficulty": "hard",
+    "split": "eval",
+    "signature": "solve(pattern)",
+    "prompt": "Expand a template made of literal ASCII letters, decimal repeat counts and brace groups written like 3{ab}. Groups can nest. Counts are nonnegative, may have several digits and apply only to the following braced group. Concatenate adjacent parts in order. Input is well formed and no intermediate expansion exceeds 10,000 characters. Empty input and zero repeats produce empty text.",
+    "reference_solution": "def solve(pattern):\n    stack = []\n    parts = []\n    count = 0\n    for char in pattern:\n        if char.isdigit():\n            count = count * 10 + int(char)\n        elif char == \"{\":\n            stack.append((parts, count))\n            parts = []\n            count = 0\n        elif char == \"}\":\n            previous, repeat = stack.pop()\n            expanded = \"\".join(parts)\n            previous.append(expanded * repeat if expanded else \"\")\n            parts = previous\n        else:\n            parts.append(char)\n    return \"\".join(parts)\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [""], "expected": ""},
+        {"args": ["a2{bc}d"], "expected": "abcbcd"},
+        {"args": ["2{a3{b}}"], "expected": "abbbabbb"},
+        {"args": ["0{ab}x1{}y"], "expected": "xy"},
+        {"args": ["12{z}"], "expected": "zzzzzzzzzzzz"},
+        {"args": ["2{2{xy}z}3{c}"], "expected": "xyxyzxyxyzccc"},
+        {"args": ["00{q}p"], "expected": "p"},
+        {"args": ["9999999999999999999999{}x"], "expected": "x"}
+      ]
+    }
+  }
+]
