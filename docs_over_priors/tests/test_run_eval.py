@@ -9,11 +9,13 @@ from docs_over_priors.build.generation import FamilyStats
 from docs_over_priors.build.splits import SEED_RANGES, split_functions, split_pairs
 from docs_over_priors.catalog import FAMILIES, generate_item
 from docs_over_priors.catalog.prompts import SYSTEM_MESSAGE
+from docs_over_priors.data_pipeline.reference_sft import reference_answer
 from docs_over_priors.eval import code_update_arena as cua
 from docs_over_priors.eval import hf_generation, run_eval
 from docs_over_priors.eval.breakdown import Rate
 from docs_over_priors.eval.hf_generation import Completion, RenderingError
 from docs_over_priors.eval.run_eval import Settings
+from docs_over_priors.general_tasks import chat_prompt, load_tasks
 
 SEEN_FAMILY = "rename"
 UNSEEN_FAMILY = "semantic_tweak"
@@ -867,3 +869,59 @@ def test_unobtainable_data_raises_the_dedicated_error(tmp_path, monkeypatch):
     with pytest.raises(cua.ExternalEvalUnavailable, match="lacks fields"):
         cua.load_rows(cua.Options(bad, tmp_path, 0, 1))
     assert cua.format_summary({"status": "skipped", "reason": "offline"}) == "code_update_arena: SKIPPED (offline)"
+
+
+# ---- general and HumanEval external slices through `main` --------------------------------------------------------------
+
+
+class GeneralAwareGenerator(ScriptedGenerator):
+    """Answers the held-out general prompts with their references and everything else from the script."""
+
+    def __init__(self, answers_by_seed):
+        super().__init__(answers_by_seed)
+        self.replies = {
+            chat_prompt(task)[1]["content"]: reference_answer(task.reference_solution) for task in load_tasks("eval")
+        }
+
+    def __call__(self, prompts, seed, max_new_tokens=None):
+        if all(prompt[1]["content"] in self.replies for prompt in prompts):
+            return [Completion(self.replies[prompt[1]["content"]], 5, False) for prompt in prompts]
+        return super().__call__(prompts, seed, max_new_tokens)
+
+
+def test_main_reports_the_general_slice_per_seed_with_rows_in_the_completions(tmp_path, rows_by_seed):
+    answers = scripted_answers(rows_by_seed, lambda row: row["reference_solution"])
+    out, rows_path = tmp_path / "general.json", tmp_path / "rows.jsonl"
+    argv = ["--model", "m", "--seeds", "1", "2", "--n", "8", "--out", str(out), "--completions-out", str(rows_path)]
+    code = run_eval.main(
+        [*argv, "--external", "general"],
+        load_generator=lambda settings: GeneralAwareGenerator(answers),
+        build_rows=stub_build_rows(rows_by_seed),
+    )
+    result = json.loads(out.read_text(encoding="utf-8"))
+    general = result["external"]["general"]
+    assert code == 0
+    assert general["n"] == 50 and general["seeds"] == [1, 2]
+    assert general["pass"]["pooled"]["passed"] == general["pass"]["pooled"]["total"] == 100
+    written = [json.loads(line) for line in rows_path.read_text(encoding="utf-8").splitlines()]
+    assert sum(row.get("benchmark") == "general" for row in written) == 100
+
+
+def test_external_accepts_a_comma_list_repeated_flags_and_no_duplicates():
+    parse = run_eval.parse_args
+    assert parse(["--model", "m", "--external", "general,humaneval"]).external == ["general", "humaneval"]
+    assert parse(["--model", "m", "--external", "natural", "--external", "general,natural"]).external == [
+        "natural",
+        "general",
+    ]
+    assert parse(["--model", "m"]).external == []
+    assert set(run_eval.EXTERNAL_EVALS) == {"code_update_arena", "natural", "general", "humaneval"}
+    for bad in ("general,nope", ","):
+        with pytest.raises(SystemExit):
+            parse(["--model", "m", "--external", bad])
+
+
+def test_humaneval_samples_need_sampling():
+    with pytest.raises(SystemExit):
+        run_eval.parse_args(["--model", "m", "--humaneval-samples", "2", "--temperature", "0"])
+    assert run_eval.parse_args(["--model", "m", "--humaneval-samples", "2"]).humaneval_samples == 2

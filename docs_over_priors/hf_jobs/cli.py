@@ -68,7 +68,12 @@ def build_parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--max-new-tokens", type=positive, default=run_eval.DEFAULT_MAX_NEW_TOKENS)
     evaluate.add_argument("--temperature", type=nonnegative_number, default=run_eval.DEFAULT_TEMPERATURE)
     evaluate.add_argument("--batch-size", type=positive, default=run_eval.DEFAULT_BATCH_SIZE)
-    evaluate.add_argument("--external", choices=sorted(run_eval.EXTERNAL_EVALS), action="append", default=[])
+    evaluate.add_argument(
+        "--external",
+        action=run_eval.ExternalNames,
+        default=[],
+        help=f"comma-separated or repeated: {', '.join(sorted(run_eval.EXTERNAL_EVALS))}",
+    )
     evaluate.add_argument("--cua-n", type=nonnegative, default=run_eval.code_update_arena.DEFAULT_ITEMS)
     evaluate.add_argument("--cua-samples", type=positive, default=1)
     evaluate.add_argument("--completions-out", type=Path)
