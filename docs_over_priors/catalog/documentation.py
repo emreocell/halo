@@ -6,8 +6,10 @@ signature, the parameter and return descriptions and the entry's notes.
 
 import copy
 import random
+import re
 from dataclasses import dataclass
 
+from docs_over_priors.catalog.doc_styles import STYLES, FunctionDoc
 from docs_over_priors.catalog.mutation import ApiView, Mutation
 from docs_over_priors.pool import Param, PoolFunction
 
@@ -17,7 +19,7 @@ INTRO = (
 )
 CONVENTIONS = (
     "Conventions",
-    "  * Functions that produce several values return a new list; the input is never modified in place.",
+    "  * Functions that produce several values return a new list unless the entry describes a different shape.",
     "  * Unless an entry says otherwise, positions and indices count from 0, and ranges include their start "
     "and exclude their end.",
     "  * Optional parameters may be passed by keyword; a parameter listed after `*` must be passed by keyword.",
@@ -39,6 +41,12 @@ NO_CHANGE_BULLET = "No signature or behavior of the functions documented below c
 MAX_EXAMPLE_CHARS = 90
 EXAMPLE_TRIES = 8
 MAX_SEE_ALSO = 2
+MUTATED_SUMMARIES = {
+    "batched": "Split an iterable into consecutive tuples of a fixed length.",
+    "fibonacci": "Return the n-th Fibonacci number.",
+    "shorten": "Collapse whitespace and truncate text at a word boundary.",
+    "unique_ordered": "Remove duplicates from a sequence of hashable elements.",
+}
 
 
 @dataclass(frozen=True)
@@ -64,18 +72,28 @@ def usage_example(function: PoolFunction, rng: random.Random) -> str:
     return ""
 
 
-def render_doc(entries: list[DocEntry], changelogs: list[str], version: str, band: bool, rng: random.Random) -> str:
-    """Documentation for the library at `version`; with `band`, the changelog opens it, otherwise the entries
-    alone carry the changes."""
+def render_doc(
+    entries: list[DocEntry],
+    changelogs: list[str],
+    version: str,
+    band: bool,
+    rng: random.Random,
+    *,
+    style: str = "api_reference",
+) -> str:
+    """Render the whole library reference in one style, with an optional changelog."""
     changes_title, reference_title = rng.choice(SECTION_STYLES)
-    style = rng.randrange(2)
     lines = [f"lib_api {version} - API reference", "", INTRO, "", *CONVENTIONS]
     if band:
         bullets = [*changelogs, *rng.sample(FILLER_BULLETS, 2)]
         rng.shuffle(bullets)
-        lines += ["", changes_title.format(version=version), *(f"  * {bullet}" for bullet in bullets)]
+        if style == "release_notes":
+            lines += ["", f"Release notes for {version}", " ".join(bullets)]
+        else:
+            lines += ["", changes_title.format(version=version), *(f"  * {bullet}" for bullet in bullets)]
     lines += ["", reference_title]
-    blocks = [_entry_block(entry, _see_also(entry, entries), style, band) for entry in entries]
+    render = STYLES[style]
+    blocks = [render(_function_doc(entry, _see_also(entry, entries), band)) for entry in entries]
     return "\n".join(lines) + "\n" + "\n\n".join(blocks)
 
 
@@ -86,30 +104,41 @@ def _see_also(entry: DocEntry, entries: list[DocEntry]) -> list[str]:
     return related[:MAX_SEE_ALSO]
 
 
-def _entry_block(entry: DocEntry, see_also: list[str], style: int, band: bool) -> str:
+def _function_doc(entry: DocEntry, see_also: list[str], band: bool) -> FunctionDoc:
     function, view, mutation = entry.function, entry.view, entry.mutation
     returns = mutation.return_text if mutation and mutation.return_text else function.returns
     overrides = mutation.param_text if mutation else {}
-    notes = list(mutation.doc_notes) if mutation else []
-    if entry.replaces and band:
-        notes.append(f"Replaces `{entry.replaces}`, which was removed.")
-    if style == 0:
-        lines = [f"lib_api.{view.name}({view.signature()})", f"    {function.summary}", "    Parameters:"]
-        lines += [f"        {param.name}: {_description(param, overrides)}{_flags(param)}" for param in view.params]
-        lines.append(f"    Returns: {returns}")
-    else:
-        lines = [f"{view.name}({view.signature()}) -> {returns}", f"    {function.summary}"]
-        lines += [f"      - {param.name} ({_kind(param)}): {_description(param, overrides)}" for param in view.params]
-    lines += [f"    Note: {note}" for note in notes]
+    summary = function.summary
+    annotations: list[tuple[str, str]] = []
+    if mutation and mutation.doc_notes:
+        summary = MUTATED_SUMMARIES.get(function.name, summary)
+        annotations.extend(("Note", note) for note in mutation.doc_notes)
+    if mutation and mutation.details.get("argument") == "reverse":
+        annotations.append(("Note", "The return description gives the order when `reverse` is False."))
+    if entry.replaces:
+        names = {old.name: new.name for old, new in zip(function.params, view.params, strict=True)}
+        if function.name == "days_between":
+            returns = "int; negative when the second date is before the first"
+        returns = _published_names(returns, names)
+        overrides = {
+            param.name: _published_names(overrides.get(param.name, param.description), names) for param in view.params
+        }
+        if function.name == "linear_regression":
+            overrides[names["y"]] = "list of dependent values, as many as there are independent values"
+        if band:
+            annotations.append(("Note", f"Replaces `{entry.replaces}`, which was removed."))
     if entry.example:
-        lines.append(f"    Example: {entry.example}")
+        annotations.append(("Example", entry.example))
     if see_also:
-        lines.append(f"    See also: {', '.join(f'`{name}`' for name in see_also)}")
-    return "\n".join(lines)
+        annotations.append(("See also", ", ".join(f"`{name}`" for name in see_also)))
+    params = tuple(
+        (param.name, f"{overrides.get(param.name, param.description)}{_flags(param)}") for param in view.params
+    )
+    return FunctionDoc(f"lib_api.{view.name}({view.signature()})", summary, params, returns, tuple(annotations))
 
 
-def _description(param: Param, overrides: dict[str, str]) -> str:
-    return overrides.get(param.name, param.description)
+def _published_names(text: str, names: dict[str, str]) -> str:
+    return re.sub(r"`(\w+)`", lambda match: f"`{names.get(match[1], match[1])}`", text)
 
 
 def _flags(param: Param) -> str:
@@ -117,12 +146,3 @@ def _flags(param: Param) -> str:
     if param.has_default:
         flags.append(f"default {param.default!r}")
     return f" ({', '.join(flags)})" if flags else ""
-
-
-def _kind(param: Param) -> str:
-    parts = ["optional" if param.has_default else "required"]
-    if param.kw_only:
-        parts.append("keyword-only")
-    if param.has_default:
-        parts.append(f"default {param.default!r}")
-    return ", ".join(parts)
