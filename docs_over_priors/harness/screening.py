@@ -19,6 +19,8 @@ carries an attribute or variable name as a plain string: keyword class patterns
 import ast
 import string
 
+from docs_over_priors.harness import numpy_surface
+
 MAX_SOURCE_CHARS = 20_000
 
 # Pure, side-effect-free modules the documented tasks can reasonably need. At run
@@ -55,6 +57,9 @@ ALLOWED_IMPORTS = frozenset(
         "unicodedata",
     }
 )
+
+# Modules an item can add to `ALLOWED_IMPORTS` through its suite's `imports`; nothing else is accepted from data.
+OPT_IN_IMPORTS = frozenset({numpy_surface.PACKAGE})
 
 BANNED_NAMES = frozenset(
     {
@@ -114,9 +119,10 @@ FORMAT_METHODS = frozenset({"format", "format_map"})
 MAX_FORMAT_NESTING = 2
 
 
-def find_violations(source: str) -> list[str]:
+def find_violations(source: str, allowed_imports: frozenset[str] = ALLOWED_IMPORTS) -> list[str]:
     """Return a human-readable violation for every banned construct in `source`.
 
+    `allowed_imports` is `ALLOWED_IMPORTS` plus the opt-in modules of the item the source answers.
     Raises SyntaxError when the source does not parse and ValueError when it is
     over `MAX_SOURCE_CHARS` or nested too deeply for the parser.
     """
@@ -134,17 +140,19 @@ def find_violations(source: str) -> list[str]:
     # (("{0." + "__class__}").format(x)) is not seen; it still yields only a string, and the audit hook blocks the rest.
     formats = any(isinstance(node, ast.Attribute) and node.attr in FORMAT_METHODS for node in nodes)
     for node in nodes:
-        violations.extend(_check_node(node))
+        violations.extend(_check_node(node, allowed_imports))
+        if numpy_surface.PACKAGE in allowed_imports:
+            violations.extend(_check_numpy(node))
         if formats and isinstance(node, ast.Constant) and isinstance(node.value, str):
             violations.extend(_check_format_string(node.value, node))
     return violations
 
 
-def _check_node(node: ast.AST) -> list[str]:
+def _check_node(node: ast.AST, allowed_imports: frozenset[str]) -> list[str]:
     if isinstance(node, ast.Import):
-        return [v for alias in node.names if (v := _check_module(alias.name, node))]
+        return [v for alias in node.names if (v := _check_module(alias.name, node, allowed_imports))]
     if isinstance(node, ast.ImportFrom):
-        return _check_import_from(node)
+        return _check_import_from(node, allowed_imports)
     if isinstance(node, ast.Name):
         return _check_name(node.id, node)
     if isinstance(node, ast.Attribute):
@@ -209,17 +217,17 @@ def _check_format_string(text: str, node: ast.AST) -> list[str]:
     return found
 
 
-def _check_module(name: str, node: ast.AST) -> str:
+def _check_module(name: str, node: ast.AST, allowed_imports: frozenset[str]) -> str:
     root = name.split(".")[0]
-    if root in ALLOWED_IMPORTS:
+    if root in allowed_imports:
         return ""
     return f"line {node.lineno}: import of '{name}' is not allowed"
 
 
-def _check_import_from(node: ast.ImportFrom) -> list[str]:
+def _check_import_from(node: ast.ImportFrom, allowed_imports: frozenset[str]) -> list[str]:
     if node.level:
         return [f"line {node.lineno}: relative imports are not allowed"]
-    found = [v for v in (_check_module(node.module or "", node),) if v]
+    found = [v for v in (_check_module(node.module or "", node, allowed_imports),) if v]
     for alias in node.names:
         if alias.name.startswith("_") or alias.name in BANNED_ATTRIBUTES:
             found.append(f"line {node.lineno}: import of '{alias.name}' is not allowed")
@@ -252,4 +260,30 @@ def _check_attribute(attr: str, node: ast.AST) -> list[str]:
         return [f"line {node.lineno}: attribute '{attr}' is not allowed"]
     if attr.startswith("_") and attr not in ALLOWED_DUNDERS:
         return [f"line {node.lineno}: attribute '{attr}' is not allowed"]
+    return []
+
+
+def _check_numpy(node: ast.AST) -> list[str]:
+    """Rules for an item that imports numpy: only the top-level module and its allow-listed names, and none of the
+    names that reach files, native code or raw memory through an array or a submodule."""
+    if isinstance(node, ast.Attribute) and node.attr in numpy_surface.BLOCKED_ATTRIBUTES:
+        return [f"line {node.lineno}: attribute '{node.attr}' is not allowed"]
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return [
+            f"line {node.lineno}: the string '{name}' is not allowed"
+            for name in numpy_surface.ARRAY_INTERFACE_NAMES
+            if name in node.value
+        ]
+    if isinstance(node, ast.Import):
+        return [
+            f"line {node.lineno}: import of '{alias.name}' is not allowed"
+            for alias in node.names
+            if alias.name.startswith(f"{numpy_surface.PACKAGE}.")
+        ]
+    if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == numpy_surface.PACKAGE:
+        return [
+            f"line {node.lineno}: import of '{node.module}.{alias.name}' is not allowed"
+            for alias in node.names
+            if node.module != numpy_surface.PACKAGE or alias.name not in numpy_surface.ALLOWED_NAMES
+        ]
     return []

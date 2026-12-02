@@ -4,6 +4,7 @@ from docs_over_priors.pool.calendar_ops import CALENDAR_FUNCTIONS
 from docs_over_priors.pool.iteration_ops import ITERATION_FUNCTIONS
 from docs_over_priors.pool.math_ops import MATH_FUNCTIONS
 from docs_over_priors.pool.numeric_ops import NUMERIC_FUNCTIONS
+from docs_over_priors.pool.numpy_ops import NUMPY_FUNCTIONS, NUMPY_LIBRARY
 from docs_over_priors.pool.position_ops import POSITION_FUNCTIONS
 from docs_over_priors.pool.regex_ops import REGEX_FUNCTIONS, REGEX_STDLIB_FUNCTIONS
 from docs_over_priors.pool.sequence_ops import SEQUENCE_FUNCTIONS
@@ -26,6 +27,26 @@ POOL: tuple[PoolFunction, ...] = tuple(
         key=lambda function: function.name,
     )
 )
+# Opt-in: generated items draw from one pool only (`pool_of`), so the stdlib pool and every split built from it
+# stay as they were when numpy was added.
+NUMPY_POOL: tuple[PoolFunction, ...] = tuple(sorted(NUMPY_FUNCTIONS, key=lambda function: function.name))
 POOL_BY_NAME: dict[str, PoolFunction] = {function.name: function for function in POOL}
+NUMPY_BY_NAME: dict[str, PoolFunction] = {function.name: function for function in NUMPY_POOL}
 
-__all__ = ["MISSING", "POOL", "POOL_BY_NAME", "Param", "PoolFunction"]
+
+def pool_of(function: PoolFunction) -> tuple[PoolFunction, ...]:
+    """The pool `function` belongs to: the functions an item built around it may chain, document and mutate."""
+    return NUMPY_POOL if function.library == NUMPY_LIBRARY else POOL
+
+
+__all__ = [
+    "MISSING",
+    "NUMPY_BY_NAME",
+    "NUMPY_LIBRARY",
+    "NUMPY_POOL",
+    "POOL",
+    "POOL_BY_NAME",
+    "Param",
+    "PoolFunction",
+    "pool_of",
+]

@@ -28,7 +28,7 @@ from docs_over_priors.catalog.shim import UNPATCHED_SHIM, ShimEntry, render_in_p
 from docs_over_priors.catalog.solutions import render_solution
 from docs_over_priors.catalog.update_notice import Update, render_notice
 from docs_over_priors.harness.expectations import DEFAULT_ENTRY_POINT, Suite, suite_to_data
-from docs_over_priors.pool import POOL, PoolFunction
+from docs_over_priors.pool import PoolFunction, pool_of
 
 LEGACY_WORDING_DRAW_BOUND = 3
 
@@ -71,7 +71,7 @@ def pick_distractors(plan: Plan, count: int, rng: random.Random) -> list[PoolFun
     used = {step.function.name for step in plan.steps}
     libraries = {step.function.library for step in plan.steps}
     tokens = {token for step in plan.steps for token in step.function.name.split("_")}
-    others = [candidate for candidate in POOL if candidate.name not in used]
+    others = [candidate for candidate in pool_of(plan.steps[0].function) if candidate.name not in used]
     similar = [c for c in others if c.library in libraries or tokens & set(c.name.split("_"))]
     rest = [candidate for candidate in others if candidate not in similar]
     rng.shuffle(similar)

@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from docs_over_priors.catalog.plan import Plan
 from docs_over_priors.catalog.plan_cases import build_oracles, draw_arguments, evaluate_plan, project_arguments
 from docs_over_priors.harness.expectations import Case, Suite, matches
+from docs_over_priors.pool import NUMPY_LIBRARY
 
 CASES_PER_ITEM = 6
 MAX_DRAWS = 200
@@ -64,7 +65,8 @@ def build_suites(plan: Plan, rng: random.Random) -> Suites:
         raise ValueError(f"case generators produced fewer than {CASES_PER_ITEM} distinct valid cases")
     if not separating:
         raise ValueError("no case separates the documented behaviour from the original one")
-    mutated = Suite(tuple(case for case, _ in chosen))
+    imports = (NUMPY_LIBRARY,) if any(step.function.library == NUMPY_LIBRARY for step in plan.steps) else ()
+    mutated = Suite(tuple(case for case, _ in chosen), imports=imports)
     control_cases = tuple(Case(case.args, control) for case, control in chosen if control is not _OUTSIDE)
-    control_suite = Suite(control_cases) if len(control_cases) == CASES_PER_ITEM else None
+    control_suite = Suite(control_cases, imports=imports) if len(control_cases) == CASES_PER_ITEM else None
     return Suites(mutated, control_suite, min(len(separating), CASES_PER_ITEM))

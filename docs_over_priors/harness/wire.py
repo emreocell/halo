@@ -33,6 +33,24 @@ def encode(value):
     raise TypeError(f"{kind.__name__} is not a plain value")
 
 
+def plainify(value, array_types=()):
+    """`value` with every instance of `array_types` (NumPy arrays and scalars) replaced by its `tolist()`.
+
+    Lists, tuples and dicts are searched recursively; the wire format itself never carries an array, so
+    results that hold one cross it as the nested lists and Python scalars `tolist()` produces.
+    """
+    kind = type(value)
+    if array_types and isinstance(value, array_types):
+        return value.tolist()
+    if kind is list:
+        return [plainify(item, array_types) for item in value]
+    if kind is tuple:
+        return tuple(plainify(item, array_types) for item in value)
+    if kind is dict:
+        return {plainify(key, array_types): plainify(item, array_types) for key, item in value.items()}
+    return value
+
+
 def decode(data):
     """Inverse of `encode`; raises ValueError on anything `encode` cannot produce."""
     kind = type(data)

@@ -20,7 +20,9 @@ import json
 import os
 import sys
 import types
+import warnings
 
+import numpy_surface
 import wire
 
 try:
@@ -133,9 +135,26 @@ def isolate_stdio():
     return result_fd
 
 
-def preload(allowed_imports):
+def preload(allowed_imports, numpy_request):
+    """Import everything candidate code may import, then run NumPy's first-use work, before the audit hook arms.
+
+    NumPy lives outside the child's interpreter paths, so its directory is on `sys.path` only while this runs; once
+    the hook is armed no import happens at all. Warnings are dropped: writing one imports `linecache` helpers.
+    """
+    if numpy_request is not None:
+        sys.path.insert(0, numpy_request["directory"])
+        warnings.simplefilter("ignore")
     for name in (*sorted(allowed_imports - {"lib_api"}), *SUPPORT_MODULES):
         importlib.import_module(name)
+    if numpy_request is not None:
+        numpy_surface.warm_up(sys.modules[numpy_surface.PACKAGE])
+        sys.path.remove(numpy_request["directory"])
+
+
+def array_types():
+    """The NumPy array and scalar types when NumPy was imported, else nothing; their values cross the wire as lists."""
+    module = sys.modules.get(numpy_surface.PACKAGE)
+    return () if module is None else (module.ndarray, module.generic)
 
 
 def load_shim(source):
@@ -170,7 +189,7 @@ def arm_audit_hook():
     sys.addaudithook(hook)
 
 
-def build_facades(allowed, patches):
+def build_facades(allowed, patches, allowlists):
     """Return `facade(name)`: a copy of a loaded module holding only its public, non-module-leaking names.
 
     Allowed modules re-export modules such as `sys` (`typing.sys`, `statistics.sys`);
@@ -179,6 +198,7 @@ def build_facades(allowed, patches):
     `load_shim`) are applied on top of the copy, and every other public name of
     an allowed module that is a released function a patch replaces (`bisect.bisect`,
     `statistics.bisect_left`) is dropped, so no alias hands back the original.
+    A module with an entry in `allowlists` (numpy) exposes only the names listed.
     """
     cache = {}
     released = {
@@ -195,8 +215,11 @@ def build_facades(allowed, patches):
         replaced, hidden = patches.get(name, ({}, ()))
         view = types.ModuleType(name, real.__doc__)
         cache[name] = view
+        allowlist = allowlists.get(name)
         for attribute, value in vars(real).items():
             if attribute.startswith("_") or attribute in HIDDEN_NAMES or attribute in hidden or id(value) in released:
+                continue
+            if allowlist is not None and attribute not in allowlist:
                 continue
             if isinstance(value, types.ModuleType):
                 target = value.__name__
@@ -211,13 +234,14 @@ def build_facades(allowed, patches):
     return facade
 
 
-def build_namespace(allowed, patches):
-    facade = build_facades(allowed, patches)
+def build_namespace(allowed, patches, allowlists):
+    facade = build_facades(allowed, patches, allowlists)
 
     def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
-        if level or name.partition(".")[0] not in allowed or name not in sys.modules:
+        root = name.partition(".")[0]
+        if level or root not in allowed or name not in sys.modules:
             raise ImportError(f"import of {name!r} is not allowed")
-        return facade(name if fromlist else name.partition(".")[0])
+        return facade(name if fromlist else root)
 
     safe_builtins = {name: value for name, value in vars(builtins).items() if name not in REMOVED_BUILTINS}
     safe_builtins["__import__"] = guarded_import
@@ -232,19 +256,24 @@ def describe_error(error):
     return text[:MAX_ERROR_CHARS]
 
 
-def run_calls(solve, calls):
+def run_calls(solve, calls, result_arrays):
     """One `["ok", value]` or `["error", text]` per call; a raising call does not stop the others."""
     outcomes = []
     for call in calls:
         try:
-            outcomes.append(["ok", wire.encode(solve(*wire.decode(call)))])
+            outcomes.append(["ok", wire.encode(wire.plainify(solve(*wire.decode(call)), result_arrays))])
         except BaseException as error:  # aqg: top-level boundary - candidate code may raise anything
             outcomes.append(["error", describe_error(error)])
     return outcomes
 
 
-def execute(request, patches):
-    namespace = build_namespace(frozenset(request["allowed_imports"]), patches)
+def execute(request, patches, result_arrays):
+    numpy_request = request["numpy"]
+    allowlists = {}
+    if numpy_request is not None:
+        added = patches.get(numpy_surface.PACKAGE, ({}, ()))[0]
+        allowlists[numpy_surface.PACKAGE] = frozenset(numpy_request["names"]) | frozenset(added)
+    namespace = build_namespace(frozenset(request["allowed_imports"]), patches, allowlists)
     try:
         code = compile(request["candidate"], "candidate.py", "exec")
     except BaseException as error:  # aqg: top-level boundary - reported as a load failure
@@ -258,7 +287,7 @@ def execute(request, patches):
     solve = namespace.get(entry_point)
     if not callable(solve):
         return {"status": "no_solve", "detail": f"candidate does not define a callable {entry_point}"}
-    return {"status": "ran", "outcomes": run_calls(solve, request["calls"])}
+    return {"status": "ran", "outcomes": run_calls(solve, request["calls"], result_arrays)}
 
 
 def report(fd, nonce, payload):
@@ -272,10 +301,10 @@ def main():
     nonce = request.pop("nonce")
     apply_posix_limits(request["memory_bytes"], request["cpu_seconds"])
     result_fd = isolate_stdio()
-    preload(frozenset(request["allowed_imports"]))
+    preload(frozenset(request["allowed_imports"]), request["numpy"])
     patches = load_shim(request["shim"])
     try:
-        payload = execute(request, patches)
+        payload = execute(request, patches, array_types())
     except BaseException as error:  # aqg: top-level boundary - e.g. a result that cannot be serialized
         payload = {"status": "load_error", "detail": describe_error(error)}
     report(result_fd, nonce, payload)

@@ -7,7 +7,7 @@ from collections import Counter
 from pathlib import Path
 
 from docs_over_priors.build.generation import PRESENTATION_CHOICES, FamilyStats, generate_dataset
-from docs_over_priors.build.splits import SPLITS
+from docs_over_priors.build.splits import POOL_CHOICES, SPLITS, STDLIB
 from docs_over_priors.catalog import LEVELS
 from docs_over_priors.catalog.in_place import MODULE
 from docs_over_priors.data_pipeline.jsonl import write_jsonl as write_jsonl
@@ -39,13 +39,19 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="document the fictional lib_api (module), update the real standard library in place (in_place), "
         "or draw one of the two per attempt with equal odds (mixed)",
     )
+    parser.add_argument(
+        "--pools",
+        choices=POOL_CHOICES,
+        default=STDLIB,
+        help="base functions to draw from: the standard library (default), the opt-in numpy pool, or both",
+    )
     args = parser.parse_args(argv)
     if args.n < 0 or args.workers < 1:
         parser.error("--n must be non-negative and --workers at least 1")
     return args
 
 
-def format_report(stats: dict[str, FamilyStats], difficulty: int = 1) -> str:
+def format_report(stats: dict[str, FamilyStats], difficulty: int = 1, by_function: bool = False) -> str:
     lines = [f"{'level':>5} {'family':<18}{'attempts':>9}{'accepted':>9}{'rejected':>9}{'reject_rate':>12}  reasons"]
     for family, family_stats in stats.items():
         reasons = " ".join(f"{reason}={count}" for reason, count in sorted(family_stats.rejections.items())) or "-"
@@ -62,19 +68,28 @@ def format_report(stats: dict[str, FamilyStats], difficulty: int = 1) -> str:
     lines.extend(
         f"{difficulty:>5} {library:<18}{attempts[library]:>9}{accepted[library]:>9}" for library in sorted(attempts)
     )
+    if by_function:
+        function_attempts = sum((family_stats.function_attempts for family_stats in stats.values()), Counter())
+        function_accepted = sum((family_stats.function_accepted for family_stats in stats.values()), Counter())
+        lines.append(f"{'level':>5} {'function':<18}{'attempts':>9}{'accepted':>9}")
+        lines.extend(
+            f"{difficulty:>5} {function:<18}{function_attempts[function]:>9}{function_accepted[function]:>9}"
+            for function in sorted(function_attempts)
+        )
     return "\n".join(lines)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     rows, stats = generate_dataset(
-        args.split, args.n, args.seed, args.workers, args.difficulty, args.controls, args.presentation
+        args.split, args.n, args.seed, args.workers, args.difficulty, args.controls, args.presentation, args.pools
     )
     write_jsonl(args.out, rows)
     controls = sum(row["control"] for row in rows)
+    pools = "" if args.pools == STDLIB else f" pools={args.pools}"
     sys.stdout.write(
         f"split={args.split} items={len(rows) - controls} controls={controls} seed={args.seed} "
-        f"difficulty={args.difficulty} presentation={args.presentation} out={args.out}\n"
-        f"{format_report(stats, args.difficulty)}\n"
+        f"difficulty={args.difficulty} presentation={args.presentation}{pools} out={args.out}\n"
+        f"{format_report(stats, args.difficulty, args.pools != STDLIB)}\n"
     )
     return 0

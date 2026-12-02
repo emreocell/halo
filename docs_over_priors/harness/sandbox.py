@@ -4,6 +4,7 @@ The child reports values without knowing the expected answers. Its Python guards
 require a container or sandbox for isolation during evaluation.
 """
 
+import importlib.util
 import json
 import math
 import os
@@ -12,13 +13,14 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 
-from docs_over_priors.harness import wire
+from docs_over_priors.harness import numpy_surface, wire
 from docs_over_priors.harness.containment import IS_WINDOWS, run_contained_process, unframe_result
 from docs_over_priors.harness.containment import CappedReader as CappedReader
 from docs_over_priors.harness.expectations import DEFAULT_ENTRY_POINT
-from docs_over_priors.harness.screening import ALLOWED_IMPORTS
+from docs_over_priors.harness.screening import ALLOWED_IMPORTS, OPT_IN_IMPORTS
 
 RUNNER_PATH = Path(__file__).with_name("sandbox_runner.py")
 DEFAULT_MEMORY_BYTES = 512 * 1024 * 1024
@@ -76,12 +78,16 @@ def run_in_sandbox(
     calls: list[list],
     limits: SandboxLimits = DEFAULT_LIMITS,
     entry_point: str = DEFAULT_ENTRY_POINT,
+    imports: tuple[str, ...] = (),
 ) -> SandboxResult:
     """Call the candidate's `entry_point(*args)` once per entry of `calls` in a fresh, contained subprocess.
 
+    `imports` names the opt-in modules (`OPT_IN_IMPORTS`) the candidate may import besides `ALLOWED_IMPORTS`.
     This does not screen the source: callers that handle model output run
     `find_violations` first (see `scoring`).
     """
+    if not set(imports) <= OPT_IN_IMPORTS:
+        raise ValueError(f"imports {imports!r} are not opt-in modules")
     nonce = secrets.token_hex(16)
     request = {
         "nonce": nonce,
@@ -91,19 +97,39 @@ def run_in_sandbox(
         "calls": [wire.encode(list(args)) for args in calls],
         "memory_bytes": limits.memory_bytes,
         "cpu_seconds": limits.cpu_seconds,
-        "allowed_imports": sorted(ALLOWED_IMPORTS),
+        "allowed_imports": sorted(ALLOWED_IMPORTS | set(imports)),
+        "numpy": _numpy_request(imports),
     }
     payload = (json.dumps(request) + "\n").encode("utf-8")
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="dop-sandbox-", ignore_cleanup_errors=True) as workdir:
-        status, detail, outcomes = _execute(workdir, payload, nonce, limits, len(calls))
+        status, detail, outcomes = _execute(
+            workdir, payload, nonce, limits, len(calls), numpy_surface.PACKAGE in imports
+        )
     return SandboxResult(status, detail[:MAX_DETAIL_CHARS], outcomes, time.monotonic() - started)
 
 
-def _clean_environment() -> dict[str, str]:
+@cache
+def numpy_directory() -> str:
+    """The directory holding the host's `numpy` package; the child starts with no site directories of its own."""
+    spec = importlib.util.find_spec(numpy_surface.PACKAGE)
+    if spec is None or not spec.submodule_search_locations:
+        raise RuntimeError("numpy is not installed, but the item needs it")
+    return str(Path(next(iter(spec.submodule_search_locations))).parent)
+
+
+def _numpy_request(imports: tuple[str, ...]) -> dict | None:
+    if numpy_surface.PACKAGE not in imports:
+        return None
+    return {"directory": numpy_directory(), "names": sorted(numpy_surface.ALLOWED_NAMES)}
+
+
+def _clean_environment(numpy: bool = False) -> dict[str, str]:
     # The only PYTHON* variables the child sees, so the interpreter must read them: no -E (see _command).
     # The hash seed is pinned so candidate behavior that depends on set order is repeatable.
     environment = {"PYTHONHASHSEED": "0", "PYTHONUTF8": "1"}
+    if numpy:
+        environment.update(numpy_surface.THREAD_ENVIRONMENT)
     if IS_WINDOWS:
         # Python cannot start on Windows without it; it holds no secret.
         environment["SYSTEMROOT"] = os.environ.get("SYSTEMROOT", r"C:\Windows")
@@ -117,12 +143,12 @@ def _command() -> list[str]:
     return [sys._base_executable, "-S", "-s", "-B", str(RUNNER_PATH)]
 
 
-def _execute(workdir: str, request: bytes, nonce: str, limits: SandboxLimits, expected_calls: int):
+def _execute(workdir: str, request: bytes, nonce: str, limits: SandboxLimits, expected_calls: int, numpy: bool):
     output = run_contained_process(
         _command(),
         request,
         cwd=workdir,
-        env=_clean_environment(),
+        env=_clean_environment(numpy),
         memory_bytes=limits.memory_bytes,
         cpu_seconds=limits.cpu_seconds,
         timeout_seconds=limits.timeout_seconds,

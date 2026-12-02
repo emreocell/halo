@@ -18,7 +18,7 @@ from docs_over_priors.catalog.families import FAMILIES
 from docs_over_priors.catalog.in_place import IN_PLACE_TARGETS
 from docs_over_priors.catalog.mutation import Call, Mutation, MutationFamily, fill, refs, required_names, unchanged
 from docs_over_priors.catalog.stages import STAGE_BY_FUNCTION, Stage, choose_chain
-from docs_over_priors.pool import POOL, POOL_BY_NAME, PoolFunction
+from docs_over_priors.pool import POOL, POOL_BY_NAME, PoolFunction, pool_of
 
 Allowed = Collection[tuple[str, str]] | None
 
@@ -101,11 +101,13 @@ def is_allowed(family: MutationFamily, function: PoolFunction, allowed: Allowed)
     return family.is_eligible(function) and (allowed is None or (family.name, function.name) in allowed)
 
 
-def library_options(allowed: Allowed, taken: set[str]) -> list[tuple[MutationFamily, PoolFunction]]:
-    """Every (family, function) pair that may serve as a library step, outside the functions already used."""
+def library_options(
+    allowed: Allowed, taken: set[str], pool: tuple[PoolFunction, ...] = POOL
+) -> list[tuple[MutationFamily, PoolFunction]]:
+    """Every (family, function) pair of `pool` that may serve as a library step, outside the functions already used."""
     return [
         (family, function)
-        for function in POOL
+        for function in pool
         if function.name not in taken
         for family in FAMILIES.values()
         if family.changes_behaviour and family.is_library_eligible(function) and is_allowed(family, function, allowed)
@@ -128,8 +130,11 @@ def build_plan(
     its pairs apart; None allows every eligible pair. `in_place` words the library
     step by what its standard-library function does instead of by its name.
     """
+    pool = pool_of(function)
     usable = {
-        candidate.name for candidate in POOL if any(is_allowed(other, candidate, allowed) for other in FAMILIES.values())
+        candidate.name
+        for candidate in pool
+        if any(is_allowed(other, candidate, allowed) for other in FAMILIES.values())
     }
     chain = choose_chain(function, count, usable, rng)
     if chain is None:
@@ -140,13 +145,13 @@ def build_plan(
             chosen = POOL_BY_NAME[stage.function]
             options = [other for other in FAMILIES.values() if is_allowed(other, chosen, allowed)]
             picks.append(Pick(family if chosen is function else rng.choice(options), chosen, stage))
-    picks.append(_library_pick(picks, allowed, rng))
+    picks.append(_library_pick(picks, allowed, rng, pool))
     mutations = [pick.family.mutate(pick.function, rng) for pick in picks]
     return assemble(picks, mutations, in_place=in_place)
 
 
-def _library_pick(domain: list[Pick], allowed: Allowed, rng: random.Random) -> Pick:
-    options = library_options(allowed, {pick.function.name for pick in domain})
+def _library_pick(domain: list[Pick], allowed: Allowed, rng: random.Random, pool: tuple[PoolFunction, ...]) -> Pick:
+    options = library_options(allowed, {pick.function.name for pick in domain}, pool)
     if not options:
         raise ValueError("no behaviour-changing (family, function) pair is available for the library step")
     last = domain[-1].stage

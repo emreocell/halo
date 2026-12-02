@@ -3,7 +3,7 @@
 import inspect
 
 from docs_over_priors.catalog.prompts import build_in_place_prompt
-from docs_over_priors.catalog.update_notice import INTRO, TITLE
+from docs_over_priors.catalog.update_notice import STANDARD_LIBRARY
 from docs_over_priors.harness.expectations import Case, Suite, suite_to_data
 from docs_over_priors.natural.changes import CHANGES, WHATS_NEW, Change
 from docs_over_priors.natural.tasks import TASKS, NaturalTask
@@ -18,9 +18,9 @@ def render_doc(change: Change) -> str:
     origin = f"What's New In Python {change.version}" if change.source_kind == WHATS_NEW else "Library reference"
     return "\n".join(
         [
-            TITLE,
+            STANDARD_LIBRARY.title,
             "",
-            INTRO,
+            STANDARD_LIBRARY.intro,
             "",
             f"=== {change.api} ===",
             f"Released in: Python {change.version}",
