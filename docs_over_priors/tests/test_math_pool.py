@@ -23,7 +23,7 @@ def run(name: str, *args, **kwargs):
 
 
 def test_math_pool_size_and_registration():
-    assert 20 <= len(MATH_FUNCTIONS) <= 30
+    assert 15 <= len(MATH_FUNCTIONS) <= 30
     assert all(POOL_BY_NAME[name] is function for name, function in zip(NAMES, MATH_FUNCTIONS, strict=True))
     assert {function.library for function in MATH_FUNCTIONS} == {"math"}
 
@@ -103,29 +103,9 @@ def test_cases_vary(function):
         ("log1p", (3,), {"base": 2}, 2.0),
         ("expm1", (0,), {}, 0.0),
         ("expm1", (0.5,), {"rate": 2}, round(math.e - 1, 9)),
-        ("factorial", (5,), {}, 120),
-        ("factorial", (7,), {"step": 2}, 105),
-        ("factorial", (0,), {}, 1),
-        ("catalan", (4,), {}, 14),
-        ("catalan", (0,), {}, 1),
-        ("comb_with_replacement", (3, 2), {}, 6),
-        ("comb_with_replacement", (0, 0), {}, 1),
-        ("comb_with_replacement", (0, 3), {}, 0),
         ("coprime_count", (12,), {}, 4),
         ("coprime_count", (12,), {"limit": 5}, 2),
         ("coprime_count", (12,), {"limit": 0}, 0),
-        ("ilog", (1000,), {}, 9),
-        ("ilog", (1000,), {"base": 10}, 3),
-        ("ilog", (1023,), {}, 9),
-        ("ilog", (1024,), {}, 10),
-        ("ilog", (1,), {}, 0),
-        ("quotient_remainder", (-7, 2), {}, (-3, -1)),
-        ("quotient_remainder", (-7, 2), {"rounding": "floor"}, (-4, 1)),
-        ("quotient_remainder", (7, -2), {"rounding": "floor"}, (-4, -1)),
-        ("wrap_angle", (-90,), {}, 270),
-        ("wrap_angle", (360,), {}, 0),
-        ("wrap_angle", (190,), {"start": -180}, -170),
-        ("wrap_angle", (180,), {"start": -180}, -180),
         ("close_values", (100.0, 100.05), {"rel_tol": 0.001}, True),
         ("close_values", (100.0, 100.5), {"rel_tol": 0.001}, False),
         ("close_values", (100.0, 100.0), {}, True),
@@ -133,12 +113,6 @@ def test_cases_vary(function):
         ("iroot", (26, 3), {}, 2),
         ("iroot", (27, 3), {}, 3),
         ("iroot", (0, 4), {}, 0),
-        ("range_product", (2, 5), {}, 24),
-        ("range_product", (2, 5), {"inclusive": True}, 120),
-        ("range_product", (3, 3), {}, 1),
-        ("binomial_row", (4,), {}, [1, 4, 6, 4, 1]),
-        ("binomial_row", (5,), {"half": True}, [1, 5, 10]),
-        ("comb_mod", (10, 3, 7), {}, 1),
     ],
 )
 def test_documented_values(name, args, kwargs, expected):
@@ -149,7 +123,7 @@ def test_documented_values(name, args, kwargs, expected):
 
 @pytest.mark.parametrize(
     ("name", "args", "kwargs"),
-    [("isqrt", (9,), {"rounding": "nearest"}), ("snap", (5, 2, "left"), {}), ("quotient_remainder", (5, 2, "x"), {})],
+    [("isqrt", (9,), {"rounding": "nearest"}), ("snap", (5, 2, "left"), {})],
 )
 def test_unknown_option_values_raise(name, args, kwargs):
     with pytest.raises(ValueError):
@@ -162,13 +136,6 @@ def test_integer_helpers_agree_with_brute_force_over_the_cases():
         down, up = run("isqrt", n), run("isqrt", n, rounding="up")
         assert down * down <= n < (down + 1) ** 2
         assert (up - 1) ** 2 < n <= up * up
-        (x,) = POOL_BY_NAME["ilog"].case(random.Random(seed))
-        assert 2 ** run("ilog", x) <= x < 2 ** (run("ilog", x) + 1)
         x, n = POOL_BY_NAME["iroot"].case(random.Random(seed))
         root = run("iroot", x, n)
         assert root**n <= x < (root + 1) ** n
-        a, b = POOL_BY_NAME["quotient_remainder"].case(random.Random(seed))
-        for rounding in ("trunc", "floor"):
-            quotient, remainder = run("quotient_remainder", a, b, rounding=rounding)
-            assert quotient * b + remainder == a
-            assert abs(remainder) < abs(b)

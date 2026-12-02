@@ -56,21 +56,7 @@ def test_a_flipped_default_changes_the_result_often_enough_to_be_caught(function
     assert changed / len(SEEDS) >= MIN_SENSITIVITY
 
 
-def test_subn_counts_replacements_and_honours_the_limit():
-    assert call("subn", r"\d+", "#", "a1 b22 c333") == ("a# b# c#", 3)
-    assert call("subn", r"\d+", "#", "a1 b22 c333", count=2) == ("a# b# c333", 2)
-    assert call("subn", r"\d", r"\g<0>\1", "a1") == (r"a\g<0>\1", 1)
-
-
-def test_split_capturing_keeps_delimiters_and_empty_edge_pieces():
-    assert call("split_capturing", r"([,;])", "a,b;c") == ["a", ",", "b", ";", "c"]
-    assert call("split_capturing", r"([,;])", ";a,b") == ["", ";", "a", ",", "b"]
-    assert call("split_capturing", r"([,;])", "a,b;c", maxsplit=1) == ["a", ",", "b;c"]
-
-
-def test_findall_pairs_and_match_spans():
-    assert call("findall_pairs", r"(\w+)=(\d+)", "x=1 y=22 z") == [("x", "1"), ("y", "22")]
-    assert call("findall_pairs", r"(\w+)=(\d+)", "nothing") == []
+def test_match_spans_lists_start_and_end_offsets():
     assert call("match_spans", r"\d+", "a1 b22") == [(1, 2), (4, 6)]
 
 
@@ -82,9 +68,6 @@ def test_group_extraction_rules():
         "search_groups", r"(\d+)(\.\d+)?", "total 12", anchored=True
     )
     assert call("search_groups", r"(\d+)(\.\d+)?", "12.5 total", anchored=True) == ("12", ".5")
-    named = r"(?P<year>\d{4})-(?P<month>\d{2})(?:-(?P<day>\d{2}))?"
-    assert call("match_groupdict", named, "on 2021-03") == {"year": "2021", "month": "03", "day": None}
-    assert call("match_groupdict", named, "never") == {}
 
 
 def test_escape_escapes_exactly_the_documented_characters():
@@ -96,9 +79,6 @@ def test_escape_escapes_exactly_the_documented_characters():
 
 
 def test_flag_dependent_functions():
-    assert call("count_matches", r"^[a-z]+", "ab\nAb\ncd") == 1
-    assert call("count_matches", r"^[a-z]+", "ab\nAb\ncd", multiline=True) == 2
-    assert call("count_matches", r"^[a-z]+", "ab\nAb\ncd", ignore_case=True, multiline=True) == 3
     assert call("between_all", "[", "]", "x [a\nb] y [c]") == ["c"]
     assert call("between_all", "[", "]", "x [a\nb] y [c]", dotall=True) == ["a\nb", "c"]
     assert call("between_all", "BEGIN", "END", "BEGINxEND BEGINdangling") == ["x"]
@@ -106,9 +86,6 @@ def test_flag_dependent_functions():
     assert call("matching_lines", r"^[a-b]", lines) == ["banana"]
     assert call("matching_lines", r"^[a-b]", lines, ignore_case=True) == ["Apple", "banana"]
     assert call("matching_lines", r"^[a-b]", lines, invert=True) == ["Apple", "12", ""]
-    assert call("matches_entirely", "[a-z]+", "Abc") is False
-    assert call("matches_entirely", "[a-z]+", "Abc", ignore_case=True) is True
-    assert call("matches_entirely", "[a-z]+", "abc1") is False
 
 
 def test_lookaround_helpers_use_the_documented_boundaries():
@@ -136,11 +113,7 @@ def test_text_rewriting_functions():
     assert call("sub_nth", r"\d+", "#", "a1 b2 c3", 4) == "a1 b2 c3"
 
 
-def test_counting_and_extraction_functions():
-    assert call("word_counts", "Ab ab, AB. cd9ef") == {"ab": 3, "cd": 1, "ef": 1}
-    assert call("word_counts", "Ab ab, AB", lowercase=False) == {"Ab": 1, "ab": 1, "AB": 1}
-    assert call("numbers_in", "t -4 and a-5, 7") == [-4, -5, 7]
-    assert call("numbers_in", "t -4 and a-5, 7", allow_negative=False) == [4, 5, 7]
+def test_index_of_match_searches_from_the_offset():
     assert call("index_of_match", r"[aeiou]", "bcad") == 2
     assert call("index_of_match", r"[aeiou]", "abcdeio", start=3) == 4
     assert call("index_of_match", r"[aeiou]", "bcd") == -1

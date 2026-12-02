@@ -35,37 +35,6 @@ def _lines(rng: random.Random, low: int, high: int, capitalized: float) -> str:
     )
 
 
-def _subn_case(rng: random.Random) -> tuple[str, str, str]:
-    return rng.choice((r"\d+", r"[aeiou]", r"[A-Z]\w*", r"\s+")), rng.choice(_REPLACEMENTS), mixed_text(rng)
-
-
-def _split_capturing_case(rng: random.Random) -> tuple[str, str]:
-    kind = rng.randrange(3)
-    if kind == 0:
-        return r"(\d+)", mixed_text(rng)
-    if kind == 1:
-        parts = [_word(rng) for _ in range(rng.randint(3, 5))]
-        text = parts[0]
-        for part in parts[1:]:
-            text += rng.choice((",", ";", ", ", "; ")) + part
-        return r"([,;])", rng.choice(("", ";")) + text
-    numbers = [str(rng.randint(1, 99)) for _ in range(rng.randint(3, 5))]
-    text = numbers[0]
-    for number in numbers[1:]:
-        text += rng.choice((" + ", " - ", "+", "-")) + number
-    return r"(\s*[-+]\s*)", text
-
-
-def _findall_pairs_case(rng: random.Random) -> tuple[str, str]:
-    kind = rng.randrange(3)
-    count = rng.choice((0, 1, 2, 2, 3, 3))
-    if kind == 0:
-        return r"(\w+)=(\d+)", _scatter(rng, [f"{_word(rng)}={rng.randint(1, 99)}" for _ in range(count)])
-    if kind == 1:
-        return r"(\d+)x(\d+)", _scatter(rng, [f"{rng.randint(1, 40)}x{rng.randint(1, 40)}" for _ in range(count)])
-    return r"([a-z]+)@([a-z]+)", _scatter(rng, [f"{_word(rng)}@{_word(rng)}" for _ in range(count)])
-
-
 def _match_spans_case(rng: random.Random) -> tuple[str, str]:
     return rng.choice((r"\d+", r"[A-Z]\w*", r"[aeiou]{2}", r"\b\w{5}\b")), mixed_text(rng)
 
@@ -102,30 +71,8 @@ def _search_groups_case(rng: random.Random) -> tuple[str, str]:
     return pattern, " ".join([*prefix, item, *suffix])
 
 
-def _groupdict_case(rng: random.Random) -> tuple[str, str]:
-    kind = rng.randrange(3)
-    absent = rng.random() < 0.1
-    if kind == 0:
-        pattern = r"(?P<key>[a-z]+)=(?P<value>\d+)"
-        item = _word(rng) + ("=" if absent else f"={rng.randint(1, 99)}")
-    elif kind == 1:
-        pattern = r"(?P<year>\d{4})-(?P<month>\d{2})(?:-(?P<day>\d{2}))?"
-        item = iso_date(rng)[: rng.choice((7, 10))]
-        if absent:
-            item = item[:4]
-    else:
-        pattern = r"(?P<user>[a-z]+)@(?P<host>[a-z]+)"
-        item = _word(rng) + ("" if absent else f"@{_word(rng)}")
-    return pattern, _scatter(rng, [item], (0, 3))
-
-
 def _escape_case(rng: random.Random) -> tuple[str]:
     return (" ".join(rng.choice(_FRAGMENTS) for _ in range(rng.randint(2, 4))),)
-
-
-def _count_matches_case(rng: random.Random) -> tuple[str, str]:
-    pattern = rng.choice((r"\b[a-z]+\b", r"^[a-z]+", r"\b[a-z]+$", r"^[a-f]\w*", r"^\w"))
-    return pattern, _lines(rng, 2, 4, 0.5)
 
 
 def _between_case(rng: random.Random) -> tuple[str, str, str]:
@@ -185,31 +132,6 @@ def _reformat_dates_case(rng: random.Random) -> tuple[str]:
     return (_scatter(rng, [iso_date(rng) + rng.choice(("", "", ",", ".")) for _ in range(rng.randint(1, 3))]),)
 
 
-def _word_counts_case(rng: random.Random) -> tuple[str]:
-    vocabulary = [_word(rng) for _ in range(rng.randint(3, 4))]
-    text = ""
-    for _ in range(rng.randint(8, 12)):
-        word = rng.choice(vocabulary)
-        text += (word.capitalize() if rng.random() < 0.35 else word) + rng.choice((" ", " ", ", ", ". "))
-    return (text.rstrip(),)
-
-
-def _matches_entirely_case(rng: random.Random) -> tuple[str, str]:
-    kind = rng.randrange(3)
-    if kind == 0:
-        pattern, text = r"[a-z]+", _word(rng)
-    elif kind == 1:
-        pattern, text = r"[a-z]+-[a-z]+", f"{_word(rng)}-{_word(rng)}"
-    else:
-        pattern, text = r"[a-z]{6}", _word(rng)
-    roll = rng.random()
-    if roll < 0.4:
-        text = text.capitalize()
-    elif roll < 0.5:
-        text += "1"
-    return pattern, text
-
-
 def _index_of_match_case(rng: random.Random) -> tuple[str, str]:
     return rng.choice((r"[aeiou]", r"[A-Z]\w*", r"\d+", r"[a-m]\w")), mixed_text(rng)
 
@@ -231,14 +153,6 @@ def _camel_case(rng: random.Random) -> tuple[str]:
     return ("".join(parts),)
 
 
-def _numbers_in_case(rng: random.Random) -> tuple[str]:
-    text = ""
-    for _ in range(rng.randint(3, 5)):
-        sign = "-" if rng.random() < 0.5 else ""
-        text += f"{_word(rng)}{rng.choice(('', ' '))}{sign}{rng.randint(1, 60)}{rng.choice((' ', ', '))}"
-    return (text.rstrip(", "),)
-
-
 def _sub_nth_case(rng: random.Random) -> tuple[str, str, str, int]:
     return (
         rng.choice((r"\d+", r"[aeiou]", r"[A-Z]\w*", r"\s+")),
@@ -249,87 +163,6 @@ def _sub_nth_case(rng: random.Random) -> tuple[str, str, str, int]:
 
 
 REGEX_FUNCTIONS = (
-    PoolFunction(
-        name="subn",
-        library="re",
-        summary="Replace matches of a regular expression and report how many replacements were made.",
-        returns="tuple (new text, number of replacements made)",
-        params=(
-            Param("pattern", "regular expression that never matches the empty string"),
-            Param("repl", "replacement text, inserted literally (a backslash in it has no special meaning)"),
-            Param("string", "text to search"),
-            Param(
-                "count",
-                "maximum number of replacements, counted from the left, or 0 for no limit",
-                default=0,
-                flipped_default=1,
-                default_behavior="Every match is replaced.",
-            ),
-        ),
-        task="Replace the matches of the regular expression `pattern` in `string` with the literal text `repl` and "
-        "return a tuple of the new text and the number of replacements made.",
-        aliases=("replace_with_count", "count_replacements", "sub_counted"),
-        source="""
-import re as _re
-
-
-def subn(pattern, repl, string, count=0):
-    return _re.subn(pattern, lambda match: repl, string, count=count)
-""",
-        case=_subn_case,
-    ),
-    PoolFunction(
-        name="split_capturing",
-        library="re",
-        summary="Split a string at the matches of a regular expression and keep what the capturing group matched.",
-        returns="list of str alternating piece, captured text, piece, ..., ending with a piece; a match at the very "
-        "start or end of the string produces an empty piece next to it",
-        params=(
-            Param("pattern", "regular expression with exactly one capturing group; it never matches the empty string"),
-            Param("string", "text to split"),
-            Param(
-                "maxsplit",
-                "maximum number of splits, counted from the left, or 0 for no limit; the text after the last split "
-                "stays in one piece",
-                default=0,
-                flipped_default=1,
-                default_behavior="The string is split at every match.",
-            ),
-        ),
-        task="Split `string` at the matches of the regular expression `pattern`, which has one capturing group, and "
-        "return the list of pieces with the text each match captured placed between the pieces it separates.",
-        aliases=("split_keep_separators", "split_with_delimiters", "interleave_split"),
-        source="""
-import re as _re
-
-
-def split_capturing(pattern, string, maxsplit=0):
-    return _re.split(pattern, string, maxsplit=maxsplit)
-""",
-        case=_split_capturing_case,
-    ),
-    PoolFunction(
-        name="findall_pairs",
-        library="re",
-        summary="The two capturing groups of every non-overlapping match of a regular expression.",
-        returns="list of tuples (first group, second group) of str, in order of appearance; an empty list when "
-        "nothing matches",
-        params=(
-            Param("pattern", "regular expression with exactly two capturing groups, both taking part in every match"),
-            Param("string", "text to search"),
-        ),
-        task="Return a list with one tuple per non-overlapping match of the regular expression `pattern` in "
-        "`string`, holding the texts of its first and second capturing group, in order of appearance.",
-        aliases=("extract_pairs", "capture_pairs", "paired_matches"),
-        source="""
-import re as _re
-
-
-def findall_pairs(pattern, string):
-    return _re.findall(pattern, string)
-""",
-        case=_findall_pairs_case,
-    ),
     PoolFunction(
         name="match_spans",
         library="re",
@@ -407,30 +240,6 @@ def search_groups(pattern, string, anchored=False):
         case=_search_groups_case,
     ),
     PoolFunction(
-        name="match_groupdict",
-        library="re",
-        summary="The named groups of the leftmost match of a regular expression, as a dict.",
-        returns="dict from group name to str, or to None for a named group that took no part in the match; an empty "
-        "dict when there is no match",
-        params=(
-            Param("pattern", "regular expression whose capturing groups are all named, as in (?P<name>...)"),
-            Param("string", "text to search"),
-        ),
-        task="Return a dict that maps each group name of the regular expression `pattern` to the text that group "
-        "matched in the leftmost match in `string` (None for a group that took no part in the match), or an empty "
-        "dict when there is no match.",
-        aliases=("named_captures", "extract_fields", "capture_fields"),
-        source="""
-import re as _re
-
-
-def match_groupdict(pattern, string):
-    found = _re.search(pattern, string)
-    return {} if found is None else found.groupdict()
-""",
-        case=_groupdict_case,
-    ),
-    PoolFunction(
         name="escape",
         library="re",
         summary="Make a text usable as a literal inside a regular expression.",
@@ -461,42 +270,6 @@ def escape(text, escape_spaces=True):
     return "".join(char if char == " " and not escape_spaces else _re.escape(char) for char in text)
 """,
         case=_escape_case,
-    ),
-    PoolFunction(
-        name="count_matches",
-        library="re",
-        summary="Number of non-overlapping matches of a regular expression.",
-        returns="int",
-        params=(
-            Param("pattern", "regular expression that never matches the empty string"),
-            Param("string", "text to search, possibly with several lines separated by newline characters"),
-            Param(
-                "ignore_case",
-                "True makes letters match regardless of case",
-                default=False,
-                flipped_default=True,
-                default_behavior="Letters match only with the same case.",
-            ),
-            Param(
-                "multiline",
-                "True makes ^ and $ also match at the start and end of every line, False only at the start and end "
-                "of the whole string",
-                default=False,
-                flipped_default=True,
-                default_behavior="`^` and `$` match only at the start and the end of the whole string.",
-            ),
-        ),
-        task="Count the non-overlapping matches of the regular expression `pattern` in `string`.",
-        aliases=("tally_matches", "number_of_matches", "match_count"),
-        source="""
-import re as _re
-
-
-def count_matches(pattern, string, ignore_case=False, multiline=False):
-    flags = (_re.IGNORECASE if ignore_case else 0) | (_re.MULTILINE if multiline else 0)
-    return len(_re.findall(pattern, string, flags))
-""",
-        case=_count_matches_case,
     ),
     PoolFunction(
         name="between_all",
@@ -717,67 +490,6 @@ def reformat_dates(text, sep="/"):
         case=_reformat_dates_case,
     ),
     PoolFunction(
-        name="word_counts",
-        library="re",
-        summary="How often each word occurs in a text.",
-        returns="dict from word to its number of occurrences; a word is a maximal run of ASCII letters, so digits, "
-        "apostrophes and punctuation separate words",
-        params=(
-            Param("text", "text to count words in"),
-            Param(
-                "lowercase",
-                "True counts words that differ only in case as one word, stored in lower case; False counts them "
-                "separately, as written",
-                default=True,
-                flipped_default=False,
-                default_behavior="Words that differ only in case count as the same word, stored in lower case.",
-            ),
-        ),
-        task="Return a dict that maps each word of `text` to the number of times it occurs. A word is a maximal run "
-        "of ASCII letters.",
-        aliases=("count_words", "word_frequencies", "tally_words"),
-        source="""
-import re as _re
-
-
-def word_counts(text, lowercase=True):
-    counts = {}
-    for word in _re.findall(r"[A-Za-z]+", text):
-        key = word.lower() if lowercase else word
-        counts[key] = counts.get(key, 0) + 1
-    return counts
-""",
-        case=_word_counts_case,
-    ),
-    PoolFunction(
-        name="matches_entirely",
-        library="re",
-        summary="Whether a regular expression matches a whole string and not just a part of it.",
-        returns="bool; True only when a match covers the string from its first to its last character",
-        params=(
-            Param("pattern", "regular expression"),
-            Param("string", "text to test"),
-            Param(
-                "ignore_case",
-                "True makes letters match regardless of case",
-                default=False,
-                flipped_default=True,
-                default_behavior="Letters match only with the same case.",
-            ),
-        ),
-        task="Return True if the regular expression `pattern` matches the whole of `string`, from its first to its "
-        "last character, and False otherwise.",
-        aliases=("is_whole_match", "matches_whole_string", "fits_pattern"),
-        source="""
-import re as _re
-
-
-def matches_entirely(pattern, string, ignore_case=False):
-    return _re.fullmatch(pattern, string, _re.IGNORECASE if ignore_case else 0) is not None
-""",
-        case=_matches_entirely_case,
-    ),
-    PoolFunction(
         name="index_of_match",
         library="re",
         summary="Offset of the first match of a regular expression that begins at or after a given offset.",
@@ -862,36 +574,6 @@ def camel_to_snake(text, sep="_"):
     return _re.sub(r"(?<=[a-z0-9])(?=[A-Z])", lambda match: sep, text).lower()
 """,
         case=_camel_case,
-    ),
-    PoolFunction(
-        name="numbers_in",
-        library="re",
-        summary="The integers written in a text.",
-        returns="list of int in order of appearance; an integer is a maximal run of digits, and with "
-        "`allow_negative` a hyphen-minus directly in front of a run belongs to the number",
-        params=(
-            Param("text", "text to scan"),
-            Param(
-                "allow_negative",
-                "True reads a hyphen directly before digits as a minus sign, False ignores every hyphen",
-                default=True,
-                flipped_default=False,
-                default_behavior="A hyphen directly before a run of digits is a minus sign, so the number is "
-                "negative.",
-            ),
-        ),
-        task="Return the integers written in `text` as a list of ints, in order of appearance. An integer is a "
-        "maximal run of digits.",
-        aliases=("extract_integers", "integers_in", "find_integers"),
-        source="""
-import re as _re
-
-
-def numbers_in(text, allow_negative=True):
-    pattern = r"-?\\d+" if allow_negative else r"\\d+"
-    return [int(found) for found in _re.findall(pattern, text)]
-""",
-        case=_numbers_in_case,
     ),
     PoolFunction(
         name="sub_nth",

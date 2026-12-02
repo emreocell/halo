@@ -5,7 +5,6 @@ import random
 from docs_over_priors.pool.spec import Param, PoolFunction
 
 PYTHAGOREAN_PAIRS = ((3, 4), (5, 12), (8, 15), (7, 24), (20, 21), (9, 40))
-ROUND_TRIP_BASES = (2, 3, 10)
 
 
 def _signed(rng: random.Random, low: int, high: int) -> int:
@@ -92,38 +91,8 @@ def _expm1_case(rng: random.Random) -> tuple[float]:
     return (rng.randint(-12, 12) / 8,)
 
 
-def _factorial_case(rng: random.Random) -> tuple[int]:
-    return (rng.randint(0, 22),)
-
-
-def _catalan_case(rng: random.Random) -> tuple[int]:
-    return (rng.randint(0, 18),)
-
-
-def _multiset_case(rng: random.Random) -> tuple[int, int]:
-    return (0 if rng.random() < 0.08 else rng.randint(1, 8)), rng.randint(0, 8)
-
-
 def _coprime_case(rng: random.Random) -> tuple[int]:
     return (rng.randint(12, 150),)
-
-
-def _ilog_case(rng: random.Random) -> tuple[int]:
-    if rng.random() < 0.3:
-        return (rng.choice(ROUND_TRIP_BASES) ** rng.randint(1, 12) + rng.choice((-1, 0, 0, 1)),)
-    return (rng.randint(1, 10**6),)
-
-
-def _divide_case(rng: random.Random) -> tuple[int, int]:
-    dividend = _signed(rng, 1, 99)
-    opposite = rng.random() < 0.7
-    return dividend, rng.randint(2, 9) * (-1 if (dividend > 0) == opposite else 1)
-
-
-def _angle_case(rng: random.Random) -> tuple[int]:
-    if rng.random() < 0.5:
-        return (rng.randint(-2, 2) * 360 + rng.randint(180, 359),)
-    return (rng.randint(-900, 900),)
 
 
 def _close_case(rng: random.Random) -> tuple[float, float]:
@@ -133,20 +102,6 @@ def _close_case(rng: random.Random) -> tuple[float, float]:
 
 def _root_case(rng: random.Random) -> tuple[int, int]:
     return rng.randint(0, 10**6), rng.randint(2, 5)
-
-
-def _range_product_case(rng: random.Random) -> tuple[int, int]:
-    start = rng.randint(1, 6)
-    return start, start + rng.randint(0, 6)
-
-
-def _row_case(rng: random.Random) -> tuple[int]:
-    return (rng.randint(1, 13),)
-
-
-def _comb_mod_case(rng: random.Random) -> tuple[int, int, int]:
-    n = rng.randint(10, 40)
-    return n, rng.randint(1, n - 1), rng.randint(7, 997)
 
 
 MATH_FUNCTIONS = (
@@ -581,70 +536,6 @@ def expm1(x, rate=1):
         case=_expm1_case,
     ),
     PoolFunction(
-        name="factorial",
-        library="math",
-        summary="Product of n, n - step, n - 2 * step and so on, over the terms greater than zero.",
-        returns="int; 1 when `n` is 0",
-        params=(
-            Param("n", "non-negative integer"),
-            Param(
-                "step",
-                "positive integer distance between consecutive factors",
-                default=1,
-                flipped_default=2,
-                default_behavior="Consecutive factors differ by 1: the result is the ordinary factorial of `n`.",
-            ),
-        ),
-        task="Return the factorial of `n` as an int.",
-        aliases=("stepped_product", "multi_factorial", "descending_product"),
-        source="""
-import math as _math
-
-
-def factorial(n, step=1):
-    return _math.prod(range(n, 0, -step))
-""",
-        case=_factorial_case,
-    ),
-    PoolFunction(
-        name="catalan",
-        library="math",
-        summary="The n-th Catalan number, counting from 0.",
-        returns="int; the 0th Catalan number is 1",
-        params=(Param("n", "non-negative integer"),),
-        task="Return the `n`-th Catalan number: the number of ways to choose `n` items out of `2 * n`, divided by "
-        "`n + 1`.",
-        aliases=("catalan_number", "dyck_count", "balanced_pair_count"),
-        source="""
-import math as _math
-
-
-def catalan(n):
-    return _math.comb(2 * n, n) // (n + 1)
-""",
-        case=_catalan_case,
-    ),
-    PoolFunction(
-        name="comb_with_replacement",
-        library="math",
-        summary="Number of unordered selections of items when an item may be chosen repeatedly.",
-        returns="int; 0 when `n` is 0 and `k` is positive, 1 when both are 0",
-        params=(Param("n", "number of distinct items, at least 0"), Param("k", "size of the selection, at least 0")),
-        task="Return the number of multisets of size `k` that can be formed from `n` distinct items, where order is "
-        "ignored and an item may be chosen several times.",
-        aliases=("multiset_count", "multichoose", "combos_with_repeats"),
-        source="""
-import math as _math
-
-
-def comb_with_replacement(n, k):
-    if n == 0:
-        return 1 if k == 0 else 0
-    return _math.comb(n + k - 1, k)
-""",
-        case=_multiset_case,
-    ),
-    PoolFunction(
         name="coprime_count",
         library="math",
         summary="Count the integers up to a limit that share no factor above 1 with a number.",
@@ -670,100 +561,6 @@ def coprime_count(n, limit=None):
     return sum(1 for k in range(1, top + 1) if _math.gcd(k, n) == 1)
 """,
         case=_coprime_case,
-    ),
-    PoolFunction(
-        name="ilog",
-        library="math",
-        summary="Integer logarithm: the largest exponent whose power of the base does not exceed a number.",
-        returns="int; the largest e with base**e <= x",
-        params=(
-            Param("x", "positive integer"),
-            Param(
-                "base",
-                "integer base, at least 2",
-                default=2,
-                flipped_default=10,
-                default_behavior="The base is 2.",
-            ),
-        ),
-        task="Return the largest integer e such that the base raised to the power e does not exceed `x`.",
-        aliases=("floor_log", "integer_log", "log_floor"),
-        source="""
-import math as _math
-
-
-def ilog(x, base=2):
-    exponent = int(_math.log(x, base))
-    while base**exponent > x:
-        exponent -= 1
-    while base ** (exponent + 1) <= x:
-        exponent += 1
-    return exponent
-""",
-        case=_ilog_case,
-    ),
-    PoolFunction(
-        name="quotient_remainder",
-        library="math",
-        summary="Integer quotient and remainder of a division, with a chosen rounding of the quotient.",
-        returns="tuple (quotient, remainder) of ints with dividend == quotient * divisor + remainder",
-        params=(
-            Param("dividend", "integer"),
-            Param("divisor", "non-zero integer"),
-            Param(
-                "rounding",
-                "'trunc' rounds the quotient toward zero, so the remainder has the sign of `dividend`; 'floor' "
-                "rounds it toward negative infinity, so the remainder has the sign of `divisor`",
-                default="trunc",
-                flipped_default="floor",
-                default_behavior="Round the quotient toward zero, so the remainder has the sign of the dividend.",
-            ),
-        ),
-        task="Return the pair (quotient, remainder) of dividing `dividend` by `divisor`, as a tuple of ints.",
-        aliases=("div_rem", "divide_with_remainder", "split_quotient"),
-        source="""
-import math as _math
-
-
-def quotient_remainder(dividend, divisor, rounding="trunc"):
-    if rounding == "trunc":
-        quotient = _math.trunc(dividend / divisor)
-    elif rounding == "floor":
-        quotient = _math.floor(dividend / divisor)
-    else:
-        raise ValueError(f"unknown rounding {rounding!r}")
-    return (quotient, dividend - quotient * divisor)
-""",
-        case=_divide_case,
-    ),
-    PoolFunction(
-        name="wrap_angle",
-        library="math",
-        summary="Bring an angle in whole degrees into a half-open range of 360 degrees.",
-        returns="int in the range start <= result < start + 360, differing from `angle` by a multiple of 360",
-        params=(
-            Param("angle", "integer number of degrees, may be negative"),
-            Param(
-                "start",
-                "integer lower end of the 360-degree range, inclusive",
-                default=0,
-                flipped_default=-180,
-                default_behavior="The range starts at 0, so the result is at least 0 and below 360.",
-            ),
-        ),
-        task="Return `angle` brought into a 360-degree range by adding or subtracting multiples of 360, as an int.",
-        aliases=("normalize_degrees", "angle_modulo", "wrap_degrees"),
-        source="""
-import math as _math
-
-
-def wrap_angle(angle, start=0):
-    offset = int(_math.fmod(angle - start, 360))
-    if offset < 0:
-        offset += 360
-    return start + offset
-""",
-        case=_angle_case,
     ),
     PoolFunction(
         name="close_values",
@@ -814,81 +611,5 @@ def iroot(x, n):
     return root
 """,
         case=_root_case,
-    ),
-    PoolFunction(
-        name="range_product",
-        library="math",
-        summary="Product of consecutive integers from a start value up to a stop value.",
-        returns="int; 1 when the range holds no integer",
-        params=(
-            Param("start", "first factor, a positive integer"),
-            Param("stop", "last factor when `inclusive` is true, otherwise the first integer left out"),
-            Param(
-                "inclusive",
-                "whether `stop` itself is a factor",
-                default=False,
-                flipped_default=True,
-                default_behavior="`stop` is not a factor: the factors are start, start + 1, ..., stop - 1.",
-            ),
-        ),
-        task="Return the product of the integers from `start` up to `stop`, as an int.",
-        aliases=("product_between", "multiply_range", "span_product"),
-        source="""
-import math as _math
-
-
-def range_product(start, stop, inclusive=False):
-    return _math.prod(range(start, stop + 1 if inclusive else stop))
-""",
-        case=_range_product_case,
-    ),
-    PoolFunction(
-        name="binomial_row",
-        library="math",
-        summary="Binomial coefficients of one row of Pascal's triangle.",
-        returns="list of ints, ordered by increasing k; entry k is the number of ways to choose k items out of `n`",
-        params=(
-            Param("n", "row number, a positive integer"),
-            Param(
-                "half",
-                "when true the list stops at k = n // 2 (inclusive) instead of k = n",
-                default=False,
-                flipped_default=True,
-                default_behavior="The whole row is returned, from k = 0 up to k = n.",
-            ),
-        ),
-        task="Return the binomial coefficients for choosing k items out of `n`, for k from 0 upward, as a list.",
-        aliases=("pascal_row", "choose_row", "binomial_coefficients"),
-        source="""
-import math as _math
-
-
-def binomial_row(n, half=False):
-    last = n // 2 if half else n
-    return [_math.comb(n, k) for k in range(last + 1)]
-""",
-        case=_row_case,
-    ),
-    PoolFunction(
-        name="comb_mod",
-        library="math",
-        summary="Number of ways to choose items without order, reduced by a modulus.",
-        returns="int in the range 0 to modulus - 1",
-        params=(
-            Param("n", "total number of items"),
-            Param("k", "number of items chosen, at most `n`"),
-            Param("modulus", "positive integer the count is reduced by"),
-        ),
-        task="Return the remainder after dividing by `modulus` the number of ways to choose `k` items from `n` items, "
-        "ignoring order.",
-        aliases=("choose_modulo", "binomial_mod", "comb_remainder"),
-        source="""
-import math as _math
-
-
-def comb_mod(n, k, modulus):
-    return _math.comb(n, k) % modulus
-""",
-        case=_comb_mod_case,
     ),
 )
