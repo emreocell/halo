@@ -125,6 +125,8 @@ MISSING_MODULE = re.compile(r"No module named '([\w.]+)'")
 
 RAN = "ran"
 STAGE_ERROR = "stage_error"
+INFRA_STATUSES = frozenset({"timeout", "output_overflow", "crashed"})
+STALE_UNRUN = "stale_unrun"
 CHILD_COMMAND = (
     "import sys; sys.path.insert(0, {root!r}); "
     "from docs_over_priors.eval.code_update_arena import run_child; run_child()"
@@ -166,19 +168,30 @@ class ProgramRun:
     def all_passed(self) -> bool:
         return self.status == RAN and bool(self.tests) and all(passed for _, passed in self.tests)
 
+    @property
+    def reached_verdict(self) -> bool:
+        """False for a timeout, a crash or an output overflow: the program says nothing about the API."""
+        return self.status in (RAN, STAGE_ERROR)
+
 
 @dataclass(frozen=True)
 class ReferenceCheck:
-    """`scorable` is true when the reference passes in the fresh environment; `stale_fails` when it fails there in the stale one."""
+    """`scorable` is true when the reference passes in the fresh environment; `stale_fails` when it fails there in the stale one.
+
+    `stale_unrun` marks a stale run that timed out or crashed: it counts toward no ceiling.
+    """
 
     scorable: bool
     stale_fails: bool
     reason: str = ""
     missing_module: str = ""
+    stale_unrun: bool = False
 
 
 @dataclass(frozen=True)
 class CandidateScore:
+    """Status `stale_unrun` is a pass whose stale-environment run timed out or crashed; UPass is undefined for it."""
+
     status: str
     passed: bool
     upass: bool
@@ -288,6 +301,109 @@ def extract_solution(text: str) -> str | None:
     return None
 
 
+@dataclass
+class _Scope:
+    bound: set[str]
+    declared_global: set[str]
+
+
+def _parameter_names(arguments: ast.arguments) -> set[str]:
+    every = [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs, arguments.vararg, arguments.kwarg]
+    return {argument.arg for argument in every if argument is not None}
+
+
+def _target_names(targets: list[ast.expr]) -> set[str]:
+    return {
+        node.id
+        for target in targets
+        for node in ast.walk(target)
+        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load)
+    }
+
+
+def _function_scope(arguments: ast.arguments, body: list[ast.stmt]) -> _Scope:
+    """What a function binds itself. Nested scopes are skipped: missing a binding only makes the screen stricter."""
+    bound, declared_global = _parameter_names(arguments), set()
+    pending: list[ast.AST] = list(body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            bound.add(node.id)
+        elif isinstance(node, ast.Global):
+            declared_global.update(node.names)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound.add(node.name)
+            continue
+        elif isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            continue
+        elif isinstance(node, ast.alias):
+            bound.add(node.asname or node.name.split(".")[0])
+        elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
+            bound.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            bound.add(node.rest)
+        pending.extend(ast.iter_child_nodes(node))
+    return _Scope(bound - declared_global, declared_global)
+
+
+class BuiltinUse(ast.NodeVisitor):
+    """Finds the first read of a banned builtin that no enclosing function, lambda or comprehension rebinds.
+
+    A parameter named `input` is the parameter, not the builtin; `eval("1")` and `x = eval` read the builtin. Module and
+    class level bindings do not shadow, because a conditional one can leave the builtin reachable. Storing to a banned
+    name is harmless and allowed.
+    """
+
+    def __init__(self) -> None:
+        self.scopes: list[_Scope] = []
+        self.found = ""
+
+    def _is_local(self, name: str) -> bool:
+        for scope in reversed(self.scopes):
+            if name in scope.declared_global:
+                return False
+            if name in scope.bound:
+                return True
+        return False
+
+    def visit_Name(self, node: ast.Name) -> None:
+        banned = isinstance(node.ctx, ast.Load) and node.id in BANNED_NAMES
+        if banned and not self.found and not self._is_local(node.id):
+            self.found = node.id
+
+    def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        for outer in (*node.decorator_list, node.args, node.returns):
+            if outer is not None:
+                self.visit(outer)
+        self.scopes.append(_function_scope(node.args, node.body))
+        for statement in node.body:
+            self.visit(statement)
+        self.scopes.pop()
+
+    visit_FunctionDef = _visit_function
+    visit_AsyncFunctionDef = _visit_function
+
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        self.visit(node.args)
+        self.scopes.append(_Scope(_parameter_names(node.args), set()))
+        self.visit(node.body)
+        self.scopes.pop()
+
+    def _visit_comprehension(self, node: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp) -> None:
+        self.visit(node.generators[0].iter)  # evaluated in the enclosing scope
+        self.scopes.append(_Scope(_target_names([generator.target for generator in node.generators]), set()))
+        for index, generator in enumerate(node.generators):
+            if index:
+                self.visit(generator.iter)
+            for part in (generator.target, *generator.ifs):
+                self.visit(part)
+        for part in (node.key, node.value) if isinstance(node, ast.DictComp) else (node.elt,):
+            self.visit(part)
+        self.scopes.pop()
+
+    visit_ListComp = visit_SetComp = visit_DictComp = visit_GeneratorExp = _visit_comprehension
+
+
 def screen_candidate(code: str) -> str:
     """Reason to refuse `code` before it runs, or an empty string. A syntactic filter is not a security boundary."""
     if len(code) > MAX_SOURCE_CHARS:
@@ -301,8 +417,6 @@ def screen_candidate(code: str) -> str:
             roots = [alias.name.split(".")[0] for alias in node.names]
         elif isinstance(node, ast.ImportFrom):
             roots = [(node.module or "").split(".")[0]]
-        elif isinstance(node, ast.Name) and node.id in BANNED_NAMES:
-            return f"use of '{node.id}'"
         elif isinstance(node, ast.Attribute) and node.attr in BANNED_ATTRIBUTES:
             return f"attribute '{node.attr}'"
         else:
@@ -310,7 +424,9 @@ def screen_candidate(code: str) -> str:
         banned = [root for root in roots if root in BANNED_IMPORTS]
         if banned:
             return f"import of '{banned[0]}'"
-    return ""
+    visitor = BuiltinUse()
+    visitor.visit(tree)
+    return f"use of '{visitor.found}'" if visitor.found else ""
 
 
 # ---- child side: runs inside the throwaway interpreter and must be treated as compromised -------------------------
@@ -551,17 +667,26 @@ def probe_modules(python: str | None = None) -> dict[str, str | None]:
         "        found[name] = None\n"
         "print(json.dumps(found))\n"
     )
+    unknown = dict.fromkeys(PROBE_MODULES)
     with tempfile.TemporaryDirectory(prefix="dop-cua-probe-", ignore_cleanup_errors=True) as workdir:
-        done = subprocess.run(
-            [python or default_interpreter(), "-I", "-B", "-c", code, *PROBE_MODULES],
-            cwd=workdir,
-            env=child_environment(workdir),
-            capture_output=True,
-            text=True,
-            timeout=HEAVY_TIMEOUT_SECONDS * len(PROBE_MODULES),
-            check=False,
-        )
-    return json.loads(done.stdout.strip().splitlines()[-1]) if done.stdout.strip() else dict.fromkeys(PROBE_MODULES)
+        try:
+            done = subprocess.run(
+                [python or default_interpreter(), "-I", "-B", "-c", code, *PROBE_MODULES],
+                cwd=workdir,
+                env=child_environment(workdir),
+                capture_output=True,
+                text=True,
+                timeout=HEAVY_TIMEOUT_SECONDS * len(PROBE_MODULES),
+                check=False,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return unknown
+    lines = done.stdout.strip().splitlines()
+    try:
+        found = json.loads(lines[-1]) if lines else None
+    except ValueError:
+        return unknown
+    return {name: found.get(name) for name in PROBE_MODULES} if isinstance(found, dict) else unknown
 
 
 def check_reference(row: dict, python: str | None = None) -> ReferenceCheck:
@@ -572,13 +697,18 @@ def check_reference(row: dict, python: str | None = None) -> ReferenceCheck:
         match = MISSING_MODULE.search(fresh.detail)
         if match:
             return ReferenceCheck(False, False, "missing_dependency", match.group(1).split(".")[0])
-        return ReferenceCheck(False, False, "timeout" if fresh.status == "timeout" else "reference_fails")
+        return ReferenceCheck(False, False, fresh.status if fresh.status in INFRA_STATUSES else "reference_fails")
     stale = run_program(row, row["ref_solution"], False, limits, python)
+    if not stale.reached_verdict:
+        return ReferenceCheck(True, False, stale_unrun=True)
     return ReferenceCheck(True, not stale.all_passed)
 
 
 def score_candidate(row: dict, text: str, python: str | None = None) -> CandidateScore:
-    """UPass needs every test to pass with the update applied and at least one to fail without it."""
+    """UPass needs every test to pass with the update applied and at least one to fail without it.
+
+    A stale run that times out or crashes proves nothing about the candidate, so it is `stale_unrun`, not a UPass.
+    """
     code = extract_solution(text)
     if code is None:
         return CandidateScore("no_code", False, False)
@@ -588,8 +718,10 @@ def score_candidate(row: dict, text: str, python: str | None = None) -> Candidat
     limits = limits_for(row["update"]["package"])
     fresh = run_program(row, code, True, limits, python)
     if not fresh.all_passed:
-        return CandidateScore("failed", False, False, fresh.detail)
+        return CandidateScore(fresh.status if fresh.status in INFRA_STATUSES else "failed", False, False, fresh.detail)
     stale = run_program(row, code, False, limits, python)
+    if not stale.reached_verdict:
+        return CandidateScore(STALE_UNRUN, True, False, f"stale run {stale.status}: {stale.detail}"[:MAX_DETAIL_CHARS])
     return CandidateScore("scored", True, not stale.all_passed)
 
 
@@ -615,9 +747,11 @@ def _rate(passed: int, total: int) -> dict:
 
 def summarize_condition(scores: dict[str, CandidateScore]) -> dict:
     values = list(scores.values())
+    decided = [score for score in values if score.status != STALE_UNRUN]
     return {
         "pass": _rate(sum(score.passed for score in values), len(values)),
-        "upass": _rate(sum(score.upass for score in values), len(values)),
+        "upass": _rate(sum(score.upass for score in decided), len(decided)),
+        "stale_unrun": len(values) - len(decided),
         "statuses": dict(sorted(Counter(score.status for score in values).items())),
     }
 
@@ -633,6 +767,8 @@ def summarize_packages(
         entry = {
             "items": len(rows),
             "reference_upass_ceiling": sum(checks[row["prog_syn_id"]].stale_fails for row in rows),
+            "reference_stale_unrun": sum(checks[row["prog_syn_id"]].stale_unrun for row in rows),
+            "stale_unrun": {},
         }
         for condition, condition_scores in scores.items():
             members = [condition_scores[row["prog_syn_id"]] for row in rows]
@@ -640,23 +776,27 @@ def summarize_packages(
                 "pass": sum(score.passed for score in members),
                 "upass": sum(score.upass for score in members),
             }
+            entry["stale_unrun"][condition] = sum(score.status == STALE_UNRUN for score in members)
         summary[package] = entry
     return summary
 
 
 def summarize_pairs(scores: dict[str, dict[str, CandidateScore]]) -> dict:
     documented, undocumented = scores["documented"], scores["undocumented"]
+    undecided = {key for key in documented if STALE_UNRUN in (documented[key].status, undocumented[key].status)}
     pairs = {}
     for name in ("passed", "upass"):
+        keys = [key for key in documented if name == "passed" or key not in undecided]
         pairs[name] = {
             "documented_only": sum(
-                getattr(documented[key], name) and not getattr(undocumented[key], name) for key in documented
+                getattr(documented[key], name) and not getattr(undocumented[key], name) for key in keys
             ),
             "undocumented_only": sum(
-                getattr(undocumented[key], name) and not getattr(documented[key], name) for key in documented
+                getattr(undocumented[key], name) and not getattr(documented[key], name) for key in keys
             ),
-            "both": sum(getattr(documented[key], name) and getattr(undocumented[key], name) for key in documented),
+            "both": sum(getattr(documented[key], name) and getattr(undocumented[key], name) for key in keys),
         }
+    pairs["upass_excluded_stale_unrun"] = len(undecided)
     return pairs
 
 
@@ -676,6 +816,7 @@ def summarize_references(rows: list[dict], checks: dict[str, ReferenceCheck]) ->
             sorted(Counter(c.missing_module for c in checks.values() if c.missing_module).items())
         ),
         "upass_ceiling": sum(check.scorable and check.stale_fails for check in checks.values()),
+        "stale_unrun": sum(check.stale_unrun for check in checks.values()),
     }
 
 
@@ -731,7 +872,8 @@ def run(
                         "text": text,
                         "code": extract_solution(text),
                         "new_all": score.passed,
-                        "old_all": not score.upass if score.passed else None,
+                        "old_all": None if score.status == STALE_UNRUN or not score.passed else not score.upass,
+                        "stale_unrun": score.status == STALE_UNRUN,
                         "upass": score.upass,
                         "reference_upass": checks[row["prog_syn_id"]].stale_fails,
                     }
@@ -750,10 +892,14 @@ def format_summary(result: dict) -> str:
     lines = [
         f"code_update_arena (evaluation only): sampled {references['sampled']}, scorable {references['scorable']}, "
         f"unscorable {references['unscorable']}, missing modules {references['missing_modules']}, "
-        f"UPass ceiling of the references {references['upass_ceiling']}; heavy libraries importable: {available or 'none'}"
+        f"UPass ceiling of the references {references['upass_ceiling']} "
+        f"(stale run unavailable for {references['stale_unrun']}); heavy libraries importable: {available or 'none'}"
     ]
     for name, condition in result["conditions"].items():
-        lines.append(f"  {name:<13} {_describe('pass', condition['pass'])}  {_describe('UPass', condition['upass'])}")
+        line = f"  {name:<13} {_describe('pass', condition['pass'])}  {_describe('UPass', condition['upass'])}"
+        if condition["stale_unrun"]:
+            line += f"  ({condition['stale_unrun']} stale-run timeouts or crashes excluded from the UPass total)"
+        lines.append(line)
     return "\n".join(lines)
 
 

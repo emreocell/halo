@@ -182,6 +182,39 @@ def test_load_items_refuses_controls_and_repeated_ids(tmp_path, train_items):
         load_items([path])
 
 
+def test_load_items_can_read_eval_files_that_hold_control_twins(tmp_path):
+    with_controls = generate_dataset("eval", 4, 3, workers=2, difficulty=2, controls=True)[0]
+    assert any(row["control"] for row in with_controls)
+    path = tmp_path / "eval.jsonl"
+    write_jsonl(path, with_controls)
+    assert [row["id"] for row in load_items([path], allow_controls=True)] == [row["id"] for row in with_controls]
+    with pytest.raises(ValueError, match="control"):
+        load_items([path])
+
+
+def test_leakage_check_covers_the_control_twins_of_eval_files(train_items):
+    with_controls = generate_dataset("eval", 4, 3, workers=2, difficulty=2, controls=True)[0]
+    control = next(row for row in with_controls if row["control"])
+    leaked = [{**train_items[0], "prompt": control["prompt"]}, *train_items[1:]]
+    with pytest.raises(LeakageError, match="user prompts"):
+        check_train_items(leaked, [control])
+
+
+def test_datasets_refuses_an_empty_eval_items_list_instead_of_skipping_the_check(tmp_path, train_items):
+    items_path = tmp_path / "items.jsonl"
+    write_jsonl(items_path, train_items)
+    write_jsonl(tmp_path / "samples.jsonl", [{"id": row["id"], "completions": ["x"]} for row in train_items])
+    write_jsonl(tmp_path / "scores.jsonl", [])
+    argv = ["datasets", "--items", str(items_path), "--samples", str(tmp_path / "samples.jsonl")]
+    argv += ["--scores", str(tmp_path / "scores.jsonl"), "--out-dir", str(tmp_path / "out")]
+    with pytest.raises(ValueError, match="holds no rows"):
+        main([*argv, "--eval-items"])
+    empty = tmp_path / "empty.jsonl"
+    empty.write_text("", encoding="utf-8")
+    with pytest.raises(ValueError, match="holds no rows"):
+        main([*argv, "--eval-items", str(empty)])
+
+
 def test_datasets_command_end_to_end(tmp_path, train_items, eval_items, capsys):
     items_path, eval_path = tmp_path / "items.jsonl", tmp_path / "eval.jsonl"
     write_jsonl(items_path, train_items)

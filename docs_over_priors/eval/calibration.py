@@ -19,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from docs_over_priors.eval.breakdown import format_breakdown
+from docs_over_priors.eval.run_eval import DEFAULT_MAX_NEW_TOKENS
 from docs_over_priors.harness.scoring import score_response
 
 DEFAULT_BASE_URL = "https://api.mistral.ai/v1"
@@ -26,6 +27,7 @@ DEFAULT_MODEL = "ministral-8b-2512"
 RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 MAX_ATTEMPTS = 6
 REQUEST_TIMEOUT_SECONDS = 180
+MAX_ERROR_SHARE = 0.5
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -34,7 +36,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--results", type=Path, required=True, help="JSONL of per-item outcomes and answers")
     parser.add_argument("--temperature", type=float, required=True)
     parser.add_argument("--samples", type=int, default=1, help="answers per item")
-    parser.add_argument("--max-tokens", type=int, default=1200)
+    parser.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_NEW_TOKENS)
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--key-env", default="MISTRAL_API_KEY", help="environment variable holding the API key")
@@ -75,12 +77,17 @@ class ChatClient:
                     break
             except (urllib.error.URLError, TimeoutError, ValueError, KeyError) as failure:
                 error = type(failure).__name__
-            time.sleep(2**attempt)
+            if attempt < MAX_ATTEMPTS - 1:
+                time.sleep(2**attempt)
         return [], 0, error
 
 
 def evaluate(client: ChatClient, item: dict, temperature: float, samples: int) -> dict:
     answers, tokens, error = client.complete(item["prompt"], temperature, samples)
+    if not error and len(answers) != samples:
+        # A short or long answer list would silently change the number of samples behind this item's rate.
+        error = f"{len(answers)} answers for {samples} samples"
+        answers = []
     results = [score_response(answer, item["shim_source"], item["tests"]) for answer in answers]
     meta = item["meta"]
     return {
@@ -117,10 +124,14 @@ def main(argv: list[str] | None = None) -> int:
     scored = [row for row in rows if not row["error"]]
     tokens = sum(row["tokens"] for row in rows)
     sys.stdout.write(
-        f"model={args.model} temperature={args.temperature} samples={args.samples} items={len(items)} "
-        f"api_errors={len(rows) - len(scored)} tokens={tokens} "
+        f"model={args.model} temperature={args.temperature} max_tokens={args.max_tokens} samples={args.samples} "
+        f"items={len(items)} api_errors={len(rows) - len(scored)} tokens={tokens} "
         f"est_usd={tokens * args.usd_per_million_tokens / 1_000_000:.4f}\n{format_breakdown(scored)}\n"
     )
+    failed = len(rows) - len(scored)
+    if not scored or failed > MAX_ERROR_SHARE * len(rows):
+        sys.stderr.write(f"calibration failed: {failed} of {len(rows)} items have no scored answers\n")
+        return 1
     return 0
 
 

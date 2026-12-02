@@ -107,6 +107,8 @@ def _tests_violate_signature(item: dict, error: str) -> bool:
 def classify(row: dict, arena_item: dict | None = None) -> str:
     """Assign one observable outcome. A failed assertion alone does not identify the faulty API call."""
     if row["new_all"]:
+        if row.get("stale_unrun") and row["old_all"] is None:
+            return "stale_run_unavailable"
         return "conflict_insensitive" if row["old_all"] else "upass"
     status = row["status"]
     error = row["error"]
@@ -216,12 +218,13 @@ def load_run(path: Path, generations: Path | None = None, arena: dict | None = N
         if key[0] not in CONDITIONS.values() or not isinstance(item, str) or not item:
             raise ValueError(f"{path}: invalid condition or id {key!r}")
         fresh, stale = row["new_all"], row["old_all"]
-        if type(fresh) is not bool or not (type(stale) is bool or (stale is None and not fresh)):
+        stale_unrun = row.get("stale_unrun") is True and fresh and stale is None
+        if type(fresh) is not bool or not (type(stale) is bool or (stale is None and (not fresh or stale_unrun))):
             raise ValueError(f"{path}: invalid two-environment outcome for {key!r}")
         lines = (row["error"] or "").splitlines()
         row["error"] = lines[0] if lines else ""
         results[key] = Outcome(
-            row["package"], row["update_type"], classify(row, arena_item), fresh, fresh and not stale
+            row["package"], row["update_type"], classify(row, arena_item), fresh, fresh and stale is False
         )
     if answers:
         raise ValueError(f"{generations}: {len(answers)} unmatched generations")
