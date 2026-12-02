@@ -1,0 +1,228 @@
+"""Modal wrapper that runs the single-command evaluation on Halo's public training image (no vLLM, no token).
+
+The container is the one the competition judges use: `public.ecr.aws/whitecircle/halo:hopper-1.3.0` with this
+repository's `docs_over_priors` package copied in. The evaluation itself is `python -m docs_over_priors.eval.run_eval`,
+started exactly as a judge would start it; this file only provisions the container, samples GPU memory and returns the
+result. The model comes from the public Hub, or from the merged SFT smoke model on the Volume.
+
+    modal run docs_over_priors/modal/run_eval.py --stage probe                       # CPU: sandbox, chat template, versions
+    modal run docs_over_priors/modal/run_eval.py --stage download                    # CPU: model files into the Volume cache
+    modal run docs_over_priors/modal/run_eval.py --stage cua-references --cua-n 40   # CPU: CodeUpdateArena reference check
+    modal run docs_over_priors/modal/run_eval.py --stage eval --n 16 --seeds "0"     # 1x H100
+    modal run docs_over_priors/modal/run_eval.py --stage eval --model smoke-sft --out result.json
+
+`--model` takes `base`, `smoke-sft` or any Hub id or Volume path.
+"""
+
+import json
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import modal
+
+HALO_IMAGE = "public.ecr.aws/whitecircle/halo:hopper-1.3.0"
+MODEL_ID = "mistralai/Ministral-3-8B-Instruct-2512-BF16"
+VOLUME_MOUNT = "/mnt/halo"  # a plain str: the client may run on Windows, where Path would mangle it
+MODELS = {"base": MODEL_ID, "smoke-sft": f"{VOLUME_MOUNT}/merged/ministral3-8b-smoke-sft-lora"}
+WORKSPACE = "/workspace"
+GPU_POLL_SECONDS = 1.0
+STDOUT_TAIL_CHARS = 6000
+# The Mistral-format copy of the weights is not what transformers reads.
+SKIPPED_MODEL_FILES = ["consolidated*.safetensors"]
+
+REPO_ROOT = Path(__file__).resolve().parents[2] if modal.is_local() else Path(WORKSPACE)
+
+app = modal.App("halo-dop-run-eval")
+
+image = (
+    modal.Image.from_registry(HALO_IMAGE)
+    .entrypoint([])
+    .env(
+        {
+            "PYTHONPATH": WORKSPACE,
+            "PYTHONUNBUFFERED": "1",
+            "HF_HOME": f"{VOLUME_MOUNT}/hf",
+            "HF_HUB_DISABLE_TELEMETRY": "1",
+            "TMPDIR": f"{VOLUME_MOUNT}/tmp",
+        }
+    )
+    .add_local_dir(
+        REPO_ROOT / "docs_over_priors",
+        remote_path=f"{WORKSPACE}/docs_over_priors",
+        ignore=["**/__pycache__", "**/*.pyc"],
+    )
+)
+
+with image.imports():
+    import importlib.util
+
+    import torch
+    import transformers
+    from huggingface_hub import snapshot_download
+
+    from docs_over_priors.build.generation import generate_dataset
+    from docs_over_priors.eval.run_eval import render_prompts
+
+volume = modal.Volume.from_name("halo-dop-smoke", create_if_missing=True, version=2)
+
+
+def resolve_model(name: str) -> str:
+    return MODELS.get(name, name)
+
+
+def sample_gpu_memory(stop: threading.Event, peaks: list[int]) -> None:
+    while not stop.is_set():
+        query = ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"]
+        out = subprocess.run(query, capture_output=True, text=True, check=False).stdout.split()
+        if out:
+            peaks.append(max(int(value) for value in out))
+        stop.wait(GPU_POLL_SECONDS)
+
+
+def run_module(module: str, arguments: list[str]) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, "-m", module, *arguments], cwd=WORKSPACE, capture_output=True, text=True, check=False
+    )
+
+
+def count_regex_fix_changes(model: str, rendered: list[str]) -> int:
+    """How many rendered prompts tokenize differently once the Hub tokenizer's regex fix is on."""
+    plain = transformers.AutoTokenizer.from_pretrained(model)
+    fixed = transformers.AutoTokenizer.from_pretrained(model, fix_mistral_regex=True)
+    pairs = [(plain(text, add_special_tokens=False), fixed(text, add_special_tokens=False)) for text in rendered]
+    return sum(first["input_ids"] != second["input_ids"] for first, second in pairs)
+
+
+@app.function(image=image, volumes={VOLUME_MOUNT: volume}, cpu=4, memory=16384, timeout=1800)
+def probe(model: str) -> dict:
+    """What the eval depends on, without a GPU: libraries, the sandbox on Linux, and the chat template's system prompt."""
+    volume.reload()
+    started = time.monotonic()
+    rows, stats = generate_dataset("eval", 8, 0, 4, 3, True)
+    item_seconds = time.monotonic() - started
+    tokenizer = transformers.AutoTokenizer.from_pretrained(model)
+    rendered = render_prompts(tokenizer, [row["prompt"] for row in rows[:12]])
+    without_system = tokenizer.apply_chat_template(
+        [{"role": "user", "content": "Say hi."}], tokenize=False, add_generation_prompt=True
+    )
+    ids = tokenizer(rendered[0], add_special_tokens=False)["input_ids"]
+    return {
+        "regex_fix_changes_token_ids": {"prompts": len(rendered), "changed": count_regex_fix_changes(model, rendered)},
+        "torch": str(torch.__version__),
+        "transformers": str(transformers.__version__),
+        "modules": {
+            name: importlib.util.find_spec(name) is not None
+            for name in ("numpy", "pandas", "sympy", "scipy", "pytest", "huggingface_hub", "accelerate")
+        },
+        "items_built": len(rows),
+        "item_seconds": round(item_seconds, 1),
+        "attempts": {family: family_stats.attempts for family, family_stats in stats.items()},
+        "explicit_system_rendering": rendered[0][:300],
+        "first_token_ids": ids[:8],
+        "bos_token_id": tokenizer.bos_token_id,
+        "default_prompt_without_system_message": without_system[:400],
+    }
+
+
+@app.function(image=image, volumes={VOLUME_MOUNT: volume}, cpu=4, memory=16384, timeout=3600)
+def download(model: str) -> dict:
+    started = time.monotonic()
+    path = snapshot_download(model, ignore_patterns=SKIPPED_MODEL_FILES)
+    volume.commit()
+    return {"path": path, "seconds": round(time.monotonic() - started, 1)}
+
+
+@app.function(image=image, volumes={VOLUME_MOUNT: volume}, cpu=8, memory=32768, timeout=3600)
+def cua_references(count: int) -> dict:
+    """Run the CodeUpdateArena reference solutions through the executor in this container."""
+    started = time.monotonic()
+    done = run_module("docs_over_priors.eval.code_update_arena", ["--cua-n", str(count), "--workers", "8"])
+    return {
+        "returncode": done.returncode,
+        "seconds": round(time.monotonic() - started, 1),
+        "stdout": done.stdout[-STDOUT_TAIL_CHARS:],
+        "stderr": done.stderr[-STDOUT_TAIL_CHARS:],
+    }
+
+
+@app.function(image=image, gpu="H100", cpu=8, memory=65536, volumes={VOLUME_MOUNT: volume}, timeout=45 * 60)
+def evaluate(model: str, arguments: list[str], submitted_at: float) -> dict:
+    entered = time.monotonic()
+    queue_seconds = time.time() - submitted_at
+    volume.reload()
+    out_path = f"{VOLUME_MOUNT}/eval/result-{int(time.time())}.json"
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    peaks: list[int] = []
+    stop = threading.Event()
+    sampler = threading.Thread(target=sample_gpu_memory, args=(stop, peaks), daemon=True)
+    sampler.start()
+    started = time.monotonic()
+    done = run_module("docs_over_priors.eval.run_eval", ["--model", model, "--out", out_path, *arguments])
+    wall_seconds = time.monotonic() - started
+    stop.set()
+    sampler.join()
+    result = json.loads(Path(out_path).read_text(encoding="utf-8")) if Path(out_path).is_file() else None
+    volume.commit()
+    return {
+        "returncode": done.returncode,
+        "queue_to_function_entry_seconds": round(queue_seconds, 1),
+        "run_eval_wall_seconds": round(wall_seconds, 1),
+        "function_total_seconds": round(time.monotonic() - entered, 1),
+        "nvidia_smi_peak_mib": max(peaks) if peaks else None,
+        "stdout": done.stdout[-STDOUT_TAIL_CHARS:],
+        "stderr_tail": done.stderr[-STDOUT_TAIL_CHARS:],
+        "result": result,
+    }
+
+
+@app.local_entrypoint()
+def main(
+    stage: str,
+    model: str = "base",
+    seeds: str = "0 1 2",
+    n: int = 128,
+    difficulty: int = 3,
+    max_new_tokens: int = 700,
+    temperature: float = 0.7,
+    batch_size: int = 32,
+    external: str = "",
+    cua_n: int = 150,
+    out: str = "",
+) -> None:
+    """`out` is a local path (outside the repository) that receives the full result JSON of an eval stage."""
+    target = resolve_model(model)
+    if stage == "probe":
+        result = probe.remote(target)
+    elif stage == "download":
+        result = download.remote(target)
+    elif stage == "cua-references":
+        result = cua_references.remote(cua_n)
+    elif stage == "eval":
+        arguments = [
+            "--seeds",
+            *seeds.split(),
+            "--n",
+            str(n),
+            "--difficulty",
+            str(difficulty),
+            "--max-new-tokens",
+            str(max_new_tokens),
+            "--temperature",
+            str(temperature),
+            "--batch-size",
+            str(batch_size),
+            "--cua-n",
+            str(cua_n),
+        ]
+        for name in external.split():
+            arguments += ["--external", name]
+        result = evaluate.remote(target, arguments, time.time())
+        if out and result["result"] is not None:
+            Path(out).write_text(json.dumps(result["result"], indent=2) + "\n", encoding="utf-8")
+        result = {key: value for key, value in result.items() if key != "result"}
+    else:
+        raise SystemExit("stage must be probe, download, cua-references or eval")
+    sys.stdout.write(json.dumps(result, indent=2) + "\n")

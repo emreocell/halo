@@ -1,0 +1,48 @@
+model_name_or_path: mistralai/Ministral-3-8B-Instruct-2512-BF16
+use_liger_kernel: false
+dataset:
+  - /mnt/halo/data/offline_grpo.jsonl
+use_peft: true
+lora_r: 32
+lora_alpha: 64
+lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
+loss_type: dapo
+policy_gradient_formulation: prob_weighted
+# Binary mixed rewards map directly to bounded +/-1 advantages; robust can erase rare successes.
+advantage_method: minmax
+drop_degenerate_groups: true
+# No extra reference forward for the initial low-rate baseline; evaluate regressions separately.
+kl_beta: 0.0
+min_log_prob: -3.0
+initial_min_log_prob: -0.5
+# Ministral's position-dependent attention requires the row-wise chunked scorer.
+use_chunked_grpo_logprobs: true
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 16
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 5.0e-6
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 10
+num_train_epochs: 1.0
+max_steps: -1
+# Both are truncation caps; the CPU preflight refuses rows that would lose docs or answer tokens.
+max_prompt_length: 3072
+max_completion_length: 1024
+eval_strategy: 'no'
+output_dir: /mnt/halo/checkpoints/grpo-offline
+save_strategy: steps
+save_steps: 50
+save_total_limit: 2
+save_only_model: false
+logging_steps: 1
+logging_first_step: true
+report_to: none
+push_to_hub: false
+seed: 42
+enable_efficiency_metrics: true
+dataloader_num_workers: 0
+remove_unused_columns: false
+dataloader_drop_last: true

@@ -1,0 +1,38 @@
+model_name_or_path: mistralai/Ministral-3-8B-Instruct-2512-BF16
+use_liger_kernel: false
+dataset:
+  - /mnt/halo/data/reference_sft.jsonl
+conversation_field: prompt
+train_on_completions_only: true
+assistant_message_template: '[/INST]'
+use_peft: true
+# Half the shipped 14B recipe's rank, retaining alpha/r=2 for a one-H100 starting point.
+lora_r: 32
+lora_alpha: 64
+lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 16
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 1.0e-4
+lr_scheduler_type: cosine
+warmup_steps: 10
+num_train_epochs: 1.0
+max_steps: -1
+max_length: 4096
+packing: false
+eval_strategy: 'no'
+output_dir: /mnt/halo/checkpoints/sft-reference
+save_strategy: steps
+save_steps: 50
+save_total_limit: 2
+# Keep optimizer/RNG state so a checkpoint can also resume, rather than only merge.
+save_only_model: false
+logging_steps: 1
+logging_first_step: true
+report_to: none
+push_to_hub: false
+seed: 42
+enable_efficiency_metrics: true
+dataloader_num_workers: 2
