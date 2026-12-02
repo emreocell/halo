@@ -5,6 +5,7 @@ from collections.abc import Collection
 from dataclasses import dataclass
 
 from docs_over_priors.catalog.difficulty import PROFILES
+from docs_over_priors.catalog.doc_styles import resolve_doc_style
 from docs_over_priors.catalog.documentation import NO_CHANGE_BULLET, DocEntry, render_doc, usage_example
 from docs_over_priors.catalog.hidden_tests import CASES_PER_ITEM, build_suites
 from docs_over_priors.catalog.mutation import MutationFamily, original_view
@@ -67,13 +68,15 @@ def generate_item(
     distractors = pick_distractors(plan, layout.choice(profile.distractors), layout)
     examples = {other.name: usage_example(other, layout) if profile.examples else "" for other in distractors}
     meta = _meta(plan, family, function, difficulty, band, wording, distractors, suites.differing)
+    doc_style = resolve_doc_style(seed)
+    meta["doc_style"] = doc_style
 
     def render(shown: Plan, control: bool, tests) -> ItemParts:
         entries = [_step_entry(step) for step in shown.steps]
         entries += [DocEntry(other, original_view(other), example=examples[other.name]) for other in distractors]
         random.Random(layout_seed + "-order").shuffle(entries)
         changelogs = [NO_CHANGE_BULLET] if control else [step.mutation.changelog for step in plan.steps]
-        doc = render_doc(entries, changelogs, version, band, random.Random(layout_seed + "-doc"))
+        doc = render_doc(entries, changelogs, version, band, random.Random(layout_seed + "-doc"), style=doc_style)
         prompt = build_prompt(plan.solve_names, plan.task, doc, wording)
         shim_entries = [ShimEntry(step.function, step.mutation.view, step.mutation.shim_body) for step in shown.steps]
         shim_entries += [ShimEntry(other, original_view(other)) for other in distractors]
