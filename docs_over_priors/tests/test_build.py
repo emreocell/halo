@@ -40,6 +40,28 @@ REQUIRED_FIELDS = {
 }
 TRAIN_FAMILIES = ("rename", "arg_order", "default_flip", "return_shape", "index_base")
 HELD_OUT_FAMILIES = ("semantic_tweak", "new_required_arg", "deprecate_replace")
+TRAIN_IDS = [
+    "rename-expm1-d2-0",
+    "rename-ldexp-d2-1",
+    "arg_order-compress_mask-d2-3000",
+    "arg_order-split-d2-3001",
+    "default_flip-capwords-d2-6000",
+    "default_flip-days_between-d2-6001",
+    "return_shape-permutations-d2-9000",
+    "return_shape-pairwise-d2-9001",
+    "index_base-last_day_of_month-d2-12000",
+    "index_base-argmax-d2-12001",
+]
+EVAL_IDS = [
+    "rename-batched-d2-1000000000",
+    "arg_order-combinations_repeated-d2-1000003000",
+    "default_flip-lcm-d2-1000006000",
+    "return_shape-nsmallest-d2-1000009000",
+    "index_base-positions-d2-1000012001",
+    "semantic_tweak-mode-d2-1000015004",
+    "new_required_arg-findall-d2-1000018000",
+    "deprecate_replace-index_of_match-d2-1000021000",
+]
 
 
 @pytest.fixture(scope="module")
@@ -66,8 +88,8 @@ def test_quotas_split_n_evenly_across_families():
 
 
 def test_rows_follow_the_item_contract(train_rows):
-    assert len(train_rows) == 10
     ids = [row["id"] for row in train_rows]
+    assert ids == TRAIN_IDS
     assert len(set(ids)) == len(ids)
     for row in train_rows:
         assert set(row) == REQUIRED_FIELDS
@@ -108,6 +130,11 @@ def test_train_never_mutates_a_held_out_family(train_rows):
 def test_eval_rows_carry_controls_and_novelty(eval_rows):
     mutated = [row for row in eval_rows if not row["control"]]
     controls = [row for row in eval_rows if row["control"]]
+    assert [row["id"] for row in mutated] == EVAL_IDS
+    assert [row["id"] for row in controls] == [f"{identifier}-control" for identifier in EVAL_IDS]
+    assert [row["id"] for row in eval_rows] == [
+        name for identifier in EVAL_IDS for name in (identifier, f"{identifier}-control")
+    ]
     assert {row["family"] for row in mutated} == set(SPLIT_FAMILIES["eval"])
     assert {row["meta"]["family_seen"] for row in mutated} == {True, False}
     by_id = {row["id"]: row for row in mutated}
@@ -132,6 +159,7 @@ def test_train_and_eval_never_share_a_pair_or_a_seed(train_rows, eval_rows):
 
 def test_generation_is_deterministic_and_independent_of_worker_count(train_rows):
     again, _ = generate_dataset("train", 10, 0, workers=1, difficulty=2)
+    assert [row["id"] for row in again] == TRAIN_IDS
     assert again == train_rows
 
 
@@ -156,7 +184,9 @@ def item():
 
 
 def test_filter_rejects_a_reference_that_fails(item):
-    broken = dataclasses.replace(item, mutated=dataclasses.replace(item.mutated, reference_solution="def solve():\n    pass\n"))
+    broken = dataclasses.replace(
+        item, mutated=dataclasses.replace(item.mutated, reference_solution="def solve():\n    pass\n")
+    )
     verdict = check_conflict(broken)
     assert not verdict.accepted
     assert verdict.reason == REFERENCE_FAILED

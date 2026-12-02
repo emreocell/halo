@@ -1,0 +1,19 @@
+{
+"reference": ["passed",""],
+"wrong_value": ["failed","case 0: expected 2, got 3"],
+"wrong_type": ["failed","case 0: expected 2, got 2.0"],
+"infinite_loop": ["timeout","no result within 1.5s"],
+"import_time_loop": ["timeout","no result within 1.5s"],
+"raises": ["error","case 0: ValueError: boom"],
+"raises_system_exit": ["error","case 0: SystemExit: 3"],
+"raises_at_import": ["load_error","RuntimeError: at import"],
+"unbounded_recursion": ["error","case 0: RecursionError: maximum recursion depth exceeded"],
+"non_plain_value": ["error","case 0: TypeError: object is not a plain value"],
+"output_overflow": ["output_overflow","result exceeded 1048576 bytes"],
+"print_flood_is_ignored": ["passed",""],
+"no_solve": ["no_solve","candidate does not define a callable solve"],
+"banned_import": ["rejected","line 1: import of 'os' is not allowed"],
+"no_code_block": ["no_code","expected exactly one ```python block"],
+"two_code_blocks": ["no_code","expected exactly one ```python block"],
+"response_reference": ["passed",""]
+}

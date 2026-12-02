@@ -37,15 +37,94 @@ def test_each_held_out_family_is_eval_only(family):
 
 def test_every_split_offers_a_library_step():
     for split in ("train", "eval"):
-        assert any(
-            FAMILIES[family].changes_behaviour for family, _ in split_pairs(split)
-        ), f"{split} has no behaviour-changing pair for the library step"
+        assert any(FAMILIES[family].changes_behaviour for family, _ in split_pairs(split)), (
+            f"{split} has no behaviour-changing pair for the library step"
+        )
 
 
-def test_split_assignment_is_stable():
-    assert [function.name for function in split_functions("default_flip", "eval")] == [
-        function.name for function in split_functions("default_flip", "eval")
-    ]
+SPLIT_SIZES = {
+    "rename": (69, 22),
+    "arg_order": (39, 12),
+    "default_flip": (34, 11),
+    "return_shape": (15, 4),
+    "index_base": (6, 2),
+    "semantic_tweak": (0, 10),
+    "new_required_arg": (0, 19),
+    "deprecate_replace": (0, 81),
+}
+EVAL_FUNCTIONS = {
+    "rename": (
+        *("batched", "camel_to_snake", "close_values", "compress_mask", "counter_intersection", "days_between"),
+        *("exp2", "fmod", "group_remainders", "insort", "last_day_of_month", "log", "matching_lines", "most_common"),
+        *("numbers_after", "positions", "reduce_by", "remainder", "shorten", "squeeze_repeats", "sumprod"),
+        "weekday_name",
+    ),
+    "arg_order": (
+        *("bisect_left", "combinations_repeated", "counter_intersection", "days_between", "fullmatch_groups"),
+        *("insort", "ldexp", "matching_lines", "numbers_after", "remainder", "snap", "substitute"),
+    ),
+    "default_flip": (
+        *("camel_to_snake", "coprime_count", "exp2", "hypot", "lcm", "mask_matches", "perm", "reduce_by"),
+        *("search_groups", "squeeze_repeats", "wrap"),
+    ),
+    "return_shape": ("findall", "nsmallest", "product", "split"),
+    "index_base": ("fibonacci", "positions"),
+    "semantic_tweak": (
+        *("batched", "fmod", "islice", "median_low", "mode", "nlargest", "pairwise", "rotate", "shorten"),
+        "unique_ordered",
+    ),
+}
+TRAIN_FUNCTIONS = {
+    "index_base": ("argmax", "bisect_left", "bisect_right", "islice", "last_day_of_month", "nth"),
+    "return_shape": (
+        *("accumulate", "batched", "combinations", "islice", "most_common", "nlargest", "pairwise", "permutations"),
+        *("positions", "quantiles", "rotate", "run_lengths", "unique_ordered", "wrap", "zip_longest"),
+    ),
+}
+IN_PLACE_FUNCTIONS = {
+    ("arg_order", "train"): (
+        *("bisect_right", "comb", "copysign", "findall", "fmod", "indent"),
+        *("nlargest", "nsmallest", "shorten", "split", "sub"),
+    ),
+    ("arg_order", "eval"): ("bisect_left", "remainder"),
+    ("default_flip", "train"): ("bisect_left", "prod", "shorten", "split", "sub"),
+    ("default_flip", "eval"): ("perm", "wrap"),
+    ("index_base", "train"): ("bisect_left", "bisect_right"),
+    ("index_base", "eval"): (),
+    ("return_shape", "eval"): ("findall", "nsmallest", "split"),
+    ("semantic_tweak", "eval"): ("fmod", "median_low", "mode", "nlargest", "shorten"),
+}
+
+
+def names(family: str, split: str, presentation: str = "module") -> tuple[str, ...]:
+    return tuple(function.name for function in split_functions(family, split, presentation))
+
+
+def test_split_sizes_are_pinned():
+    assert {
+        family: (len(split_functions(family, "train")), len(split_functions(family, "eval"))) for family in FAMILIES
+    } == SPLIT_SIZES
+
+
+@pytest.mark.parametrize("family", EVAL_FUNCTIONS)
+def test_eval_functions_are_pinned_in_order(family):
+    assert names(family, "eval") == EVAL_FUNCTIONS[family]
+
+
+@pytest.mark.parametrize("family", TRAIN_FUNCTIONS)
+def test_train_functions_are_pinned_in_order(family):
+    assert names(family, "train") == TRAIN_FUNCTIONS[family]
+
+
+@pytest.mark.parametrize(("family", "split"), IN_PLACE_FUNCTIONS)
+def test_in_place_functions_are_pinned_in_order(family, split):
+    assert names(family, split, "in_place") == IN_PLACE_FUNCTIONS[family, split]
+
+
+def test_every_fourth_eligible_function_is_held_out_for_eval():
+    for family in ("index_base", "return_shape"):
+        eligible = sorted(function.name for function in POOL if FAMILIES[family].is_eligible(function))
+        assert names(family, "eval") == tuple(eligible[3::4])
 
 
 def test_unknown_split_is_rejected():

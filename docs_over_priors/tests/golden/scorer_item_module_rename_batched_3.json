@@ -1,0 +1,8 @@
+{
+"reference": ["passed",""],
+"naive": ["error","case 0: AttributeError: module 'lib_api' has no attribute 'batched'"],
+"unmutated_api_answer": ["failed","case 0: expected ([(38, 49, 58, -13), (54, 34, 59, 2)], (5.103218, 0.0)), got ([(38, 49, 58, -13), (54, 34, 59, 2)], (5.138187, -0.693908))"],
+"raises": ["error","case 0: ValueError: boom"],
+"output_overflow": ["output_overflow","result exceeded 1048576 bytes"],
+"infinite_loop": ["timeout","no result within 1.5s"]
+}

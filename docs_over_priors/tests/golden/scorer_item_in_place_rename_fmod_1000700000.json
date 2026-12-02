@@ -1,0 +1,8 @@
+{
+"reference": ["passed",""],
+"naive": ["error","case 0: AttributeError: module 'math' has no attribute 'fmod'"],
+"unmutated_api_answer": ["failed","case 0: expected (4.0, (2, [-18, -7])), got (4.0, [-18, -7])"],
+"raises": ["error","case 0: ValueError: boom"],
+"output_overflow": ["output_overflow","result exceeded 1048576 bytes"],
+"infinite_loop": ["timeout","no result within 1.5s"]
+}
