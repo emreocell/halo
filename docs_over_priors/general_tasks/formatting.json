@@ -1,0 +1,306 @@
+[
+  {
+    "id": "general-formatting-receipt-amount",
+    "category": "formatting",
+    "difficulty": "easy",
+    "split": "replay",
+    "signature": "solve(cents)",
+    "prompt": "Render signed integer cents as a dollar amount. Use $ followed by the magnitude in dollars with exactly two decimal places and no grouping separators. Put a minus before $ for negative amounts. Zero renders as $0.00.",
+    "reference_solution": "def solve(cents):\n    dollars, remainder = divmod(abs(cents), 100)\n    sign = \"-\" if cents < 0 else \"\"\n    return f\"{sign}${dollars}.{remainder:02d}\"\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [0], "expected": "$0.00"},
+        {"args": [1], "expected": "$0.01"},
+        {"args": [-1], "expected": "-$0.01"},
+        {"args": [1050], "expected": "$10.50"},
+        {"args": [-250300], "expected": "-$2503.00"},
+        {"args": [10000000000000000000012], "expected": "$100000000000000000000.12"}
+      ]
+    }
+  },
+  {
+    "id": "general-formatting-batch-labels",
+    "category": "formatting",
+    "difficulty": "easy",
+    "split": "replay",
+    "signature": "solve(prefix, start, count, width)",
+    "prompt": "Generate count labels by appending consecutive nonnegative decimal integers to prefix, starting from start. Left-pad the numbers with zeroes to at least width digits without truncating long numbers. Preserve prefix exactly. A zero count yields [], and all numeric inputs are nonnegative integers.",
+    "reference_solution": "def solve(prefix, start, count, width):\n    return [prefix + f\"{number:0{width}d}\" for number in range(start, start + count)]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": ["Q-", 1, 4, 3], "expected": ["Q-001", "Q-002", "Q-003", "Q-004"]},
+        {"args": ["", 9, 3, 1], "expected": ["9", "10", "11"]},
+        {"args": ["Z", 9, 3, 2], "expected": ["Z09", "Z10", "Z11"]},
+        {"args": ["  ", 0, 1, 0], "expected": ["  0"]},
+        {"args": ["x", 5, 0, 4], "expected": []},
+        {"args": ["@", 1000, 2, 2], "expected": ["@1000", "@1001"]}
+      ]
+    }
+  },
+  {
+    "id": "general-formatting-minutes-display",
+    "category": "formatting",
+    "difficulty": "easy",
+    "split": "eval",
+    "signature": "solve(seconds)",
+    "prompt": "Format nonnegative integer seconds as H:MM:SS. Hours may have any number of digits and are never padded; the minutes and seconds fields always have two digits each and range from 00 to 59. Do not wrap at 24 hours.",
+    "reference_solution": "def solve(seconds):\n    minutes, second = divmod(seconds, 60)\n    hour, minute = divmod(minutes, 60)\n    return f\"{hour}:{minute:02d}:{second:02d}\"\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [0], "expected": "0:00:00"},
+        {"args": [5], "expected": "0:00:05"},
+        {"args": [59], "expected": "0:00:59"},
+        {"args": [60], "expected": "0:01:00"},
+        {"args": [3599], "expected": "0:59:59"},
+        {"args": [3600], "expected": "1:00:00"},
+        {"args": [90061], "expected": "25:01:01"}
+      ]
+    }
+  },
+  {
+    "id": "general-formatting-align-values",
+    "category": "formatting",
+    "difficulty": "easy",
+    "split": "replay",
+    "signature": "solve(values, width)",
+    "prompt": "Right-align each string by adding ASCII spaces on the left until it is at least width Python characters long. Never truncate or strip the strings. Join results with one newline between entries and no extra terminator. Width is nonnegative, and an empty list gives an empty string.",
+    "reference_solution": "def solve(values, width):\n    return \"\\n\".join(value.rjust(width) for value in values)\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], 8], "expected": ""},
+        {"args": [["a", "bbb", ""], 2], "expected": " a\nbbb\n  "},
+        {"args": [[" a ", "x"], 4], "expected": "  a \n   x"},
+        {"args": [["\u754c", "e\u0301"], 3], "expected": "  \u754c\n e\u0301"},
+        {"args": [["a", ""], 0], "expected": "a\n"},
+        {"args": [["", ""], 1], "expected": " \n "}
+      ]
+    }
+  },
+  {
+    "id": "general-formatting-compact-series",
+    "category": "formatting",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(numbers)",
+    "prompt": "Display a list of integers as comma-separated ranges with no spaces. Sort and deduplicate first. A maximal run of consecutive numbers is written start:end (both ends included) if it has at least two values, otherwise as one integer. An empty list gives an empty string.",
+    "reference_solution": "def solve(numbers):\n    parts = []\n    start = end = None\n    for number in sorted(set(numbers)):\n        if end is not None and number != end + 1:\n            parts.append(str(start) if start == end else f\"{start}:{end}\")\n            start = None\n        if start is None:\n            start = number\n        end = number\n    if end is not None:\n        parts.append(str(start) if start == end else f\"{start}:{end}\")\n    return \",\".join(parts)\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[]], "expected": ""},
+        {"args": [[1]], "expected": "1"},
+        {"args": [[1, 2]], "expected": "1:2"},
+        {"args": [[3, 1, 2, 6, 6]], "expected": "1:3,6"},
+        {"args": [[-1, -2, 0, 4, 5, 8]], "expected": "-2:0,4:5,8"},
+        {"args": [[0, 2, 4]], "expected": "0,2,4"}
+      ]
+    }
+  },
+  {
+    "id": "general-formatting-summary-bullets",
+    "category": "formatting",
+    "difficulty": "medium",
+    "split": "eval",
+    "signature": "solve(items)",
+    "prompt": "Build a compact English list. Trim surrounding whitespace from each item and discard items that become empty. Keep order and duplicates. Zero remaining items produce an empty string, one gives just the item, two are joined with ' and ', and three or more use comma-space separators and ', and ' before the last item.",
+    "reference_solution": "def solve(items):\n    parts = [clean for item in items if (clean := item.strip())]\n    if len(parts) <= 2:\n        return \" and \".join(parts)\n    return \", \".join(parts[:-1]) + \", and \" + parts[-1]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[]], "expected": ""},
+        {"args": [[" \t", "  plum "]], "expected": "plum"},
+        {"args": [["a", "", "a"]], "expected": "a and a"},
+        {"args": [["a", "b", "c"]], "expected": "a, b, and c"},
+        {"args": [[" x ", "y", " z", "t"]], "expected": "x, y, z, and t"},
+        {"args": [["\n", ""]], "expected": ""}
+      ]
+    }
+  },
+  {
+    "id": "general-formatting-display-percent",
+    "category": "formatting",
+    "difficulty": "easy",
+    "split": "replay",
+    "signature": "solve(part, total)",
+    "prompt": "Show part as a percentage of total using two digits after the decimal point and a trailing percent sign. Part and total are nonnegative integers, and part may exceed total. Round to the nearest hundredth of a percentage point, with ties rounded up. Return '-' when total is zero.",
+    "reference_solution": "def solve(part, total):\n    if not total:\n        return \"-\"\n    units, remainder = divmod(part * 10000, total)\n    units += 2 * remainder >= total\n    whole, fraction = divmod(units, 100)\n    return f\"{whole}.{fraction:02d}%\"\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [1, 0], "expected": "-"},
+        {"args": [0, 1], "expected": "0.00%"},
+        {"args": [1, 8], "expected": "12.50%"},
+        {"args": [1, 6], "expected": "16.67%"},
+        {"args": [1, 32], "expected": "3.13%"},
+        {"args": [7, 4], "expected": "175.00%"},
+        {"args": [10000000000000001, 10000000000000000], "expected": "100.00%"}
+      ]
+    }
+  },
+  {
+    "id": "general-formatting-columns-visible",
+    "category": "formatting",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(rows)",
+    "prompt": "Format a ragged table of strings. Column width is the greatest character length of an existing cell in that column. Treat missing cells as empty strings, pad cells on the right and join them with ' | '. Pad the last column too. Return one rendered string per row, preserving row order. When all rows are empty, return an empty string for each row.",
+    "reference_solution": "def solve(rows):\n    columns = max((len(row) for row in rows), default=0)\n    widths = [max(len(row[index]) for row in rows if index < len(row)) for index in range(columns)]\n    return [\n        \" | \".join((row[index] if index < len(row) else \"\").ljust(width) for index, width in enumerate(widths))\n        for row in rows\n    ]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[]], "expected": []},
+        {"args": [[[], []]], "expected": ["", ""]},
+        {"args": [[["a", "123"], ["long", "z"]]], "expected": ["a    | 123", "long | z  "]},
+        {"args": [[["a"], ["", "y"], []]], "expected": ["a |  ", "  | y", "  |  "]},
+        {"args": [[["\u754c", "bb"], ["cc"]]], "expected": ["\u754c  | bb", "cc |   "]},
+        {"args": [[["", ""], ["", ""]]], "expected": [" | ", " | "]}
+      ]
+    }
+  },
+  {
+    "id": "general-formatting-quoted-cell-line",
+    "category": "formatting",
+    "difficulty": "medium",
+    "split": "eval",
+    "signature": "solve(cells)",
+    "prompt": "Render one comma-separated line from a list of strings using standard CSV quoting rules as follows. Quote a cell only if it contains comma, double quote, carriage return or newline. Inside a quoted cell double each double quote. Keep whitespace and empty cells, include no row terminator, and return an empty string for no cells.",
+    "reference_solution": "def solve(cells):\n    fields = []\n    for cell in cells:\n        if any(marker in cell for marker in ',\"\\r\\n'):\n            cell = '\"' + cell.replace('\"', '\"\"') + '\"'\n        fields.append(cell)\n    return \",\".join(fields)\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[]], "expected": ""},
+        {"args": [["", "", ""]], "expected": ",,"},
+        {"args": [["last, first", "plain"]], "expected": "\"last, first\",plain"},
+        {"args": [["a\"b", "\""]], "expected": "\"a\"\"b\",\"\"\"\""},
+        {"args": [["a\nb", "c\rd"]], "expected": "\"a\nb\",\"c\rd\""},
+        {"args": [[" leading ", "tail ", " "]], "expected": " leading ,tail , "}
+      ]
+    }
+  },
+  {
+    "id": "general-formatting-dial-ticks",
+    "category": "formatting",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(values, unit)",
+    "prompt": "Format the signed integer ticks, each representing one thousandth of unit. Use a decimal point only when needed, preserving up to three fractional digits and removing their trailing zeroes. Prefix negatives with a minus and append one ASCII space plus unit, even when unit is empty. Return the strings in input order and [] for no values.",
+    "reference_solution": "def solve(values, unit):\n    result = []\n    for value in values:\n        integer, fraction = divmod(abs(value), 1000)\n        sign = \"-\" if value < 0 else \"\"\n        tail = \".\" + f\"{fraction:03d}\".rstrip(\"0\") if fraction else \"\"\n        result.append(f\"{sign}{integer}{tail} {unit}\")\n    return result\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], "m"], "expected": []},
+        {"args": [[0, 1, 10, 100, 1000], "V"], "expected": ["0 V", "0.001 V", "0.01 V", "0.1 V", "1 V"]},
+        {"args": [[-1000, -500, -1], "kg"], "expected": ["-1 kg", "-0.5 kg", "-0.001 kg"]},
+        {"args": [[10203004], ""], "expected": ["10203.004 "]},
+        {"args": [[1, -1], "\u00b0"], "expected": ["0.001 \u00b0", "-0.001 \u00b0"]},
+        {"args": [[200, 2000, 20000], "u"], "expected": ["0.2 u", "2 u", "20 u"]}
+      ]
+    }
+  },
+  {
+    "id": "general-formatting-operator-panel",
+    "category": "formatting",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(modes, active, width)",
+    "prompt": "Build a menu row for each mode string, starting from item number 1. Use '* ' for the active zero-based index and '  ' for every other line, then the one-based number left-padded with zeros to at least width digits, then ' - ' and the mode. If active is outside the list, select none. Return rows in list order; width is nonnegative and empty modes gives [].",
+    "reference_solution": "def solve(modes, active, width):\n    return [\n        f\"{'* ' if index == active else '  '}{index + 1:0{width}d} - {name}\"\n        for index, name in enumerate(modes)\n    ]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], 0, 2], "expected": []},
+        {"args": [["Idle", "Run"], 1, 2], "expected": ["  01 - Idle", "* 02 - Run"]},
+        {"args": [["Idle", "Run"], -1, 1], "expected": ["  1 - Idle", "  2 - Run"]},
+        {"args": [["", " A "], 0, 0], "expected": ["* 1 - ", "  2 -  A "]},
+        {"args": [["x", "x", "x", "x", "x", "x", "x", "x", "x", "x", "x"], 9, 1], "expected": ["  1 - x", "  2 - x", "  3 - x", "  4 - x", "  5 - x", "  6 - x", "  7 - x", "  8 - x", "  9 - x", "* 10 - x", "  11 - x"]},
+        {"args": [["Repeat", "Repeat"], 3, 3], "expected": ["  001 - Repeat", "  002 - Repeat"]}
+      ]
+    }
+  },
+  {
+    "id": "general-formatting-wrap-caption",
+    "category": "formatting",
+    "difficulty": "medium",
+    "split": "eval",
+    "signature": "solve(text, width)",
+    "prompt": "Split text into words using Python whitespace. Place words in lines separated by single spaces without splitting a word. Add each word to the current line if it fits within the positive character width, including the space before it. Otherwise begin a new line; an overlong word stands on its own. Return lines in order and [] if no words exist.",
+    "reference_solution": "def solve(text, width):\n    rows = []\n    line = \"\"\n    for word in text.split():\n        if not line:\n            line = word\n        elif len(line) + 1 + len(word) <= width:\n            line += \" \" + word\n        else:\n            rows.append(line)\n            line = word\n    if line:\n        rows.append(line)\n    return rows\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": ["", 3], "expected": []},
+        {"args": ["  a \tb\n cc ", 3], "expected": ["a b", "cc"]},
+        {"args": ["longer a b", 3], "expected": ["longer", "a b"]},
+        {"args": ["a bc de", 4], "expected": ["a bc", "de"]},
+        {"args": ["one two three", 7], "expected": ["one two", "three"]},
+        {"args": ["\u754c\u9762 x", 2], "expected": ["\u754c\u9762", "x"]}
+      ]
+    }
+  },
+  {
+    "id": "general-formatting-grouped-radix",
+    "category": "formatting",
+    "difficulty": "hard",
+    "split": "replay",
+    "signature": "solve(number, base, width)",
+    "prompt": "Format a signed integer in the specified base from 2 through 36 with uppercase digits 0-9 and A-Z. Group digits from the right in chunks of width, using underscores with no leading separator or extra zeroes. Put any minus sign before the first chunk. Width is positive; zero renders as '0'.",
+    "reference_solution": "def solve(number, base, width):\n    alphabet = \"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ\"\n    magnitude = abs(number)\n    digits = []\n    while magnitude:\n        magnitude, remainder = divmod(magnitude, base)\n        digits.append(alphabet[remainder])\n    groups = [\"\".join(digits[index:index + width][::-1]) for index in range(0, len(digits), width)]\n    sign = \"-\" if number < 0 else \"\"\n    return sign + (\"_\".join(reversed(groups)) or \"0\")\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [0, 2, 1], "expected": "0"},
+        {"args": [255, 16, 2], "expected": "FF"},
+        {"args": [256, 16, 2], "expected": "1_00"},
+        {"args": [-42, 2, 4], "expected": "-10_1010"},
+        {"args": [123456789, 10, 3], "expected": "123_456_789"},
+        {"args": [35, 36, 1], "expected": "Z"},
+        {"args": [10000000000000000000000000, 36, 5], "expected": "19_8EXBV_SHGPU_NUK1S"}
+      ]
+    }
+  },
+  {
+    "id": "general-formatting-layout-columns",
+    "category": "formatting",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(items, rows)",
+    "prompt": "Fill a display table down each column before starting the next. Strings are in fill order. Each column has up to rows items, and rows is a positive integer. Omit missing trailing cells from each row, and omit rows with no items. Return a nested list in display order, top row first and left to right within each row. Empty input gives [].",
+    "reference_solution": "def solve(items, rows):\n    return [items[index::rows] for index in range(min(rows, len(items)))]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], 4], "expected": []},
+        {"args": [["a", "b", "c", "d", "e"], 2], "expected": [["a", "c", "e"], ["b", "d"]]},
+        {"args": [["a", "b"], 5], "expected": [["a"], ["b"]]},
+        {"args": [["x", "y", "z"], 1], "expected": [["x", "y", "z"]]},
+        {"args": [["a", "b", "c", "d", "e", "f"], 3], "expected": [["a", "d"], ["b", "e"], ["c", "f"]]},
+        {"args": [["", "a", "", "a"], 3], "expected": [["", "a"], ["a"], [""]]}
+      ]
+    }
+  },
+  {
+    "id": "general-formatting-bounded-cell",
+    "category": "formatting",
+    "difficulty": "medium",
+    "split": "eval",
+    "signature": "solve(rows, widths)",
+    "prompt": "Render rows of strings as a fixed-width table. Widths is a list of positive character widths and every row has that many cells. Truncate a cell that exceeds its width to the first width minus one characters followed by '~'. Then center shorter cells with ASCII spaces, putting any odd extra space on the right. Join cells with '|' and rows with newlines, with no extra separators. Empty rows gives an empty string.",
+    "reference_solution": "def solve(rows, widths):\n    lines = []\n    for row in rows:\n        rendered = []\n        for cell, width in zip(row, widths):\n            if len(cell) > width:\n                cell = cell[:width - 1] + \"~\"\n            missing = width - len(cell)\n            left = missing // 2\n            rendered.append(\" \" * left + cell + \" \" * (missing - left))\n        lines.append(\"|\".join(rendered))\n    return \"\\n\".join(lines)\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], [1]], "expected": ""},
+        {"args": [[["a", "xyz"], ["ab", "d"]], [2, 2]], "expected": "a |x~\nab|d "},
+        {"args": [[["hello"]], [1]], "expected": "~"},
+        {"args": [[["", "z"]], [3, 4]], "expected": "   | z  "},
+        {"args": [[[], []], []], "expected": "\n"},
+        {"args": [[["\u754c\u9762", "yes"], ["\u754c", ""]], [2, 3]], "expected": "\u754c\u9762|yes\n\u754c |   "},
+        {"args": [[["x", "x"]], [3, 4]], "expected": " x | x  "}
+      ]
+    }
+  }
+]

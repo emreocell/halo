@@ -1,0 +1,307 @@
+[
+  {
+    "id": "general-algorithms-stock-alert",
+    "category": "algorithms",
+    "difficulty": "easy",
+    "split": "replay",
+    "signature": "solve(opening, changes)",
+    "prompt": "Apply the integer changes to the opening balance one at a time. Return the first zero-based change index after which the balance is negative. An opening balance that is already negative returns -1. Return None if the balance never goes negative, including when there are no changes and opening is nonnegative.",
+    "reference_solution": "def solve(opening, changes):\n    if opening < 0:\n        return -1\n    balance = opening\n    for index, change in enumerate(changes):\n        balance += change\n        if balance < 0:\n            return index\n    return None\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [0, []], "expected": null},
+        {"args": [-1, [9]], "expected": -1},
+        {"args": [3, [-3, -1, 5]], "expected": 1},
+        {"args": [0, [-1]], "expected": 0},
+        {"args": [2, [1, -3, 0]], "expected": null},
+        {"args": [2, [5, -1, -3, -4]], "expected": 3}
+      ]
+    }
+  },
+  {
+    "id": "general-algorithms-tape-breaks",
+    "category": "algorithms",
+    "difficulty": "easy",
+    "split": "replay",
+    "signature": "solve(marks, gap)",
+    "prompt": "Given a nondecreasing list of integer marks along a tape, return the zero-based indices of marks that start a new group. The first mark starts a group and a later mark starts a group only if it lies more than gap units after its immediate predecessor. Gap is nonnegative. Empty marks yields [].",
+    "reference_solution": "def solve(marks, gap):\n    if not marks:\n        return []\n    return [0] + [index for index in range(1, len(marks)) if marks[index] - marks[index - 1] > gap]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], 1], "expected": []},
+        {"args": [[5], 0], "expected": [0]},
+        {"args": [[0, 3, 6, 10], 3], "expected": [0, 3]},
+        {"args": [[-9, -9, -2, 0, 0], 0], "expected": [0, 2, 3]},
+        {"args": [[5, 5, 6, 7], 1], "expected": [0]},
+        {"args": [[2, 5, 10, 12, 16], 2], "expected": [0, 1, 2, 4]}
+      ]
+    }
+  },
+  {
+    "id": "general-algorithms-rack-load",
+    "category": "algorithms",
+    "difficulty": "easy",
+    "split": "eval",
+    "signature": "solve(items, capacity)",
+    "prompt": "Load a series of positive integer item weights into boxes in input order. Each item fits in an empty box. Keep adding to the current box until the next item would exceed the positive integer capacity; then start a new box with that item. Return total weight per used box in loading order. Empty items needs no boxes.",
+    "reference_solution": "def solve(items, capacity):\n    loads = []\n    current = 0\n    for weight in items:\n        if current + weight > capacity:\n            loads.append(current)\n            current = 0\n        current += weight\n    if current:\n        loads.append(current)\n    return loads\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], 8], "expected": []},
+        {"args": [[3, 5, 1], 8], "expected": [8, 1]},
+        {"args": [[2, 2, 2, 2], 5], "expected": [4, 4]},
+        {"args": [[5, 5], 5], "expected": [5, 5]},
+        {"args": [[1, 4, 2, 1, 6], 6], "expected": [5, 3, 6]},
+        {"args": [[1], 8], "expected": [1]}
+      ]
+    }
+  },
+  {
+    "id": "general-algorithms-seat-holes",
+    "category": "algorithms",
+    "difficulty": "easy",
+    "split": "replay",
+    "signature": "solve(capacity, occupied)",
+    "prompt": "Seats are numbered 0 through capacity - 1. Return all unoccupied seat numbers in increasing order. Ignore duplicate occupied entries and values outside the seat range. Capacity is nonnegative.",
+    "reference_solution": "def solve(capacity, occupied):\n    unavailable = set(occupied)\n    return [seat for seat in range(capacity) if seat not in unavailable]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [0, []], "expected": []},
+        {"args": [3, []], "expected": [0, 1, 2]},
+        {"args": [4, [0, 2]], "expected": [1, 3]},
+        {"args": [2, [0, 1, 2]], "expected": []},
+        {"args": [4, [-1, 1, 1, 9]], "expected": [0, 2, 3]},
+        {"args": [1, [5]], "expected": [0]}
+      ]
+    }
+  },
+  {
+    "id": "general-algorithms-covered-length",
+    "category": "algorithms",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(intervals)",
+    "prompt": "Return the total covered length of half-open integer intervals, counting overlap only once. Each pair is [start, end] with start <= end, and input order is arbitrary. Touching intervals add their lengths without overlap. Zero-length intervals and empty input contribute zero.",
+    "reference_solution": "def solve(intervals):\n    total = 0\n    end = None\n    for start, stop in sorted(intervals):\n        total += max(0, stop - (start if end is None else max(start, end)))\n        end = stop if end is None else max(end, stop)\n    return total\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[]], "expected": 0},
+        {"args": [[[0, 2], [2, 5]]], "expected": 5},
+        {"args": [[[4, 10], [2, 6], [3, 4]]], "expected": 8},
+        {"args": [[[-3, -1], [4, 7]]], "expected": 5},
+        {"args": [[[2, 2], [-1, -1]]], "expected": 0},
+        {"args": [[[1, 6], [1, 6], [2, 3]]], "expected": 5}
+      ]
+    }
+  },
+  {
+    "id": "general-algorithms-rail-reach",
+    "category": "algorithms",
+    "difficulty": "medium",
+    "split": "eval",
+    "signature": "solve(links, origin)",
+    "prompt": "Given undirected links as pairs of station names, return all stations reachable from origin, including origin itself, in ascending Python string order. Repeated links and self-loops add no extra stations. An origin with no incident links is still returned.",
+    "reference_solution": "from collections import defaultdict\n\ndef solve(links, origin):\n    routes = defaultdict(list)\n    for a, b in links:\n        routes[a].append(b)\n        routes[b].append(a)\n    visited = {origin}\n    pending = [origin]\n    while pending:\n        for station in routes[pending.pop()]:\n            if station not in visited:\n                visited.add(station)\n                pending.append(station)\n    return sorted(visited)\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], "z"], "expected": ["z"]},
+        {"args": [[["a", "b"], ["b", "c"]], "c"], "expected": ["a", "b", "c"]},
+        {"args": [[["a", "b"], ["c", "d"]], "b"], "expected": ["a", "b"]},
+        {"args": [[["x", "x"], ["x", "X"], ["X", "x"]], "x"], "expected": ["X", "x"]},
+        {"args": [[["c", "b"]], "a"], "expected": ["a"]},
+        {"args": [[["b", ""], ["a", "b"]], ""], "expected": ["", "a", "b"]}
+      ]
+    }
+  },
+  {
+    "id": "general-algorithms-cooling-speed",
+    "category": "algorithms",
+    "difficulty": "easy",
+    "split": "replay",
+    "signature": "solve(readings)",
+    "prompt": "Return the largest drop between successive integer readings, or zero when there is no drop. A drop is the previous reading minus the current reading, so increases cannot lower the result. Fewer than two readings returns zero.",
+    "reference_solution": "def solve(readings):\n    return max((before - after for before, after in zip(readings, readings[1:]) if before > after), default=0)\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[]], "expected": 0},
+        {"args": [[2]], "expected": 0},
+        {"args": [[1, 2, 3]], "expected": 0},
+        {"args": [[9, 7, 8, 3]], "expected": 5},
+        {"args": [[0, -7, -7, 0]], "expected": 7},
+        {"args": [[5, 4, 5, 4]], "expected": 1}
+      ]
+    }
+  },
+  {
+    "id": "general-algorithms-single-reversal",
+    "category": "algorithms",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(values)",
+    "prompt": "Find the shortest contiguous segment of integers whose reversal makes the whole list nondecreasing. Return [start, exclusive end] with zero-based indexes. Break equal-length ties by earliest start. Return [0, 0] for an already sorted list, including an empty one, or None if no reversal works.",
+    "reference_solution": "def solve(values):\n    ordered = sorted(values)\n    differences = [index for index, (a, b) in enumerate(zip(values, ordered)) if a != b]\n    if not differences:\n        return [0, 0]\n    start, stop = differences[0], differences[-1] + 1\n    return [start, stop] if values[start:stop][::-1] == ordered[start:stop] else None\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[]], "expected": [0, 0]},
+        {"args": [[1, 2, 2]], "expected": [0, 0]},
+        {"args": [[1, 4, 3, 2, 5]], "expected": [1, 4]},
+        {"args": [[4, 3, 2, 1]], "expected": [0, 4]},
+        {"args": [[3, 1, 2]], "expected": null},
+        {"args": [[2, 2, 1, 1, 4]], "expected": [0, 4]},
+        {"args": [[2, 5, 2, 2, 7]], "expected": [1, 4]}
+      ]
+    }
+  },
+  {
+    "id": "general-algorithms-net-peak",
+    "category": "algorithms",
+    "difficulty": "easy",
+    "split": "eval",
+    "signature": "solve(changes)",
+    "prompt": "Starting water level is zero. Apply integer changes in order. Return [highest level, number of changes first needed to reach that level], counting the initial level as reached after zero changes. Empty input yields [0, 0].",
+    "reference_solution": "def solve(changes):\n    highest = at = level = 0\n    for count, change in enumerate(changes, 1):\n        level += change\n        if level > highest:\n            highest, at = level, count\n    return [highest, at]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[]], "expected": [0, 0]},
+        {"args": [[-1, -2, 2]], "expected": [0, 0]},
+        {"args": [[5, -3, 3]], "expected": [5, 1]},
+        {"args": [[1, 3, -1, 4]], "expected": [7, 4]},
+        {"args": [[0, 0, 3]], "expected": [3, 3]},
+        {"args": [[-2, 5, -3, 0]], "expected": [3, 2]}
+      ]
+    }
+  },
+  {
+    "id": "general-algorithms-largest-flush",
+    "category": "algorithms",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(deltas)",
+    "prompt": "Choose the nonempty contiguous segment with the largest sum from integer deltas. Break ties by smaller start index, then by smaller exclusive end. Return [sum, start, exclusive end] with zero-based positions; empty input returns None.",
+    "reference_solution": "def solve(deltas):\n    if not deltas:\n        return None\n    best = (deltas[0], 0, 1)\n    start = total = 0\n    for index, delta in enumerate(deltas):\n        if total < 0:\n            start, total = index, 0\n        total += delta\n        if (total, -start, -index - 1) > (best[0], -best[1], -best[2]):\n            best = (total, start, index + 1)\n    return list(best)\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[]], "expected": null},
+        {"args": [[-3, -2, -2]], "expected": [-2, 1, 2]},
+        {"args": [[0, 4, 0]], "expected": [4, 0, 2]},
+        {"args": [[4, -8, 4]], "expected": [4, 0, 1]},
+        {"args": [[-2, 3, -1, 2, -6]], "expected": [4, 1, 4]},
+        {"args": [[5, -5, 5]], "expected": [5, 0, 1]}
+      ]
+    }
+  },
+  {
+    "id": "general-algorithms-queue-wait",
+    "category": "algorithms",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(jobs)",
+    "prompt": "Jobs are [arrival, duration] with nonnegative integer times, already in nondecreasing arrival order. One worker handles jobs in list order, so ties retain that order. The first job may start at its arrival and any later job starts at the later of its arrival and the previous completion. Return waiting times in job order. A zero-duration job consumes no time and no jobs yields [].",
+    "reference_solution": "def solve(jobs):\n    ready = 0\n    waits = []\n    for arrival, duration in jobs:\n        start = max(arrival, ready)\n        waits.append(start - arrival)\n        ready = start + duration\n    return waits\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[]], "expected": []},
+        {"args": [[[0, 3], [1, 2], [6, 1]]], "expected": [0, 2, 0]},
+        {"args": [[[2, 4], [2, 0], [2, 1]]], "expected": [0, 4, 4]},
+        {"args": [[[4, 0], [5, 0]]], "expected": [0, 0]},
+        {"args": [[[1, 2], [3, 8], [7, 2]]], "expected": [0, 0, 4]},
+        {"args": [[[0, 7], [4, 1], [4, 2], [4, 3]]], "expected": [0, 3, 4, 6]}
+      ]
+    }
+  },
+  {
+    "id": "general-algorithms-uncovered-range",
+    "category": "algorithms",
+    "difficulty": "medium",
+    "split": "eval",
+    "signature": "solve(ranges, lower, upper)",
+    "prompt": "Find the uncovered portions of the half-open interval [lower, upper) after removing all half-open intervals in ranges. Endpoints are integers, and each input range has start <= end. Return maximal nonempty uncovered intervals as [start, end] pairs in increasing start order. If lower >= upper return [].",
+    "reference_solution": "def solve(ranges, lower, upper):\n    gaps = []\n    cursor = lower\n    for start, end in sorted(ranges):\n        if cursor >= upper:\n            break\n        start = min(start, upper)\n        end = min(end, upper)\n        if end <= max(cursor, start):\n            continue\n        if cursor < start:\n            gaps.append([cursor, start])\n        cursor = end\n    if cursor < upper:\n        gaps.append([cursor, upper])\n    return gaps\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], 1, 4], "expected": [[1, 4]]},
+        {"args": [[], 4, 1], "expected": []},
+        {"args": [[[1, 3], [3, 5]], 1, 5], "expected": []},
+        {"args": [[[10, 12], [-2, 3], [5, 7]], 0, 10], "expected": [[3, 5], [7, 10]]},
+        {"args": [[[2, 3], [4, 6], [2, 5], [8, 8]], 0, 9], "expected": [[0, 2], [6, 9]]},
+        {"args": [[[1, 1]], 0, 2], "expected": [[0, 2]]},
+        {"args": [[[-5, 8]], 0, 4], "expected": []}
+      ]
+    }
+  },
+  {
+    "id": "general-algorithms-minimum-refills",
+    "category": "algorithms",
+    "difficulty": "hard",
+    "split": "replay",
+    "signature": "solve(sizes, goal)",
+    "prompt": "Choose any number of containers from the given positive integer sizes, with unlimited copies of each, to total exactly goal units. Return the minimum container count or None if impossible. Goal is a nonnegative integer at most 100,000; goal zero always needs zero containers, even with no sizes.",
+    "reference_solution": "def solve(sizes, goal):\n    best = [0] + [goal + 1] * goal\n    for volume in range(1, goal + 1):\n        for size in sizes:\n            if size <= volume:\n                best[volume] = min(best[volume], best[volume - size] + 1)\n    return None if best[goal] > goal else best[goal]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], 0], "expected": 0},
+        {"args": [[], 7], "expected": null},
+        {"args": [[1, 3, 4], 6], "expected": 2},
+        {"args": [[4, 6], 5], "expected": null},
+        {"args": [[7, 4], 15], "expected": 3},
+        {"args": [[3, 3], 9], "expected": 3},
+        {"args": [[100000, 50000], 100000], "expected": 1}
+      ]
+    }
+  },
+  {
+    "id": "general-algorithms-redirect-tolls",
+    "category": "algorithms",
+    "difficulty": "hard",
+    "split": "replay",
+    "signature": "solve(roads, origin, destination)",
+    "prompt": "Roads are directed [from name, to name, nonnegative integer toll] records. Return the minimum total toll from origin to destination, allowing any number of roads, or None if unreachable. Repeated and parallel roads are legal. Staying at origin costs zero when it equals destination, including with no roads.",
+    "reference_solution": "from collections import defaultdict\nfrom heapq import heappop, heappush\n\ndef solve(roads, origin, destination):\n    graph = defaultdict(list)\n    for start, end, toll in roads:\n        graph[start].append((end, toll))\n    distances = {origin: 0}\n    queue = [(0, origin)]\n    while queue:\n        cost, node = heappop(queue)\n        if cost != distances[node]:\n            continue\n        if node == destination:\n            return cost\n        for neighbor, toll in graph[node]:\n            total = cost + toll\n            if neighbor not in distances or total < distances[neighbor]:\n                distances[neighbor] = total\n                heappush(queue, (total, neighbor))\n    return None\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], "x", "x"], "expected": 0},
+        {"args": [[], "x", "y"], "expected": null},
+        {"args": [[["a", "b", 5], ["a", "c", 1], ["c", "b", 2]], "a", "b"], "expected": 3},
+        {"args": [[["a", "b", 0], ["b", "a", 0], ["b", "c", 4]], "a", "c"], "expected": 4},
+        {"args": [[["x", "y", 9], ["x", "y", 2]], "x", "y"], "expected": 2},
+        {"args": [[["x", "y", 2]], "y", "x"], "expected": null},
+        {"args": [[["x", "x", 8], ["x", "y", 0]], "x", "y"], "expected": 0}
+      ]
+    }
+  },
+  {
+    "id": "general-algorithms-repair-order",
+    "category": "algorithms",
+    "difficulty": "hard",
+    "split": "eval",
+    "signature": "solve(jobs, prerequisites)",
+    "prompt": "Jobs are distinct strings. Each [before, after] prerequisite requires before to be done earlier than after, and both are in jobs. Return a valid ordering, always choosing the smallest currently available job in Python string order. Repeated prerequisites count once. Return None if a cycle makes completion impossible, or [] for an empty job list.",
+    "reference_solution": "from heapq import heapify, heappop, heappush\n\ndef solve(jobs, prerequisites):\n    followers = {job: set() for job in jobs}\n    pending = dict.fromkeys(jobs, 0)\n    for before, after in prerequisites:\n        if after not in followers[before]:\n            followers[before].add(after)\n            pending[after] += 1\n    ready = [job for job in jobs if pending[job] == 0]\n    heapify(ready)\n    result = []\n    while ready:\n        job = heappop(ready)\n        result.append(job)\n        for after in followers[job]:\n            pending[after] -= 1\n            if pending[after] == 0:\n                heappush(ready, after)\n    return result if len(result) == len(jobs) else None\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], []], "expected": []},
+        {"args": [["c", "b", "a"], []], "expected": ["a", "b", "c"]},
+        {"args": [["z", "a", "m"], [["z", "a"]]], "expected": ["m", "z", "a"]},
+        {"args": [["k", "a", "b"], [["k", "a"], ["a", "k"]]], "expected": null},
+        {"args": [["x", "y"], [["x", "y"], ["x", "y"]]], "expected": ["x", "y"]},
+        {"args": [["m", "z", "a", "b"], [["a", "z"], ["b", "z"], ["z", "m"]]], "expected": ["a", "b", "z", "m"]},
+        {"args": [["a"], [["a", "a"]]], "expected": null}
+      ]
+    }
+  }
+]

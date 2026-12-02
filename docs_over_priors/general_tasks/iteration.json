@@ -1,0 +1,304 @@
+[
+  {
+    "id": "general-iteration-cycle-samples",
+    "category": "iteration",
+    "difficulty": "easy",
+    "split": "eval",
+    "signature": "solve(values, count)",
+    "prompt": "Read count values from a circular list, starting at its first entry and wrapping after its last. Return the values in read order. Count is a nonnegative integer. Return [] if the input list is empty or count is zero.",
+    "reference_solution": "from itertools import cycle, islice\n\ndef solve(values, count):\n    if not values:\n        return []\n    return list(islice(cycle(values), count))\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], 1000000000000000000000000000000], "expected": []},
+        {"args": [["a", "b"], 5], "expected": ["a", "b", "a", "b", "a"]},
+        {"args": [[9], 4], "expected": [9, 9, 9, 9]},
+        {"args": [[1, 2, 3], 0], "expected": []},
+        {"args": [["x", "y", "z"], 2], "expected": ["x", "y"]},
+        {"args": [[3, 3, 8], 7], "expected": [3, 3, 8, 3, 3, 8, 3]}
+      ]
+    }
+  },
+  {
+    "id": "general-iteration-skip-gaps",
+    "category": "iteration",
+    "difficulty": "easy",
+    "split": "replay",
+    "signature": "solve(values, gap)",
+    "prompt": "Keep the first entry of a list, skip gap entries, then repeat from the next available entry until the list ends. Return entries in input order. Gap is a nonnegative integer, so zero keeps all entries, and an empty input gives [].",
+    "reference_solution": "def solve(values, gap):\n    return values[::gap + 1]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], 6], "expected": []},
+        {"args": [[1, 2, 3, 4, 5], 1], "expected": [1, 3, 5]},
+        {"args": [[0, 1, 2, 3, 4, 5, 6], 2], "expected": [0, 3, 6]},
+        {"args": [["a"], 20], "expected": ["a"]},
+        {"args": [[3, 4], 0], "expected": [3, 4]},
+        {"args": [[2, 1, 2, 1, 2], 9], "expected": [2]}
+      ]
+    }
+  },
+  {
+    "id": "general-iteration-row-weights",
+    "category": "iteration",
+    "difficulty": "easy",
+    "split": "replay",
+    "signature": "solve(values)",
+    "prompt": "Give the running total after each signed integer adjustment in the list. Return totals in the same order, with no initial zero entry. An empty list yields an empty list.",
+    "reference_solution": "from itertools import accumulate\n\ndef solve(values):\n    return list(accumulate(values))\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[]], "expected": []},
+        {"args": [[5]], "expected": [5]},
+        {"args": [[1, 2, 3]], "expected": [1, 3, 6]},
+        {"args": [[4, -4, 0, -1]], "expected": [4, 0, 0, -1]},
+        {"args": [[-3, -5, 9]], "expected": [-3, -8, 1]},
+        {"args": [[0, 0]], "expected": [0, 0]}
+      ]
+    }
+  },
+  {
+    "id": "general-iteration-grid-labels",
+    "category": "iteration",
+    "difficulty": "easy",
+    "split": "replay",
+    "signature": "solve(aisles, bins)",
+    "prompt": "Enumerate every [aisle, bin] pair from two lists of labels. Iterate aisles in list order and bins in list order within each aisle. Preserve duplicates from either input. If either list is empty, return [].",
+    "reference_solution": "def solve(aisles, bins):\n    return [[aisle, bin_label] for aisle in aisles for bin_label in bins]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], ["2"]], "expected": []},
+        {"args": [["B"], []], "expected": []},
+        {"args": [["Y", "X"], ["4", "0"]], "expected": [["Y", "4"], ["Y", "0"], ["X", "4"], ["X", "0"]]},
+        {"args": [["N", "N"], ["1"]], "expected": [["N", "1"], ["N", "1"]]},
+        {"args": [["Z"], ["9", "9", "2"]], "expected": [["Z", "9"], ["Z", "9"], ["Z", "2"]]},
+        {"args": [["L"], ["5"]], "expected": [["L", "5"]]}
+      ]
+    }
+  },
+  {
+    "id": "general-iteration-measure-transitions",
+    "category": "iteration",
+    "difficulty": "easy",
+    "split": "replay",
+    "signature": "solve(readings, threshold)",
+    "prompt": "Report [earlier index, signed change] for consecutive integer readings whose absolute change is at least threshold. Use zero-based indexes in increasing order. Threshold is nonnegative, so unchanged pairs are included at zero. Fewer than two readings gives [].",
+    "reference_solution": "def solve(readings, threshold):\n    return [\n        [index, after - before]\n        for index, (before, after) in enumerate(zip(readings, readings[1:]))\n        if abs(after - before) >= threshold\n    ]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], 0], "expected": []},
+        {"args": [[9], 5], "expected": []},
+        {"args": [[0, 2, 1, 4], 2], "expected": [[0, 2], [2, 3]]},
+        {"args": [[7, 7, 2], 0], "expected": [[0, 0], [1, -5]]},
+        {"args": [[0, -3, 0], 3], "expected": [[0, -3], [1, 3]]},
+        {"args": [[-4, -3, -1], 5], "expected": []}
+      ]
+    }
+  },
+  {
+    "id": "general-iteration-deal-rounds",
+    "category": "iteration",
+    "difficulty": "medium",
+    "split": "eval",
+    "signature": "solve(hands)",
+    "prompt": "Interleave lists of cards one round at a time. In each round take the next card of each hand in hand order, skipping exhausted hands. Return a flat list in deal order. Empty hands contribute nothing, while a card whose value is None is still dealt.",
+    "reference_solution": "from itertools import zip_longest\n\ndef solve(hands):\n    missing = object()\n    return [card for row in zip_longest(*hands, fillvalue=missing) for card in row if card is not missing]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[]], "expected": []},
+        {"args": [[[], []]], "expected": []},
+        {"args": [[[1, 2, 3], ["a", "b"], ["x"]]], "expected": [1, "a", "x", 2, "b", 3]},
+        {"args": [[[null], [], [0, null]]], "expected": [null, 0, null]},
+        {"args": [[[], [1, 1, 1]]], "expected": [1, 1, 1]},
+        {"args": [[[3, 4], [false, ""]]], "expected": [3, false, 4, ""]}
+      ]
+    }
+  },
+  {
+    "id": "general-iteration-success-streaks",
+    "category": "iteration",
+    "difficulty": "easy",
+    "split": "replay",
+    "signature": "solve(states)",
+    "prompt": "Return the lengths of contiguous True runs in a list of booleans, in encounter order. False breaks a run and runs of length zero are omitted. An empty list or a list of all False yields [].",
+    "reference_solution": "from itertools import groupby\n\ndef solve(states):\n    return [sum(1 for _ in group) for state, group in groupby(states) if state]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[]], "expected": []},
+        {"args": [[false, false]], "expected": []},
+        {"args": [[true]], "expected": [1]},
+        {"args": [[true, true]], "expected": [2]},
+        {"args": [[true, false, true, true, false]], "expected": [1, 2]},
+        {"args": [[false, true, false, true]], "expected": [1, 1]}
+      ]
+    }
+  },
+  {
+    "id": "general-iteration-rolling-any",
+    "category": "iteration",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(bits, width)",
+    "prompt": "For each consecutive window of exactly width booleans, return whether it contains any True. List the results by increasing window start. Width is a positive integer. Width greater than the list length produces [].",
+    "reference_solution": "def solve(bits, width):\n    result = []\n    active = 0\n    for index, bit in enumerate(bits):\n        active += bit\n        if index >= width:\n            active -= bits[index - width]\n        if index + 1 >= width:\n            result.append(active > 0)\n    return result\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], 1], "expected": []},
+        {"args": [[false, true, false], 1], "expected": [false, true, false]},
+        {"args": [[false, false, true, false, false], 2], "expected": [false, true, true, false]},
+        {"args": [[true, false], 3], "expected": []},
+        {"args": [[false, false, false, false], 4], "expected": [false]},
+        {"args": [[true, false, false, false], 3], "expected": [true, false]}
+      ]
+    }
+  },
+  {
+    "id": "general-iteration-committee",
+    "category": "iteration",
+    "difficulty": "medium",
+    "split": "eval",
+    "signature": "solve(names, size)",
+    "prompt": "Enumerate size-person committees from the ordered list of distinct names. Within each committee keep the input order. Return lists of names ordered lexicographically by their input index sequences. Size is nonnegative; size zero gives [[]], even for no names. An impossible size gives [].",
+    "reference_solution": "from itertools import combinations\n\ndef solve(names, size):\n    if size > len(names):\n        return []\n    return [list(group) for group in combinations(names, size)]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], 0], "expected": [[]]},
+        {"args": [[], 2], "expected": []},
+        {"args": [["Z", "B", "A", "K"], 2], "expected": [["Z", "B"], ["Z", "A"], ["Z", "K"], ["B", "A"], ["B", "K"], ["A", "K"]]},
+        {"args": [["n", "m", "a"], 3], "expected": [["n", "m", "a"]]},
+        {"args": [["a", "c"], 4], "expected": []},
+        {"args": [["b", "a", "c"], 1], "expected": [["b"], ["a"], ["c"]]},
+        {"args": [["x"], 1000000000000000000000000000000], "expected": []}
+      ]
+    }
+  },
+  {
+    "id": "general-iteration-replenish-frames",
+    "category": "iteration",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(values, width, fill)",
+    "prompt": "Wrap sequential readings in frames of exactly width entries. Pad only the final incomplete frame on the right with fill. Preserve reading order and existing None readings. Width is a positive integer; empty readings produce no frames.",
+    "reference_solution": "def solve(values, width, fill):\n    return [\n        values[start:start + width] + [fill] * max(0, start + width - len(values))\n        for start in range(0, len(values), width)\n    ]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], 4, "x"], "expected": []},
+        {"args": [[1, 2, 3, 4], 2, 9], "expected": [[1, 2], [3, 4]]},
+        {"args": [[1, 2, 3], 2, "x"], "expected": [[1, 2], [3, "x"]]},
+        {"args": [[null], 3, null], "expected": [[null, null, null]]},
+        {"args": [["a", "b"], 1, "-"], "expected": [["a"], ["b"]]},
+        {"args": [[5], 3, 0], "expected": [[5, 0, 0]]}
+      ]
+    }
+  },
+  {
+    "id": "general-iteration-compress-price-runs",
+    "category": "iteration",
+    "difficulty": "easy",
+    "split": "replay",
+    "signature": "solve(prices)",
+    "prompt": "Summarize consecutive identical integer prices as [price, count] pairs in encounter order. The same price reappearing later forms a new run. Return [] if there are no prices.",
+    "reference_solution": "from itertools import groupby\n\ndef solve(prices):\n    return [[price, sum(1 for _ in run)] for price, run in groupby(prices)]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[]], "expected": []},
+        {"args": [[3]], "expected": [[3, 1]]},
+        {"args": [[10, 10, 9, 9, 10]], "expected": [[10, 2], [9, 2], [10, 1]]},
+        {"args": [[0, 0, 0]], "expected": [[0, 3]]},
+        {"args": [[-1, 0, -1, 0]], "expected": [[-1, 1], [0, 1], [-1, 1], [0, 1]]},
+        {"args": [[4, 2, 2, 2, 1]], "expected": [[4, 1], [2, 3], [1, 1]]}
+      ]
+    }
+  },
+  {
+    "id": "general-iteration-crossing-thresholds",
+    "category": "iteration",
+    "difficulty": "medium",
+    "split": "eval",
+    "signature": "solve(changes, levels)",
+    "prompt": "Starting from zero, apply signed integer changes in input order. For each target in levels, return the zero-based index of the first change after which the running total is at least that target, or None if never reached. Only totals after a change count. Preserve level order and duplicates, and return [] for no levels.",
+    "reference_solution": "def solve(changes, levels):\n    result = [None] * len(levels)\n    waiting = sorted(range(len(levels)), key=lambda index: levels[index])\n    pointer = 0\n    total = 0\n    for index, change in enumerate(changes):\n        total += change\n        while pointer < len(waiting) and levels[waiting[pointer]] <= total:\n            result[waiting[pointer]] = index\n            pointer += 1\n    return result\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], []], "expected": []},
+        {"args": [[], [0, -2]], "expected": [null, null]},
+        {"args": [[6, -7, 9], [8, 0, 6, 7, 6, 9]], "expected": [2, 0, 0, 2, 0, null]},
+        {"args": [[-3, -1], [-3, 0, -4]], "expected": [0, null, 0]},
+        {"args": [[0, 1, 1], [0, 2, 3]], "expected": [0, 2, null]},
+        {"args": [[-8, 2], [-7, -6, -8]], "expected": [1, 1, 0]}
+      ]
+    }
+  },
+  {
+    "id": "general-iteration-intersect-bookings",
+    "category": "iteration",
+    "difficulty": "hard",
+    "split": "replay",
+    "signature": "solve(first, second)",
+    "prompt": "Two appointment lists contain sorted, internally nonoverlapping half-open integer intervals [start, end], each with start < end. Return the nonempty intersections between one interval from each list in start order as [start, end] pairs. Touching endpoints do not intersect. Preserve separate intersections even when adjacent; if either input is empty return [].",
+    "reference_solution": "def solve(first, second):\n    result = []\n    i = j = 0\n    while i < len(first) and j < len(second):\n        a, b = first[i]\n        c, d = second[j]\n        start, end = max(a, c), min(b, d)\n        if start < end:\n            result.append([start, end])\n        if b <= d:\n            i += 1\n        if d <= b:\n            j += 1\n    return result\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], [[0, 1]]], "expected": []},
+        {"args": [[[1, 9]], [[2, 3], [3, 6], [6, 12]]], "expected": [[2, 3], [3, 6], [6, 9]]},
+        {"args": [[[0, 2]], [[2, 5]]], "expected": []},
+        {"args": [[[-2, 3], [5, 6]], [[-3, 6]]], "expected": [[-2, 3], [5, 6]]},
+        {"args": [[[0, 3], [4, 7]], [[2, 3], [4, 5]]], "expected": [[2, 3], [4, 5]]},
+        {"args": [[[7, 8]], []], "expected": []}
+      ]
+    }
+  },
+  {
+    "id": "general-iteration-merge-sensor-events",
+    "category": "iteration",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(streams)",
+    "prompt": "Merge a list of event streams. Each stream is sorted by nondecreasing integer time and holds [time, label] records. Output records in increasing time. Break ties by lower stream index and then lower original record index in that stream. Preserve duplicates, and ignore empty streams.",
+    "reference_solution": "from heapq import merge\n\ndef solve(streams):\n    key = lambda event: event[0]\n    return list(merge(*streams, key=key))\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[]], "expected": []},
+        {"args": [[[], []]], "expected": []},
+        {"args": [[[[1, "a"], [3, "c"]], [[2, "b"]]]], "expected": [[1, "a"], [2, "b"], [3, "c"]]},
+        {"args": [[[[3, "z"], [3, "a"]], [[3, "b"]], [[1, "x"], [3, "c"]]]], "expected": [[1, "x"], [3, "z"], [3, "a"], [3, "b"], [3, "c"]]},
+        {"args": [[[], [[-1, "a"], [-1, "a"]], [[-1, "b"]]]], "expected": [[-1, "a"], [-1, "a"], [-1, "b"]]},
+        {"args": [[[[3, ""], [3, ""]]]], "expected": [[3, ""], [3, ""]]}
+      ]
+    }
+  },
+  {
+    "id": "general-iteration-cycle-remainder",
+    "category": "iteration",
+    "difficulty": "hard",
+    "split": "eval",
+    "signature": "solve(amounts, count, size)",
+    "prompt": "Read exactly count entries by cycling through amounts from the start. Group consecutive entries into batches of size, allowing a shorter final batch. Return the sum of each batch in order. Counts are nonnegative, size is positive, and the entries are integers. If amounts is empty or count is zero, return []. Count and size may be huge, but at most 10,000 batches are needed.",
+    "reference_solution": "from itertools import accumulate\n\ndef solve(amounts, count, size):\n    if not amounts or not count:\n        return []\n    prefix = [0, *accumulate(amounts)]\n\n    def total(length):\n        cycles, tail = divmod(length, len(amounts))\n        return cycles * prefix[-1] + prefix[tail]\n\n    return [total(min(start + size, count)) - total(start) for start in range(0, count, size)]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], 7, 1], "expected": []},
+        {"args": [[0, 2], 0, 1], "expected": []},
+        {"args": [[1, 2, 3], 7, 2], "expected": [3, 4, 5, 1]},
+        {"args": [[-3, 1], 6, 3], "expected": [-5, -1]},
+        {"args": [[4, 0, 3], 1000000000001, 1000000000000], "expected": [2333333333335, 0]},
+        {"args": [[1], 5, 20], "expected": [5]},
+        {"args": [[5, -5, 3], 8, 1], "expected": [5, -5, 3, 5, -5, 3, 5, -5]}
+      ]
+    }
+  }
+]

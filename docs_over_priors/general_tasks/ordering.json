@@ -1,0 +1,303 @@
+[
+  {
+    "id": "general-ordering-priority-inbox",
+    "category": "ordering",
+    "difficulty": "easy",
+    "split": "replay",
+    "signature": "solve(messages)",
+    "prompt": "Sort [subject, urgency] messages by decreasing integer urgency. Keep input order for equal urgency regardless of subject. Preserve every record and return [] for an empty inbox.",
+    "reference_solution": "def solve(messages):\n    return sorted(messages, key=lambda message: -message[1])\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[]], "expected": []},
+        {"args": [[["one", 0]]], "expected": [["one", 0]]},
+        {"args": [[["z", 1], ["a", 1], ["m", 5]]], "expected": [["m", 5], ["z", 1], ["a", 1]]},
+        {"args": [[["z", -3], ["q", 0], ["z", -2]]], "expected": [["q", 0], ["z", -2], ["z", -3]]},
+        {"args": [[["a", 2], ["a", 2]]], "expected": [["a", 2], ["a", 2]]},
+        {"args": [[["", 0], ["x", 1]]], "expected": [["x", 1], ["", 0]]}
+      ]
+    }
+  },
+  {
+    "id": "general-ordering-next-slot",
+    "category": "ordering",
+    "difficulty": "easy",
+    "split": "eval",
+    "signature": "solve(slots, arrival)",
+    "prompt": "The integer times in slots are sorted in nondecreasing order. Return the first slot value at least arrival, including equality. Return None if every slot is earlier or there are no slots.",
+    "reference_solution": "from bisect import bisect_left\n\ndef solve(slots, arrival):\n    position = bisect_left(slots, arrival)\n    return slots[position] if position < len(slots) else None\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], 2], "expected": null},
+        {"args": [[1, 3, 3, 7], 3], "expected": 3},
+        {"args": [[1, 3, 7], 4], "expected": 7},
+        {"args": [[-8, -3, 2], -9], "expected": -8},
+        {"args": [[1, 3], 4], "expected": null},
+        {"args": [[0], 0], "expected": 0}
+      ]
+    }
+  },
+  {
+    "id": "general-ordering-pinned-first",
+    "category": "ordering",
+    "difficulty": "easy",
+    "split": "replay",
+    "signature": "solve(names, pinned)",
+    "prompt": "Reorder names so entries appearing in pinned precede the other names. Preserve original relative order within both groups, keep duplicate names, and compare strings exactly. Pinned names absent from names add no entries. Empty names gives [].",
+    "reference_solution": "def solve(names, pinned):\n    pins = set(pinned)\n    return sorted(names, key=lambda name: name not in pins)\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], ["a"]], "expected": []},
+        {"args": [["b", "a", "c", "b"], ["c", "a"]], "expected": ["a", "c", "b", "b"]},
+        {"args": [["a", "b"], []], "expected": ["a", "b"]},
+        {"args": [["Z", "z", "Z"], ["z", "z"]], "expected": ["z", "Z", "Z"]},
+        {"args": [["b", "a"], ["a", "b"]], "expected": ["b", "a"]},
+        {"args": [["a", "", "c"], ["", "d"]], "expected": ["", "a", "c"]}
+      ]
+    }
+  },
+  {
+    "id": "general-ordering-distance-labels",
+    "category": "ordering",
+    "difficulty": "easy",
+    "split": "replay",
+    "signature": "solve(positions, center)",
+    "prompt": "Order integer positions by distance to center, nearest first. For equal distances put the smaller position first. Preserve repeated positions. An empty list returns [].",
+    "reference_solution": "def solve(positions, center):\n    return sorted(positions, key=lambda position: (abs(position - center), position))\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], 0], "expected": []},
+        {"args": [[2, -2, 1, -1, 0], 0], "expected": [0, -1, 1, -2, 2]},
+        {"args": [[10, 7, 13, 11], 10], "expected": [10, 11, 7, 13]},
+        {"args": [[8, 8, 3], 8], "expected": [8, 8, 3]},
+        {"args": [[-3, -2, -7], -5], "expected": [-7, -3, -2]},
+        {"args": [[5], 0], "expected": [5]}
+      ]
+    }
+  },
+  {
+    "id": "general-ordering-room-sizes",
+    "category": "ordering",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(capacities, parties)",
+    "prompt": "For each integer party size report how many rooms have integer capacity at least that size. Rooms are counted separately even at equal capacities and can be counted for multiple parties. Keep party order, return a zero per party when there are no rooms, and return [] for no parties.",
+    "reference_solution": "from bisect import bisect_left\n\ndef solve(capacities, parties):\n    rooms = sorted(capacities)\n    return [len(rooms) - bisect_left(rooms, party) for party in parties]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], [2, 1]], "expected": [0, 0]},
+        {"args": [[6], []], "expected": []},
+        {"args": [[6, 2, 6, 9], [6, 7, 2, 10]], "expected": [3, 1, 4, 0]},
+        {"args": [[1, 2], [0, 1, 2]], "expected": [2, 2, 1]},
+        {"args": [[3, 3], [3, 3, 4]], "expected": [2, 2, 0]},
+        {"args": [[1, 4, 8], [8, 4, 1]], "expected": [1, 2, 3]}
+      ]
+    }
+  },
+  {
+    "id": "general-ordering-price-neighbors",
+    "category": "ordering",
+    "difficulty": "medium",
+    "split": "eval",
+    "signature": "solve(prices, offer)",
+    "prompt": "In a nondecreasing list of integer prices, return [greatest price strictly below offer, smallest price strictly above offer]. Skip every price equal to offer. Use None for a missing neighbor on either side.",
+    "reference_solution": "from bisect import bisect_left, bisect_right\n\ndef solve(prices, offer):\n    lower = bisect_left(prices, offer)\n    upper = bisect_right(prices, offer)\n    return [prices[lower - 1] if lower else None, prices[upper] if upper < len(prices) else None]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], 0], "expected": [null, null]},
+        {"args": [[1, 4, 4, 9], 4], "expected": [1, 9]},
+        {"args": [[1, 4, 9], 5], "expected": [4, 9]},
+        {"args": [[-5, -2], -7], "expected": [null, -5]},
+        {"args": [[2, 3], 10], "expected": [3, null]},
+        {"args": [[7, 7], 7], "expected": [null, null]}
+      ]
+    }
+  },
+  {
+    "id": "general-ordering-word-cards",
+    "category": "ordering",
+    "difficulty": "easy",
+    "split": "replay",
+    "signature": "solve(words)",
+    "prompt": "Sort word cards by decreasing length in Python characters, then by ascending Unicode casefolded text. If both keys match, retain the original relative order. Keep duplicates and return [] for no cards.",
+    "reference_solution": "def solve(words):\n    return sorted(words, key=lambda word: (-len(word), word.casefold()))\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[]], "expected": []},
+        {"args": [["b", "AAAA", "aa"]], "expected": ["AAAA", "aa", "b"]},
+        {"args": [["Hi", "hi", "HI", "aB"]], "expected": ["aB", "Hi", "hi", "HI"]},
+        {"args": [["\u00df", "ss", "S"]], "expected": ["ss", "S", "\u00df"]},
+        {"args": [["a ", " A", " "]], "expected": [" A", "a ", " "]},
+        {"args": [["x", "x"]], "expected": ["x", "x"]}
+      ]
+    }
+  },
+  {
+    "id": "general-ordering-numeric-paths",
+    "category": "ordering",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(paths)",
+    "prompt": "Sort dotted identifiers whose components are nonnegative ASCII decimal integers. Compare their numeric component lists lexicographically, with a shorter matching prefix first. Preserve spelling and input order among equal numeric lists, including leading-zero variants. Each identifier has one or more nonempty components. Empty input gives [].",
+    "reference_solution": "def solve(paths):\n    return sorted(paths, key=lambda path: [int(part) for part in path.split(\".\")])\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[]], "expected": []},
+        {"args": [["1.10", "1.2", "1"]], "expected": ["1", "1.2", "1.10"]},
+        {"args": [["01.2", "1.02", "0.9"]], "expected": ["0.9", "01.2", "1.02"]},
+        {"args": [["10", "2", "3"]], "expected": ["2", "3", "10"]},
+        {"args": [["1.0", "01.00", "1", "0.0.1"]], "expected": ["0.0.1", "1", "1.0", "01.00"]},
+        {"args": [["2", "2.0.0", "2.1", "2.0"]], "expected": ["2", "2.0", "2.0.0", "2.1"]}
+      ]
+    }
+  },
+  {
+    "id": "general-ordering-release-indexes",
+    "category": "ordering",
+    "difficulty": "medium",
+    "split": "eval",
+    "signature": "solve(names, dates)",
+    "prompt": "Names and dates are lists of equal length. Names are strings and dates are integers or None. Sort all zero-based positions in those lists. Put non-None dates first, from latest to earliest. For equal dates, including two None values, compare names in ascending Python string order. Break any remaining tie by smaller original index. Return [] for empty lists.",
+    "reference_solution": "def solve(names, dates):\n    return sorted(\n        range(len(names)),\n        key=lambda index: (dates[index] is None, -(dates[index] or 0), names[index]),\n    )\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], []], "expected": []},
+        {"args": [["z", "y", "a"], [null, 2, null]], "expected": [1, 2, 0]},
+        {"args": [["b", "c", "A", "c"], [0, 0, 0, 0]], "expected": [2, 0, 1, 3]},
+        {"args": [["k", "b"], [-9, -8]], "expected": [1, 0]},
+        {"args": [["a", "b", "c"], [7, 3, 9]], "expected": [2, 0, 1]},
+        {"args": [["b", "a"], [null, null]], "expected": [1, 0]}
+      ]
+    }
+  },
+  {
+    "id": "general-ordering-label-statistics",
+    "category": "ordering",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(scores)",
+    "prompt": "Give competition ranks for integer scores. The rank of an entry is one plus the number of entries strictly greater than it, so ties share a rank and leave gaps. Return ranks in original order and [] for no scores.",
+    "reference_solution": "def solve(scores):\n    ranking = {}\n    for rank, score in enumerate(sorted(scores, reverse=True), 1):\n        ranking.setdefault(score, rank)\n    return [ranking[score] for score in scores]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[]], "expected": []},
+        {"args": [[50]], "expected": [1]},
+        {"args": [[7, 9, 7, 5]], "expected": [2, 1, 2, 4]},
+        {"args": [[-10, -5, -5, -2]], "expected": [4, 2, 2, 1]},
+        {"args": [[0, 0, 0]], "expected": [1, 1, 1]},
+        {"args": [[3, 2, 1, 6, 5, 4]], "expected": [4, 5, 6, 1, 2, 3]}
+      ]
+    }
+  },
+  {
+    "id": "general-ordering-sorted-cutoffs",
+    "category": "ordering",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(rows, cutoffs)",
+    "prompt": "For each cutoff, choose the [time, label] row with the greatest time at or below it. If several rows tie for that time, use the last row in the original input. Times and cutoffs are integers; rows need not be sorted. Return one label or None per cutoff in cutoff order, with None when no row matches.",
+    "reference_solution": "from bisect import bisect_right\n\ndef solve(rows, cutoffs):\n    ordered = sorted(rows, key=lambda row: row[0])\n    times = [row[0] for row in ordered]\n    result = []\n    for cutoff in cutoffs:\n        index = bisect_right(times, cutoff)\n        result.append(ordered[index - 1][1] if index else None)\n    return result\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], [1]], "expected": [null]},
+        {"args": [[[1, "a"]], []], "expected": []},
+        {"args": [[[4, "b"], [2, "c"], [4, "D"]], [1, 2, 3, 4, 9]], "expected": [null, "c", "c", "D", "D"]},
+        {"args": [[[0, ""], [-1, "z"]], [-1, 0]], "expected": ["z", ""]},
+        {"args": [[[0, "a"], [0, "a"]], [0, -1, 0]], "expected": ["a", null, "a"]},
+        {"args": [[[6, "x"], [0, "y"], [-3, "z"]], [100, 5, -2]], "expected": ["x", "y", "z"]}
+      ]
+    }
+  },
+  {
+    "id": "general-ordering-longest-shelf-fit",
+    "category": "ordering",
+    "difficulty": "medium",
+    "split": "eval",
+    "signature": "solve(widths, limits)",
+    "prompt": "Given positive integer book widths in shelf order, find how many consecutive books fit from the start without exceeding each width limit. Include books that reach a limit exactly. Return counts in limit order. Negative limits fit zero books; an empty shelf fits zero for every limit.",
+    "reference_solution": "from bisect import bisect_right\nfrom itertools import accumulate\n\ndef solve(widths, limits):\n    widths_used = list(accumulate(widths))\n    return [bisect_right(widths_used, limit) for limit in limits]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], [0, 3]], "expected": [0, 0]},
+        {"args": [[7], []], "expected": []},
+        {"args": [[2, 5, 1], [0, 2, 6, 7, 8, 9]], "expected": [0, 1, 1, 2, 3, 3]},
+        {"args": [[1, 1], [-1, -10]], "expected": [0, 0]},
+        {"args": [[9, 1, 1], [8, 9, 10]], "expected": [0, 1, 2]},
+        {"args": [[4, 3], [7, 7, 2]], "expected": [2, 2, 0]}
+      ]
+    }
+  },
+  {
+    "id": "general-ordering-distinct-frontier",
+    "category": "ordering",
+    "difficulty": "hard",
+    "split": "replay",
+    "signature": "solve(points)",
+    "prompt": "For integer [cost, value] points, return distinct points for which no other point has at most that cost and at least that value with one strict improvement. Return the surviving points by increasing cost. Collapse identical pairs and return [] for no points.",
+    "reference_solution": "def solve(points):\n    best_value = None\n    frontier = []\n    for cost, value in sorted(points, key=lambda point: (point[0], -point[1])):\n        if best_value is None or value > best_value:\n            best_value = value\n            frontier.append([cost, value])\n    return frontier\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[]], "expected": []},
+        {"args": [[[2, 1], [1, 2]]], "expected": [[1, 2]]},
+        {"args": [[[1, 2], [1, 2], [2, 2], [2, 3]]], "expected": [[1, 2], [2, 3]]},
+        {"args": [[[2, -3], [0, -8], [3, -2]]], "expected": [[0, -8], [2, -3], [3, -2]]},
+        {"args": [[[3, 9], [1, 2], [2, 2], [3, 7]]], "expected": [[1, 2], [3, 9]]},
+        {"args": [[[5, -1], [5, -3]]], "expected": [[5, -1]]}
+      ]
+    }
+  },
+  {
+    "id": "general-ordering-circular-cut",
+    "category": "ordering",
+    "difficulty": "hard",
+    "split": "replay",
+    "signature": "solve(values, targets)",
+    "prompt": "Values is a rotation of a strictly increasing list of distinct integers. For each target return its zero-based index in the given rotation, or -1 if absent. Keep target order and repeats. Values can be empty. Use logarithmic search per target after at most logarithmic preparation.",
+    "reference_solution": "from bisect import bisect_left\n\ndef solve(values, targets):\n    if not values:\n        return [-1] * len(targets)\n    low, high = 0, len(values) - 1\n    while low < high:\n        mid = (low + high) // 2\n        if values[mid] > values[high]:\n            low = mid + 1\n        else:\n            high = mid\n    pivot = low\n    result = []\n    for target in targets:\n        start, end = (pivot, len(values)) if target <= values[-1] else (0, pivot)\n        index = bisect_left(values, target, start, end)\n        result.append(index if index < end and values[index] == target else -1)\n    return result\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], [1]], "expected": [-1]},
+        {"args": [[4, 8, 11, -2, 0], [-2, 0, 11, 12, 3, -3, 4]], "expected": [3, 4, 2, -1, -1, -1, 0]},
+        {"args": [[1, 2, 8], [1, 8, 9, 0]], "expected": [0, 2, -1, -1]},
+        {"args": [[8], [8, -1]], "expected": [0, -1]},
+        {"args": [[9, 1, 4, 8], []], "expected": []},
+        {"args": [[3, 5, 1], [1, 1, 5, 3, 4]], "expected": [2, 2, 1, 0, -1]}
+      ]
+    }
+  },
+  {
+    "id": "general-ordering-budget-pair-count",
+    "category": "ordering",
+    "difficulty": "hard",
+    "split": "eval",
+    "signature": "solve(weights, capacity)",
+    "prompt": "Count unordered pairs of different positions in an integer list whose weights sum to at most capacity. Equality counts, duplicates are distinct positions, and zero or one entry gives zero. Signed weights and capacities are allowed. The list may contain 100,000 entries.",
+    "reference_solution": "def solve(weights, capacity):\n    ordered = sorted(weights)\n    left, right = 0, len(ordered) - 1\n    count = 0\n    while left < right:\n        if ordered[left] + ordered[right] <= capacity:\n            count += right - left\n            left += 1\n        else:\n            right -= 1\n    return count\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], 0], "expected": 0},
+        {"args": [[8], 12], "expected": 0},
+        {"args": [[3, 3, 3, 3], 6], "expected": 6},
+        {"args": [[3, 3, 3, 3], 5], "expected": 0},
+        {"args": [[6, -2, 4, 8, -4], 4], "expected": 6},
+        {"args": [[-5, -4, -1, 1], -5], "expected": 3},
+        {"args": [[0, 4, 1, 3], 3], "expected": 2}
+      ]
+    }
+  }
+]

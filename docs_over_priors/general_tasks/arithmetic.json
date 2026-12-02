@@ -1,0 +1,310 @@
+[
+  {
+    "id": "general-arithmetic-pallets",
+    "category": "arithmetic",
+    "difficulty": "easy",
+    "split": "replay",
+    "signature": "solve(crates, capacity)",
+    "prompt": "A pallet fits capacity crates. For a nonnegative crate count and a positive integer capacity, return [full pallets, crates left over]. Zero crates gives [0, 0].",
+    "reference_solution": "def solve(crates, capacity):\n    full, loose = divmod(crates, capacity)\n    return [full, loose]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [0, 4], "expected": [0, 0]},
+        {"args": [18, 6], "expected": [3, 0]},
+        {"args": [19, 6], "expected": [3, 1]},
+        {"args": [2, 5], "expected": [0, 2]},
+        {"args": [13, 1], "expected": [13, 0]},
+        {"args": [101, 12], "expected": [8, 5]}
+      ]
+    }
+  },
+  {
+    "id": "general-arithmetic-meter",
+    "category": "arithmetic",
+    "difficulty": "easy",
+    "split": "eval",
+    "signature": "solve(before, after, digits)",
+    "prompt": "A meter has digits decimal places and wraps from all nines to zero. The two nonnegative readings fit the meter and at most one wrap occurred. Return the forward distance. Equal readings mean zero movement. The meter has at least one digit.",
+    "reference_solution": "def solve(before, after, digits):\n    return (after - before) % (10 ** digits)\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [12, 37, 2], "expected": 25},
+        {"args": [98, 3, 2], "expected": 5},
+        {"args": [0, 0, 1], "expected": 0},
+        {"args": [8, 0, 1], "expected": 2},
+        {"args": [0, 999, 3], "expected": 999},
+        {"args": [9999, 101, 4], "expected": 102}
+      ]
+    }
+  },
+  {
+    "id": "general-arithmetic-cooler",
+    "category": "arithmetic",
+    "difficulty": "easy",
+    "split": "replay",
+    "signature": "solve(portions, block_size)",
+    "prompt": "A cooler holds ice in whole blocks, each covering block_size portions. Return the minimum blocks for the given number of portions. Both arguments are integers, with portions nonnegative and block_size positive. Zero portions need no blocks.",
+    "reference_solution": "def solve(portions, block_size):\n    return (portions + block_size - 1) // block_size\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [0, 3], "expected": 0},
+        {"args": [1, 8], "expected": 1},
+        {"args": [16, 4], "expected": 4},
+        {"args": [17, 4], "expected": 5},
+        {"args": [9, 1], "expected": 9},
+        {"args": [10000000000000001, 10], "expected": 1000000000000001}
+      ]
+    }
+  },
+  {
+    "id": "general-arithmetic-even-share",
+    "category": "arithmetic",
+    "difficulty": "easy",
+    "split": "replay",
+    "signature": "solve(cents, count)",
+    "prompt": "Split a nonnegative integer number of cents among count people, equally to within one cent. Give any extra cents to the earliest people. Return the cent amounts in recipient order. If count is zero, return an empty list even when cents is positive.",
+    "reference_solution": "def solve(cents, count):\n    if count == 0:\n        return []\n    share, remainder = divmod(cents, count)\n    return [share + (index < remainder) for index in range(count)]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [17, 5], "expected": [4, 4, 3, 3, 3]},
+        {"args": [12, 4], "expected": [3, 3, 3, 3]},
+        {"args": [2, 5], "expected": [1, 1, 0, 0, 0]},
+        {"args": [0, 3], "expected": [0, 0, 0]},
+        {"args": [5, 0], "expected": []},
+        {"args": [11, 1], "expected": [11]}
+      ]
+    }
+  },
+  {
+    "id": "general-arithmetic-scaled-ratio",
+    "category": "arithmetic",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(numerator, denominator)",
+    "prompt": "Reduce an integer mixing ratio and return it as [numerator, denominator] with a positive denominator. A zero numerator becomes [0, 1]. If the input denominator is zero, return None.",
+    "reference_solution": "from math import gcd\n\ndef solve(numerator, denominator):\n    if denominator == 0:\n        return None\n    divisor = gcd(numerator, denominator)\n    if denominator < 0:\n        divisor = -divisor\n    return [numerator // divisor, denominator // divisor]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [18, 48], "expected": [3, 8]},
+        {"args": [5, -15], "expected": [-1, 3]},
+        {"args": [-12, -30], "expected": [2, 5]},
+        {"args": [0, -8], "expected": [0, 1]},
+        {"args": [7, 0], "expected": null},
+        {"args": [-11, 13], "expected": [-11, 13]}
+      ]
+    }
+  },
+  {
+    "id": "general-arithmetic-overlapping-alarms",
+    "category": "arithmetic",
+    "difficulty": "medium",
+    "split": "eval",
+    "signature": "solve(first, second, minutes)",
+    "prompt": "Two timers ring at positive multiples of their respective periods, first and second, in minutes. Count the rings in minutes 1 through minutes inclusive, with a simultaneous ring counted once. Periods are positive integers and minutes is a nonnegative integer.",
+    "reference_solution": "from math import lcm\n\ndef solve(first, second, minutes):\n    return minutes // first + minutes // second - minutes // lcm(first, second)\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [3, 5, 15], "expected": 7},
+        {"args": [4, 6, 23], "expected": 7},
+        {"args": [2, 2, 9], "expected": 4},
+        {"args": [1, 7, 20], "expected": 20},
+        {"args": [8, 9, 0], "expected": 0},
+        {"args": [10, 15, 29], "expected": 3}
+      ]
+    }
+  },
+  {
+    "id": "general-arithmetic-bundle-cost",
+    "category": "arithmetic",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(quantity, tiers)",
+    "prompt": "Compute a wholesale order's total cost. Each [limit, price] tier sets the integer cents per item up to that cumulative quantity, with strictly increasing positive limits. Use the last price above the final limit. Quantity and prices are nonnegative integers. Return 0 for no tiers or zero items.",
+    "reference_solution": "def solve(quantity, tiers):\n    total = previous = 0\n    for limit, price in tiers:\n        total += max(0, min(quantity, limit) - previous) * price\n        previous = limit\n    if tiers:\n        total += max(0, quantity - previous) * tiers[-1][1]\n    return total\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [6, [[4, 9], [8, 6]]], "expected": 48},
+        {"args": [8, [[4, 9], [8, 6]]], "expected": 60},
+        {"args": [12, [[4, 9], [8, 6]]], "expected": 84},
+        {"args": [0, [[5, 4]]], "expected": 0},
+        {"args": [10, []], "expected": 0},
+        {"args": [2, [[3, 2], [9, 1]]], "expected": 4}
+      ]
+    }
+  },
+  {
+    "id": "general-arithmetic-square-border",
+    "category": "arithmetic",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(length)",
+    "prompt": "Length is the number of available unit tiles. Arrange as many as possible into a solid square with integer side length floor(sqrt(length)). Return how many tiles are in that square's outermost one-tile-wide border. A side of zero gives zero and a side of one gives one. Length is a nonnegative integer.",
+    "reference_solution": "from math import isqrt\n\ndef solve(length):\n    side = isqrt(length)\n    return side * side - max(0, side - 2) ** 2\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [0], "expected": 0},
+        {"args": [1], "expected": 1},
+        {"args": [4], "expected": 4},
+        {"args": [8], "expected": 4},
+        {"args": [25], "expected": 16},
+        {"args": [99], "expected": 32},
+        {"args": [1000000000000000000], "expected": 3999999996}
+      ]
+    }
+  },
+  {
+    "id": "general-arithmetic-grid-skip",
+    "category": "arithmetic",
+    "difficulty": "medium",
+    "split": "eval",
+    "signature": "solve(start, stride, low, high)",
+    "prompt": "A marker visits start, start + stride, and so on. Return how many visits lie between low and high inclusive. All four values are integers and stride is positive. Return zero for a reversed or unvisited range.",
+    "reference_solution": "def solve(start, stride, low, high):\n    if low > high:\n        return 0\n    first_step = max(0, (low - start + stride - 1) // stride)\n    last_step = (high - start) // stride\n    return max(0, last_step - first_step + 1)\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [0, 3, 3, 15], "expected": 5},
+        {"args": [-5, 4, -20, -1], "expected": 2},
+        {"args": [10, 2, 2, 9], "expected": 0},
+        {"args": [2, 7, 3, 8], "expected": 0},
+        {"args": [17, 1, 18, 17], "expected": 0},
+        {"args": [3, 7, 3, 3], "expected": 1},
+        {"args": [2, 5, 0, 43], "expected": 9}
+      ]
+    }
+  },
+  {
+    "id": "general-arithmetic-inspect-divisors",
+    "category": "arithmetic",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(serial, threshold)",
+    "prompt": "Return all positive divisors of the positive integer serial that are at least threshold, in ascending order. Threshold is an integer. Return an empty list when no divisor qualifies; include each divisor once even for a perfect square.",
+    "reference_solution": "from math import isqrt\n\ndef solve(serial, threshold):\n    lower = []\n    upper = []\n    for divisor in range(1, isqrt(serial) + 1):\n        other, remainder = divmod(serial, divisor)\n        if remainder == 0:\n            if divisor >= threshold:\n                lower.append(divisor)\n            if other != divisor and other >= threshold:\n                upper.append(other)\n    return lower + upper[::-1]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [36, 5], "expected": [6, 9, 12, 18, 36]},
+        {"args": [13, 1], "expected": [1, 13]},
+        {"args": [1, 1], "expected": [1]},
+        {"args": [1, 2], "expected": []},
+        {"args": [18, -4], "expected": [1, 2, 3, 6, 9, 18]},
+        {"args": [49, 7], "expected": [7, 49]},
+        {"args": [20, 20], "expected": [20]}
+      ]
+    }
+  },
+  {
+    "id": "general-arithmetic-integer-tax",
+    "category": "arithmetic",
+    "difficulty": "medium",
+    "split": "replay",
+    "signature": "solve(entries, rate)",
+    "prompt": "Each entry is an integer cent adjustment. Compute each adjustment times rate percent, rounding each result to integer cents with exact half cents rounded away from zero. Return the sum of those rounded values. Rate is a nonnegative integer. An empty list totals zero.",
+    "reference_solution": "def solve(entries, rate):\n    total = 0\n    for entry in entries:\n        rounded = (abs(entry) * rate + 50) // 100\n        total += rounded if entry >= 0 else -rounded\n    return total\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], 5], "expected": 0},
+        {"args": [[50, 50], 1], "expected": 2},
+        {"args": [[-50], 1], "expected": -1},
+        {"args": [[2, 3, -4], 25], "expected": 1},
+        {"args": [[10000], 125], "expected": 12500},
+        {"args": [[-1, -2, 11], 40], "expected": 3},
+        {"args": [[5, 10], 0], "expected": 0}
+      ]
+    }
+  },
+  {
+    "id": "general-arithmetic-packing-score",
+    "category": "arithmetic",
+    "difficulty": "medium",
+    "split": "eval",
+    "signature": "solve(weights, target)",
+    "prompt": "Choose exactly two package weights from different list positions. Return their combined weight closest to target. When two sums are equally close, choose the smaller sum. Return None when there are fewer than two packages. The weights and target are integers.",
+    "reference_solution": "def solve(weights, target):\n    best = None\n    for index, weight in enumerate(weights):\n        for other in weights[index + 1:]:\n            total = weight + other\n            rank = (abs(total - target), total)\n            if best is None or rank < best:\n                best = rank\n    return None if best is None else best[1]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [[], 9], "expected": null},
+        {"args": [[5], 10], "expected": null},
+        {"args": [[3, 3], 6], "expected": 6},
+        {"args": [[2, 6, 4], 7], "expected": 6},
+        {"args": [[-4, -3, 7], 2], "expected": 3},
+        {"args": [[13, 8, 1, 4], 100], "expected": 21},
+        {"args": [[8, 10, 17, 19], 27], "expected": 27}
+      ]
+    }
+  },
+  {
+    "id": "general-arithmetic-bulk-exchange",
+    "category": "arithmetic",
+    "difficulty": "hard",
+    "split": "replay",
+    "signature": "solve(tickets, rate, reward)",
+    "prompt": "Cash in bundles of rate tickets. Each bundle earns one prize and gives back reward tickets that can be used again. Return [prizes, unused tickets] after redeeming as many as possible. Tickets is nonnegative and 0 <= reward < rate. Counts can be very large.",
+    "reference_solution": "def solve(tickets, rate, reward):\n    if tickets < rate:\n        return [0, tickets]\n    loss = rate - reward\n    prizes = (tickets - rate) // loss + 1\n    return [prizes, tickets - prizes * loss]\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [0, 3, 1], "expected": [0, 0]},
+        {"args": [9, 5, 0], "expected": [1, 4]},
+        {"args": [5, 5, 4], "expected": [1, 4]},
+        {"args": [11, 5, 3], "expected": [4, 3]},
+        {"args": [1000000000000000, 7, 6], "expected": [999999999999994, 6]},
+        {"args": [4, 5, 4], "expected": [0, 4]},
+        {"args": [20, 4, 1], "expected": [6, 2]}
+      ]
+    }
+  },
+  {
+    "id": "general-arithmetic-indexed-fee",
+    "category": "arithmetic",
+    "difficulty": "hard",
+    "split": "replay",
+    "signature": "solve(start, step, count, divisor)",
+    "prompt": "A fee schedule has count integer entries, starting at start and increasing by step each time. Return the sum of the entries divisible by divisor, including negatives and zero where applicable. Count is between 0 and 1000000000 inclusive, step is any integer and divisor is positive. The sum of no entries is zero.",
+    "reference_solution": "from math import gcd\n\ndef solve(start, step, count, divisor):\n    shared = gcd(step, divisor)\n    if start % shared:\n        return 0\n    period = divisor // shared\n    first = 0 if period == 1 else ((-start // shared) * pow(step // shared, -1, period)) % period\n    if first >= count:\n        return 0\n    terms = (count - 1 - first) // period + 1\n    return terms * (start + first * step) + step * period * terms * (terms - 1) // 2\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [3, 2, 10, 5], "expected": 20},
+        {"args": [6, 4, 7, 6], "expected": 54},
+        {"args": [2, 4, 7, 4], "expected": 0},
+        {"args": [9, 0, 1000000000, 3], "expected": 9000000000},
+        {"args": [-5, -3, 12, 4], "expected": -60},
+        {"args": [0, 5, 0, 5], "expected": 0},
+        {"args": [2, 1, 1000000000, 2], "expected": 250000000500000000}
+      ]
+    }
+  },
+  {
+    "id": "general-arithmetic-timed-crossing",
+    "category": "arithmetic",
+    "difficulty": "hard",
+    "split": "eval",
+    "signature": "solve(offset_a, period_a, offset_b, period_b)",
+    "prompt": "Two shuttles leave at offset_a plus any nonnegative multiple of period_a, and offset_b plus any nonnegative multiple of period_b. Return the earliest shared departure, or None if there is no shared departure. Offsets are nonnegative integers, periods are positive integers, and either can be large. Departure at an offset itself counts.",
+    "reference_solution": "from math import gcd\n\ndef solve(offset_a, period_a, offset_b, period_b):\n    shared = gcd(period_a, period_b)\n    delta = offset_b - offset_a\n    if delta % shared:\n        return None\n    modulus = period_b // shared\n    cycles = 0 if modulus == 1 else (delta // shared * pow(period_a // shared, -1, modulus)) % modulus\n    departure = offset_a + cycles * period_a\n    repetition = period_a * modulus\n    return departure + max(0, (offset_b - departure + repetition - 1) // repetition) * repetition\n",
+    "tests": {
+      "compare": "exact",
+      "cases": [
+        {"args": [0, 3, 0, 8], "expected": 0},
+        {"args": [0, 4, 1, 6], "expected": null},
+        {"args": [2, 4, 8, 10], "expected": 18},
+        {"args": [20, 4, 2, 3], "expected": 20},
+        {"args": [1, 12, 7, 6], "expected": 13},
+        {"args": [7, 1000000007, 5, 1000000009], "expected": 1000000014},
+        {"args": [1, 2, 51, 7], "expected": 51}
+      ]
+    }
+  }
+]
