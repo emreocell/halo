@@ -36,6 +36,8 @@ image = (
             "HF_DATASETS_CACHE": "/mnt/halo/hf/datasets",
             "TMPDIR": "/mnt/halo/tmp",
             "HALO_DATA_ROOT": "/mnt/halo",
+            # Without it whitehalo may pick Modal's read-only debug mount as scratch.
+            "HALO_SCRATCH": "/mnt/halo",
             "HALO_IN_CONTAINER": "1",
             "HF_HUB_DISABLE_IMPLICIT_TOKEN": "1",
         }
