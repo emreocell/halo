@@ -47,6 +47,7 @@ SAMPLING_VOLUME = "halo-dop-sampling"
 TRAINING_VOLUME = "halo-dop-smoke"
 VOLUME_MOUNT = "/mnt/halo"
 EXTERNAL_EVAL = "code_update_arena"
+NATURAL_EVAL = "natural"
 MAX_NAME_LENGTH = 40
 NAME_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 MAX_EXTRA_SFT_BYTES = 200 * 1024 * 1024
@@ -54,8 +55,9 @@ FORBIDDEN_DIRECTORY = "_keys"
 STAGES = ("all", "data", "train", "eval")
 MESSAGE_ROLES = ("system", "user", "assistant")
 PIPELINE_REPORT = "dataset_report.json"
-# Results folders written before these options existed hold no value for them; they were module runs.
-MANIFEST_DEFAULTS = {"train_presentation": MODULE, "eval_presentation": MODULE}
+# Results folders written before these options existed hold no value for them; they were module runs without
+# the natural slice.
+MANIFEST_DEFAULTS = {"train_presentation": MODULE, "eval_presentation": MODULE, "external_natural": False}
 
 # Rough Modal prices and timings for the cost guard, fitted to the pilot runs (reference SFT 400 rows in 160 s, RFT
 # 512 rows in 220 s, offline GRPO 225 rows in 868 s, a three-seed eval with 150 CodeUpdateArena items in 606 s). The
@@ -69,6 +71,8 @@ TRAIN_SECONDS_PER_ROW = {"sft": 0.45, "grpo": 4.0}
 EVAL_FIXED_SECONDS = 150.0
 EVAL_SECONDS_PER_SEED_AT_128 = 55.0
 EVAL_SECONDS_PER_CUA_ITEM = 2.2
+# Rebuilding and gating the natural slice in the sandbox, plus generating about 20 rows per seed.
+EVAL_SECONDS_NATURAL = 60.0
 ROWS_PER_PROMPT_ESTIMATE = {"ref": 1.0, "rft": 1.3, "grpo": 0.56}
 ROWS_PER_OPTIMIZER_STEP = 16
 
@@ -123,6 +127,7 @@ class Settings:
     easy_max_per_prompt: int
     train_presentation: str = MODULE
     eval_presentation: str = MODULE
+    external_natural: bool = False
     attempt: int = 1
     train_timeout: int = 2400
     assume_yes: bool = False
@@ -173,6 +178,7 @@ class Settings:
             "easy_max_per_prompt": self.easy_max_per_prompt,
             "train_presentation": self.train_presentation,
             "eval_presentation": self.eval_presentation,
+            "external_natural": self.external_natural,
         }
 
 
@@ -268,6 +274,7 @@ def settings_from_args(args: argparse.Namespace) -> Settings:
         easy_max_per_prompt=args.easy_max_per_prompt,
         train_presentation=args.train_presentation,
         eval_presentation=args.eval_presentation,
+        external_natural=args.external_natural,
         attempt=args.attempt,
         train_timeout=args.train_timeout,
         assume_yes=args.yes,
@@ -436,9 +443,11 @@ def ask_confirmation(question: str) -> bool:
     return sys.stdin.readline().strip().lower() in ("y", "yes")
 
 
-def verify_eval_result(path: Path, expect_external: bool, presentation: str = MODULE) -> None:
-    """The local result file must hold the slices of the requested presentation, and CodeUpdateArena must have run
-    when it was asked for."""
+def verify_eval_result(
+    path: Path, expect_external: bool, presentation: str = MODULE, expect_natural: bool = False
+) -> None:
+    """The local result file must hold the slices of the requested presentation, and CodeUpdateArena and the natural
+    slice must have run when they were asked for."""
     result = json.loads(path.read_text(encoding="utf-8"))
     if "slices" not in result:
         raise StepFailed(f"{path.name} holds no eval slices")
@@ -446,10 +455,10 @@ def verify_eval_result(path: Path, expect_external: bool, presentation: str = MO
     scored = result.get("settings", {}).get("presentation", MODULE)
     if scored != presentation:
         raise StepFailed(f"{path.name} was scored on {scored!r} items, not {presentation!r}")
-    if expect_external:
-        status = result.get("external", {}).get(EXTERNAL_EVAL, {}).get("status")
-        if status != "ok":
-            raise StepFailed(f"{EXTERNAL_EVAL} did not run (status {status!r}) in {path.name}")
+    for name, expected in ((EXTERNAL_EVAL, expect_external), (NATURAL_EVAL, expect_natural)):
+        status = result.get("external", {}).get(name, {}).get("status")
+        if expected and status != "ok":
+            raise StepFailed(f"{name} did not run (status {status!r}) in {path.name}")
 
 
 class Experiment:
@@ -515,6 +524,7 @@ class Experiment:
                     EVAL_FIXED_SECONDS
                     + per_seed * len(settings.eval_seeds)
                     + EVAL_SECONDS_PER_CUA_ITEM * settings.cua_n
+                    + (EVAL_SECONDS_NATURAL if settings.external_natural else 0.0)
                 )
                 lines.append(CostLine(f"eval-{method}", seconds))
         return lines
@@ -806,10 +816,15 @@ class Experiment:
             "--presentation", settings.eval_presentation, "--out", str(target),
             "--completions-out", settings.completions_file(method),
         ]  # fmt: skip
+        external = [EXTERNAL_EVAL] if settings.cua_n else []
+        if settings.external_natural:
+            external.append(NATURAL_EVAL)
+        if external:
+            arguments += ["--external", ",".join(external)]
         if settings.cua_n:
-            arguments += ["--external", EXTERNAL_EVAL, "--cua-n", str(settings.cua_n)]
+            arguments += ["--cua-n", str(settings.cua_n)]
         self.execute(f"eval-{method}", self.modal_script("run_eval.py", *arguments))
-        verify_eval_result(target, bool(settings.cua_n), settings.eval_presentation)
+        verify_eval_result(target, bool(settings.cua_n), settings.eval_presentation, settings.external_natural)
 
     def _fetch_completions(self, method: str, target: Path) -> None:
         remote = f"eval_out/{self.settings.completions_file(method)}"
@@ -862,6 +877,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--max-steps", type=int, default=0, help="optimizer steps per training run; 0 is one epoch")
     parser.add_argument("--cua-n", type=int, default=150, help="CodeUpdateArena items; 0 skips the external eval")
+    parser.add_argument(
+        "--external-natural",
+        action="store_true",
+        help="also score the evaluation-only natural slice (real Python 3.13/3.14 changes) in every eval stage",
+    )
     parser.add_argument("--stages", choices=STAGES, default="all")
     parser.add_argument("--results-root", type=Path, default=DEFAULT_RESULTS_ROOT)
     parser.add_argument(

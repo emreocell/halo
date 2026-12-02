@@ -1,6 +1,8 @@
 """The experiment orchestrator and its report, driven by a fake command runner: no Modal, no network, no GPU."""
 
+import ast
 import json
+import re
 import sys
 import threading
 from dataclasses import replace
@@ -17,6 +19,7 @@ from docs_over_priors.data_pipeline.leakage import LeakageError, check_train_ite
 from docs_over_priors.data_pipeline.records import read_jsonl
 from docs_over_priors.data_pipeline.reference_sft import reference_answer
 from docs_over_priors.data_pipeline.stage_inputs import scoring_rows
+from docs_over_priors.eval.run_eval import EXTERNAL_EVALS
 from docs_over_priors.harness.scoring import score_response
 from docs_over_priors.modal import experiment as exp
 from docs_over_priors.modal import experiment_report as report
@@ -27,8 +30,11 @@ SLICE_NAMES = ("unseen_family_mutated", "seen_family_mutated", "mutated", "contr
 PARALLEL_WAIT_SECONDS = 20
 
 
-def eval_fixture(offset: float = 0.0, external: str | None = "ok", presentation: str = "module") -> dict:
-    """A result JSON shaped like `run_eval`'s: four slices and the CodeUpdateArena conditions."""
+def eval_fixture(
+    offset: float = 0.0, external: str | None = "ok", presentation: str = "module", natural: str | None = None
+) -> dict:
+    """A result JSON shaped like `run_eval`'s: four slices, the CodeUpdateArena conditions and, if asked, the natural
+    slice."""
     result = {
         "settings": {"presentation": presentation},
         "slices": {name: {"mean": 0.5 + offset, "std": 0.02} for name in SLICE_NAMES},
@@ -44,6 +50,15 @@ def eval_fixture(offset: float = 0.0, external: str | None = "ok", presentation:
             if external == "ok"
             else {"status": external, "reason": "no network"}
         )
+    if natural == "ok":
+        pooled = {"passed": 7, "total": 18, "rate": 7 / 18, "wilson95": [0.2, 0.6]}
+        result["external"][exp.NATURAL_EVAL] = {
+            "status": "ok",
+            "items": 18,
+            "pass": {"per_seed": [0.3 + offset, 0.4 + offset], "mean": 0.35 + offset, "std": 0.07, "pooled": pooled},
+        }
+    elif natural is not None:
+        result["external"][exp.NATURAL_EVAL] = {"status": natural, "reason": "broken"}
     return result
 
 
@@ -72,9 +87,15 @@ def option(argv: list[str], flag: str) -> str:
 class FakeRunner:
     """Stands in for every subprocess: item generation, Modal calls and, unmodified, the data pipeline."""
 
-    def __init__(self, fail_on: str | None = None, external: str | None = "ok", barrier_parties: int = 0):
+    def __init__(
+        self,
+        fail_on: str | None = None,
+        external: str | None = "ok",
+        barrier_parties: int = 0,
+        natural: str | None = "ok",
+    ):
         self.calls: list[list[str]] = []
-        self.fail_on, self.external = fail_on, external
+        self.fail_on, self.external, self.natural = fail_on, external, natural
         self.lock = threading.Lock()
         self.barrier = threading.Barrier(barrier_parties) if barrier_parties else None
         self.prompts_file: Path | None = None
@@ -118,7 +139,12 @@ class FakeRunner:
             self.barrier.wait(timeout=PARALLEL_WAIT_SECONDS)
         elif "run_eval.py" in joined:
             target = Path(option(argv, "--out"))
-            result = eval_fixture(external=self.external, presentation=option(argv, "--presentation"))
+            requested = option(argv, "--external").split(",") if "--external" in argv else []
+            result = eval_fixture(
+                external=self.external,
+                presentation=option(argv, "--presentation"),
+                natural=self.natural if exp.NATURAL_EVAL in requested else None,
+            )
             target.write_text(json.dumps(result), encoding="utf-8")
         return 0
 
@@ -487,6 +513,16 @@ class TestResume:
         with pytest.raises(exp.ExperimentError, match="eval_presentation"):
             make_experiment(parse(tmp_path, "--eval-presentation", "mixed"), FakeRunner())[0].run("data")
 
+    def test_a_folder_from_before_the_natural_slice_continues_without_it(self, tmp_path):
+        make_experiment(parse(tmp_path), FakeRunner())[0].run("data")
+        saved = tmp_path / "unit" / "experiment.json"
+        payload = json.loads(saved.read_text(encoding="utf-8"))
+        del payload["manifest"]["external_natural"]
+        saved.write_text(json.dumps(payload), encoding="utf-8")
+        assert make_experiment(parse(tmp_path), FakeRunner())[0].run("data") == 0
+        with pytest.raises(exp.ExperimentError, match="external_natural"):
+            make_experiment(parse(tmp_path, "--external-natural"), FakeRunner())[0].run("data")
+
     def test_a_new_attempt_trains_under_a_fresh_name(self, tmp_path):
         make_experiment(parse(tmp_path), FakeRunner())[0].run("all")
         runner = FakeRunner()
@@ -613,6 +649,64 @@ class TestEvalVerification:
         with pytest.raises(exp.StepFailed, match="'module' items, not 'mixed'"):
             exp.verify_eval_result(target, True, "mixed")
 
+    def test_every_eval_stage_asks_for_the_natural_slice_beside_codeupdatearena(self, tmp_path):
+        runner = FakeRunner()
+        assert make_experiment(parse(tmp_path, "--external-natural"), runner)[0].run("all") == 0
+        evals = runner.commands("run_eval.py")
+        assert len(evals) == 3
+        for argv in evals:
+            assert option(argv, "--external") == "code_update_arena,natural" and option(argv, "--cua-n") == "20"
+            result = json.loads(Path(option(argv, "--out")).read_text(encoding="utf-8"))
+            assert result["external"]["natural"]["status"] == "ok"
+
+    def test_the_natural_slice_alone_needs_no_cua_items(self, tmp_path):
+        settings = parse(tmp_path, "--cua-n", "0", "--external-natural", methods=("base",))
+        runner = FakeRunner(external=None)
+        assert make_experiment(settings, runner)[0].run("eval") == 0
+        argv = runner.commands("run_eval.py")[0]
+        assert option(argv, "--external") == "natural" and "--cua-n" not in argv
+
+    def test_the_natural_slice_is_off_by_default(self, tmp_path):
+        runner = FakeRunner()
+        make_experiment(parse(tmp_path, methods=("base",)), runner)[0].run("eval")
+        assert option(runner.commands("run_eval.py")[0], "--external") == "code_update_arena"
+
+    def test_a_broken_natural_slice_fails_the_step(self, tmp_path):
+        settings = parse(tmp_path, "--external-natural", methods=("base",))
+        experiment, messages = make_experiment(settings, FakeRunner(natural="skipped"))
+        assert experiment.run("eval") == 1
+        assert any("natural did not run" in message for message in messages)
+        assert not experiment.workspace.is_done("eval-base", "unit-base")
+
+    def test_the_natural_slice_makes_the_eval_estimate_larger(self, tmp_path):
+        def eval_seconds(*extra: str) -> float:
+            experiment, _ = make_experiment(parse(tmp_path, *extra, methods=("base",)), FakeRunner())
+            return experiment.estimate(False, False, True)[0].gpu_seconds
+
+        assert eval_seconds("--external-natural") == eval_seconds() + exp.EVAL_SECONDS_NATURAL
+
+    def test_the_modal_wrapper_splits_a_comma_or_space_list_into_one_flag_each(self):
+        # The wrapper imports modal, which the test environment lacks, so only its two pure definitions are run.
+        tree = ast.parse((REPO_ROOT / "docs_over_priors/modal/run_eval.py").read_text(encoding="utf-8"))
+        wanted = {"EXTERNAL_EVALS", "external_arguments"}
+        nodes = [
+            node
+            for node in tree.body
+            if (isinstance(node, ast.FunctionDef) and node.name in wanted)
+            or (isinstance(node, ast.Assign) and getattr(node.targets[0], "id", None) in wanted)
+        ]
+        namespace = {"re": re}
+        exec(compile(ast.Module(nodes, []), "run_eval.py", "exec"), namespace)
+        split = namespace["external_arguments"]
+        both = ["--external", "code_update_arena", "--external", "natural"]
+        assert split("code_update_arena,natural") == both
+        assert split("code_update_arena natural") == both
+        assert split(" natural,natural ") == ["--external", "natural"]
+        assert split("") == []
+        with pytest.raises(SystemExit, match="bogus"):
+            split("natural,bogus")
+        assert set(namespace["EXTERNAL_EVALS"]) == set(EXTERNAL_EVALS)
+
     def test_cua_zero_needs_no_external_result(self, tmp_path):
         settings = parse(tmp_path, "--cua-n", "0", methods=("base",))
         runner = FakeRunner(external=None)
@@ -653,6 +747,26 @@ class TestReport:
         assert "primary unseen mut" in header and "mut in_place" in header and "mut module" not in header
         assert "30.0 +-1.0" in trained_row and "35.0 +-2.0" in trained_row
         assert base_row.count("n/a") == 2
+
+    def test_the_natural_column_appears_only_when_a_result_has_it(self):
+        plain = report.format_table(("base", eval_fixture()), [("trained", eval_fixture(0.1))])
+        assert "natural" not in plain
+        table = report.format_table(
+            ("base", eval_fixture(natural="ok")),
+            [("trained", eval_fixture(0.1, natural="ok")), ("old", eval_fixture())],
+        )
+        header, _, base_row, trained_row, old_row = table.splitlines()[:5]
+        assert header.endswith("natural pass")
+        assert trained_row.endswith("45.0 +-7.0 (+10.0)") and base_row.endswith("35.0 +-7.0")
+        assert old_row.endswith("n/a")
+        assert "trained: natural slice items 18" in table and "old: natural slice items" not in table
+
+    def test_a_failed_natural_slice_shows_na(self):
+        table = report.format_table(
+            ("base", eval_fixture(natural="ok")), [("trained", eval_fixture(natural="skipped"))]
+        )
+        assert next(line for line in table.splitlines() if line.startswith("trained")).endswith("n/a")
+        assert "trained: natural slice items" not in table
 
     def test_main_prints_one_row_per_file(self, tmp_path, capsys):
         base = self.write(tmp_path, "base.json", eval_fixture())

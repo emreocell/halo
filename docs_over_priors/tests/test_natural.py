@@ -1,6 +1,11 @@
+import ast
 import json
+import os
 import re
+import subprocess
+import sys
 import types
+from pathlib import Path
 
 import pytest
 
@@ -14,6 +19,31 @@ from docs_over_priors.natural import __main__ as natural_cli
 from docs_over_priors.natural import evaluation, gates, items, provenance
 from docs_over_priors.natural.changes import CHANGES, SOURCE_KINDS
 from docs_over_priors.natural.tasks import TASKS
+
+PACKAGE = Path(__file__).resolve().parents[1]
+REPO_ROOT = PACKAGE.parent
+NETWORK_MODULES = {"ftplib", "http", "requests", "smtplib", "socket", "ssl", "urllib"}
+# Evaluates the slice the way run_eval does, with every socket call refused, and reports what got imported.
+OFFLINE_EVALUATION = """
+import json
+import socket
+import sys
+
+
+def refuse(*args, **keywords):
+    raise OSError("the evaluation must not touch the network")
+
+
+socket.socket.connect = refuse
+socket.getaddrinfo = refuse
+
+from docs_over_priors.eval import run_eval
+from docs_over_priors.natural import evaluation
+
+result = evaluation.run(evaluation.Options((0,), 8), lambda prompts, seed, limit: [""] * len(prompts), 2)
+loaded = sorted(name for name in sys.modules if name.startswith("docs_over_priors.natural"))
+print(json.dumps({"status": result["status"], "loaded": loaded, "external": sorted(run_eval.EXTERNAL_EVALS)}))
+"""
 
 # Candidates kept to show the gate at work: a pre-update habit (an explicit length check, a lambda, the negation
 # trick) solves them, so they must never enter the slice.
@@ -75,6 +105,58 @@ def test_every_shim_is_self_contained_and_patches_only_allowed_modules():
         assert set(patches) == {change.module} <= ALLOWED_IMPORTS
         replaced, hidden = patches[change.module]
         assert replaced and hidden == ()
+
+
+def imported_names(path: Path) -> set[str]:
+    """Every dotted name a file imports, `from a import b` counting as `a.b` too."""
+    names = set()
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Import):
+            names.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            names.add(node.module)
+            names.update(f"{node.module}.{alias.name}" for alias in node.names)
+    return names
+
+
+def imported_roots(path: Path) -> set[str]:
+    return {name.split(".")[0] for name in imported_names(path)}
+
+
+def test_every_shim_imports_only_what_the_sandbox_allows():
+    shims = sorted((PACKAGE / "natural" / "shims").glob("[a-z]*.py"))
+    assert len(shims) == len(CHANGES)
+    for path in shims:
+        assert imported_roots(path) <= ALLOWED_IMPORTS, path.name
+
+
+def test_only_the_fetch_module_may_reach_the_network_and_nothing_imports_it():
+    modules = sorted((PACKAGE / "natural").rglob("*.py"))
+    assert (PACKAGE / "natural" / "fetch.py") in modules
+    for path in modules:
+        if path.name != "fetch.py":
+            assert not imported_roots(path) & NETWORK_MODULES, path.name
+    for path in PACKAGE.rglob("*.py"):
+        if path.name != "fetch.py" and "tests" not in path.parts:
+            assert "docs_over_priors.natural.fetch" not in imported_names(path), path.name
+
+
+def test_the_evaluation_path_runs_offline_and_never_imports_the_fetch_module():
+    environment = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
+    done = subprocess.run(
+        [sys.executable, "-c", OFFLINE_EVALUATION],
+        cwd=REPO_ROOT,
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=300,
+    )
+    assert done.returncode == 0, done.stderr[-2000:]
+    report = json.loads(done.stdout.splitlines()[-1])
+    assert report["status"] == "ok" and "natural" in report["external"]
+    assert "docs_over_priors.natural.evaluation" in report["loaded"]
+    assert "docs_over_priors.natural.fetch" not in report["loaded"]
 
 
 def test_every_change_is_used_by_a_task_and_every_task_names_a_change():

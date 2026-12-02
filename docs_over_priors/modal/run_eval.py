@@ -12,6 +12,7 @@ result. The model comes from the public Hub, or from the merged SFT smoke model 
     modal run docs_over_priors/modal/run_eval.py --stage eval --model smoke-sft --out result.json
     modal run docs_over_priors/modal/run_eval.py --stage eval --presentation mixed --out result.json
     modal run docs_over_priors/modal/run_eval.py --stage eval --external code_update_arena --completions-out base.jsonl
+    modal run docs_over_priors/modal/run_eval.py --stage eval --external code_update_arena,natural
     modal volume get halo-dop-smoke eval_out/base.jsonl ./base.jsonl
 
 `--model` takes `base`, `smoke-sft` or any Hub id or Volume path.
@@ -38,6 +39,7 @@ STDOUT_TAIL_CHARS = 6000
 SKIPPED_MODEL_FILES = ["consolidated*.safetensors"]
 # The package is only importable inside the container, so the local entrypoint repeats the eval's choices.
 PRESENTATIONS = ("module", "in_place", "mixed")
+EXTERNAL_EVALS = ("code_update_arena", "natural")
 
 REPO_ROOT = Path(__file__).resolve().parents[2] if modal.is_local() else Path(WORKSPACE)
 
@@ -77,6 +79,15 @@ volume = modal.Volume.from_name("halo-dop-smoke", create_if_missing=True, versio
 
 def resolve_model(name: str) -> str:
     return MODELS.get(name, name)
+
+
+def external_arguments(external: str) -> list[str]:
+    """One `--external` flag per benchmark of a comma- or space-separated list; an unknown name is refused."""
+    names = list(dict.fromkeys(name for name in re.split(r"[,\s]+", external) if name))
+    unknown = [name for name in names if name not in EXTERNAL_EVALS]
+    if unknown:
+        raise SystemExit(f"--external must name {', '.join(EXTERNAL_EVALS)}, not {', '.join(unknown)}")
+    return [argument for name in names for argument in ("--external", name)]
 
 
 def sample_gpu_memory(stop: threading.Event, peaks: list[int], errors: list[str]) -> None:
@@ -206,7 +217,9 @@ def main(
     out: str = "",
     completions_out: str = "",
 ) -> None:
-    """`out` is a local path (outside the repository) that receives the full result JSON of an eval stage."""
+    """`out` is a local path (outside the repository) that receives the full result JSON of an eval stage.
+
+    `external` lists the evaluation-only benchmarks to add, separated by commas or spaces."""
     target = resolve_model(model)
     if presentation not in PRESENTATIONS:
         raise SystemExit(f"--presentation must be one of {', '.join(PRESENTATIONS)}")
@@ -235,8 +248,7 @@ def main(
             "--cua-n",
             str(cua_n),
         ]
-        for name in external.split():
-            arguments += ["--external", name]
+        arguments += external_arguments(external)
         if completions_out:
             if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*", completions_out):
                 raise ValueError("--completions-out requires a filename under eval_out")
