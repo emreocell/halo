@@ -1,6 +1,4 @@
 import ast
-import hashlib
-import json
 import random
 import re
 from collections import Counter
@@ -8,7 +6,7 @@ from collections import Counter
 import pytest
 
 from docs_over_priors.build.splits import FAMILY_ORDER, SPLIT_FAMILIES, attempt_seed, split_functions, split_pairs
-from docs_over_priors.catalog import FAMILIES, generate_item
+from docs_over_priors.catalog import FAMILIES, generate, generate_item
 from docs_over_priors.catalog.phrasing import TASK_PHRASINGS, WORKED_EXAMPLE
 from docs_over_priors.harness.expectations import suite_from_data
 
@@ -16,24 +14,21 @@ PHRASING_BY_NAME = {phrasing.name: phrasing for phrasing in TASK_PHRASINGS}
 EXAMPLE_LINE = re.compile(r"^`solve\((.*)\)(?:\[0\])?` should (?:return|be) `.*`\.$", re.MULTILINE)
 CODE_BLOCK_REQUEST = re.compile(r"\b(?:one|single) ```python code block\b")
 
-# (split, family, attempt index, difficulty) -> digest of the fields the execution gates read. The digests
-# were taken before task phrasings entered generation, so any drift here means a gate input changed.
-GATE_DIGESTS = {
-    ("train", "rename", 0, 2): "cce2774bfd17208a",
-    ("train", "arg_order", 1, 3): "1ca8304fd09e2774",
-    ("train", "default_flip", 2, 4): "2e5737b358dde21c",
-    ("train", "return_shape", 3, 2): "bd1c37ac5ba7c405",
-    ("train", "index_base", 4, 3): "f5dc807a23114968",
-    ("train", "rename", 5, 4): "186c166d25e11c78",
-    ("train", "arg_order", 6, 2): "6aacc0b69a2a115b",
-    ("eval", "rename", 0, 2): "29ecd6b47d0bd484",
-    ("eval", "arg_order", 1, 3): "7a49f794fdaed1d5",
-    ("eval", "default_flip", 2, 4): "16e5acae4d6778dc",
-    ("eval", "return_shape", 3, 2): "c94d673c4986904b",
-    ("eval", "index_base", 4, 3): "80623cdfa1453c0d",
-    ("eval", "semantic_tweak", 5, 4): "58a6cb81a71d38bb",
-    ("eval", "new_required_arg", 6, 2): "3eb168082bfd1862",
-}
+GATE_CASES = (
+    ("train", "rename", 2),
+    ("train", "arg_order", 3),
+    ("train", "default_flip", 4),
+    ("train", "return_shape", 2),
+    ("train", "index_base", 3),
+    ("eval", "rename", 2),
+    ("eval", "arg_order", 3),
+    ("eval", "default_flip", 4),
+    ("eval", "return_shape", 2),
+    ("eval", "index_base", 3),
+    ("eval", "semantic_tweak", 4),
+    ("eval", "new_required_arg", 2),
+    ("eval", "deprecate_replace", 3),
+)
 
 
 def item_for(split, family, index, difficulty):
@@ -42,12 +37,21 @@ def item_for(split, family, index, difficulty):
     return generate_item(FAMILIES[family], function, seed, difficulty, split_pairs(split))
 
 
-def gate_digest(item):
-    sides = [
+def first_item(split, family, difficulty):
+    """The first attempt of the family's seed block that generates; which seeds do depends on the pool."""
+    for index in range(32):
+        try:
+            return item_for(split, family, index, difficulty)
+        except ValueError:
+            continue
+    pytest.fail(f"no {family} item generated for {split}")
+
+
+def gate_inputs(item):
+    return [
         [side.shim_source, side.tests, side.reference_solution, side.naive_solution]
         for side in (item.mutated, item.control)
     ]
-    return hashlib.sha256(json.dumps(sides, sort_keys=True, default=repr).encode()).hexdigest()[:16]
 
 
 def request_of(parts):
@@ -55,10 +59,17 @@ def request_of(parts):
     return user.split(f"\n\n{parts.doc}\n\n", 1)[1]
 
 
-@pytest.mark.parametrize(("split", "family", "index", "difficulty"), GATE_DIGESTS)
-def test_gate_inputs_do_not_depend_on_the_task_phrasing(split, family, index, difficulty):
-    item = item_for(split, family, index, difficulty)
-    assert gate_digest(item) == GATE_DIGESTS[split, family, index, difficulty]
+@pytest.mark.parametrize(("split", "family", "difficulty"), GATE_CASES)
+def test_gate_inputs_do_not_depend_on_the_task_phrasing(monkeypatch, split, family, difficulty):
+    item = first_item(split, family, difficulty)
+    # An example-free phrasing, so only the prompt text can differ.
+    current = item.mutated.meta["task_phrasing"]
+    other = next(style for style in TASK_PHRASINGS if style != WORKED_EXAMPLE and style.name != current)
+    monkeypatch.setattr(generate, "prepare_phrasing", lambda plan, seed, hidden: (other, None))
+    forced = first_item(split, family, difficulty)
+    assert forced.mutated.meta["task_phrasing"] == other.name
+    assert forced.mutated.prompt != item.mutated.prompt
+    assert gate_inputs(forced) == gate_inputs(item)
 
 
 @pytest.fixture(scope="module")
