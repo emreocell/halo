@@ -43,7 +43,8 @@ def write_dataset_artifacts(
         "easy_max_per_prompt": easy_max_per_prompt,
         **summary,
     }
-    (out_dir / REPORT_FILE).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    # LF on every platform so the artifact is byte-identical on Windows and in Linux containers.
+    (out_dir / REPORT_FILE).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8", newline="\n")
     return (
         f"{format_summary(summary)}\n"
         f"offline GRPO groups: kept {filter_report.kept} of {filter_report.total} "
