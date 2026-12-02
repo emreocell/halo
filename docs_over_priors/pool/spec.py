@@ -43,7 +43,8 @@ class PoolFunction:
 
     `source` defines a function called `name`, imports its modules under private
     aliases, and returns only builtin types (lists, tuples, dicts, scalars). `case`
-    draws one positional argument tuple for the required parameters.
+    draws one positional argument tuple for the required parameters. `supports_list_mutations`
+    enables mutations that require a list result.
     """
 
     name: str
@@ -56,6 +57,7 @@ class PoolFunction:
     source: str
     case: Callable[[random.Random], tuple]
     order_sensitive: bool = True
+    supports_list_mutations: bool = False
 
     @property
     def required_params(self) -> tuple[Param, ...]:

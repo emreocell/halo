@@ -89,6 +89,8 @@ class Mutation:
     control_after: tuple[str, ...] = ()
     behaviour: Behaviour | None = None
     input_shift: Mapping[str, int] = field(default_factory=dict)
+    doc_summary: str | None = None
+    band_notes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

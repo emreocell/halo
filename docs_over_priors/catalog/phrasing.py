@@ -3,8 +3,8 @@
 import random
 from dataclasses import dataclass
 
-from docs_over_priors.catalog.hidden_tests import _evaluate, _lifted, _solve_argument
-from docs_over_priors.catalog.plan import PARALLEL, Plan, control_plan
+from docs_over_priors.catalog.plan import PARALLEL, Plan
+from docs_over_priors.catalog.plan_cases import build_oracles, draw_arguments, evaluate_plan, project_arguments
 from docs_over_priors.harness.expectations import Suite, matches
 
 MAX_EXAMPLE_CHARS = 160
@@ -103,18 +103,17 @@ def _fits(example: WorkedExample) -> bool:
 
 def _shared_example(plan: Plan, seed: int, hidden: Suite) -> WorkedExample | None:
     rng = random.Random(f"task-example-{seed}")
-    expected_steps = [step.expected() for step in plan.steps]
-    control_steps = [step.expected() for step in control_plan(plan).steps]
+    expected_steps, control_steps = build_oracles(plan)
     hidden_inputs = {repr(case.args) for case in hidden.cases}
     first_output = None
     for _ in range(EXAMPLE_DRAWS):
-        drawn = [_lifted(step, step.function.case(rng)) for step in plan.steps]
-        args = tuple(_solve_argument(plan, drawn, index, name) for index, name in plan.solve_params)
+        drawn = draw_arguments(plan, rng)
+        args = project_arguments(plan, drawn)
         if repr(args) in hidden_inputs:
             continue
         try:
-            expected = _evaluate(plan, expected_steps, drawn)
-            control = _evaluate(plan, control_steps, drawn)
+            expected = evaluate_plan(plan, expected_steps, drawn)
+            control = evaluate_plan(plan, control_steps, drawn)
         except (ArithmeticError, IndexError, StopIteration, TypeError, ValueError):
             continue
         full = WorkedExample(args, expected)

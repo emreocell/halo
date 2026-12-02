@@ -64,6 +64,7 @@ def quantiles(data, n=4, method="exclusive"):
     return [round(value, 6) for value in _statistics.quantiles(data, n=n, method=method)]
 """,
         case=lambda rng: (int_list(rng, 8, 14),),
+        supports_list_mutations=True,
     ),
     PoolFunction(
         name="median_low",

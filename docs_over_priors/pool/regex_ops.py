@@ -5,6 +5,10 @@ import random
 from docs_over_priors.pool.samples import WORDS, iso_date, mixed_text
 from docs_over_priors.pool.spec import Param, PoolFunction
 
+_SUB_REPLACEMENTS = ("#", "_", "-")
+_SUB_PATTERNS = (r"\d+", r"[aeiou]", r"\s+", r"[A-Z]")
+_SPLIT_PATTERNS = (r"\s+", r"\d+")
+_FIND_PATTERNS = (r"\d+", r"[A-Z]\w*")
 _REPLACEMENTS = ("#", "<>", "_", "@@")
 _MASKED_PATTERNS = (r"\d+", r"[aeiou]", r"[A-Z]\w*", r"\b\w{5}\b")
 _FRAGMENTS = (
@@ -161,6 +165,96 @@ def _sub_nth_case(rng: random.Random) -> tuple[str, str, str, int]:
         rng.choice((1, 2, 2, 3, 4)),
     )
 
+
+def _sub_case(rng: random.Random) -> tuple[str, str, str]:
+    return rng.choice(_SUB_PATTERNS), rng.choice(_SUB_REPLACEMENTS), mixed_text(rng)
+
+
+def _split_case(rng: random.Random) -> tuple[str, str]:
+    return rng.choice(_SPLIT_PATTERNS), mixed_text(rng)
+
+
+def _findall_case(rng: random.Random) -> tuple[str, str]:
+    return rng.choice(_FIND_PATTERNS), mixed_text(rng)
+
+
+REGEX_STDLIB_FUNCTIONS = (
+    PoolFunction(
+        name="sub",
+        library="re",
+        summary="Replace matches of a regular expression.",
+        returns="str",
+        params=(
+            Param("pattern", "regular expression"),
+            Param("repl", "replacement text"),
+            Param("string", "text to search"),
+            Param(
+                "count",
+                "maximum number of replacements, or 0 for no limit",
+                default=0,
+                flipped_default=1,
+                default_behavior="Every match is replaced.",
+            ),
+        ),
+        task="Replace matches of the regular expression `pattern` in `string` with `repl`.",
+        aliases=("replace_matches", "regex_replace"),
+        source="""
+import re as _re
+
+
+def sub(pattern, repl, string, count=0):
+    return _re.sub(pattern, repl, string, count)
+""",
+        case=_sub_case,
+    ),
+    PoolFunction(
+        name="findall",
+        library="re",
+        summary="All non-overlapping matches of a regular expression.",
+        returns="list of str, in order of appearance",
+        params=(Param("pattern", "regular expression without groups"), Param("string", "text to search")),
+        task="Return all non-overlapping matches of the regular expression `pattern` in `string` as a list of "
+        "strings.",
+        aliases=("all_matches", "find_matches"),
+        source="""
+import re as _re
+
+
+def findall(pattern, string):
+    return _re.findall(pattern, string)
+""",
+        case=_findall_case,
+        supports_list_mutations=True,
+    ),
+    PoolFunction(
+        name="split",
+        library="re",
+        summary="Split a string at the matches of a regular expression.",
+        returns="list of str",
+        params=(
+            Param("pattern", "regular expression marking the split points"),
+            Param("string", "text to split"),
+            Param(
+                "maxsplit",
+                "maximum number of splits, or 0 for no limit",
+                default=0,
+                flipped_default=1,
+                default_behavior="The string is split at every match, without limit.",
+            ),
+        ),
+        task="Split `string` at the matches of the regular expression `pattern` and return the pieces as a list.",
+        aliases=("split_on", "regex_split"),
+        source="""
+import re as _re
+
+
+def split(pattern, string, maxsplit=0):
+    return _re.split(pattern, string, maxsplit)
+""",
+        case=_split_case,
+        supports_list_mutations=True,
+    ),
+)
 
 REGEX_FUNCTIONS = (
     PoolFunction(

@@ -6,7 +6,6 @@ signature, the parameter and return descriptions and the entry's notes.
 
 import copy
 import random
-import re
 from dataclasses import dataclass
 
 from docs_over_priors.catalog.doc_styles import STYLES, FunctionDoc
@@ -41,12 +40,6 @@ NO_CHANGE_BULLET = "No signature or behavior of the functions documented below c
 MAX_EXAMPLE_CHARS = 90
 EXAMPLE_TRIES = 8
 MAX_SEE_ALSO = 2
-MUTATED_SUMMARIES = {
-    "batched": "Split an iterable into consecutive tuples of a fixed length.",
-    "fibonacci": "Return the n-th Fibonacci number.",
-    "shorten": "Collapse whitespace and truncate text at a word boundary.",
-    "unique_ordered": "Remove duplicates from a sequence of hashable elements.",
-}
 
 
 @dataclass(frozen=True)
@@ -56,7 +49,6 @@ class DocEntry:
     function: PoolFunction
     view: ApiView
     mutation: Mutation | None = None
-    replaces: str = ""
     example: str = ""
 
 
@@ -109,25 +101,12 @@ def function_doc(entry: DocEntry, see_also: list[str], band: bool, owner: str = 
     function, view, mutation = entry.function, entry.view, entry.mutation
     returns = mutation.return_text if mutation and mutation.return_text else function.returns
     overrides = mutation.param_text if mutation else {}
-    summary = function.summary
+    summary = mutation.doc_summary if mutation and mutation.doc_summary is not None else function.summary
     annotations: list[tuple[str, str]] = []
-    if mutation and mutation.doc_notes:
-        summary = MUTATED_SUMMARIES.get(function.name, summary)
+    if mutation:
         annotations.extend(("Note", note) for note in mutation.doc_notes)
-    if mutation and mutation.details.get("argument") == "reverse":
-        annotations.append(("Note", "The return description gives the order when `reverse` is False."))
-    if entry.replaces:
-        names = {old.name: new.name for old, new in zip(function.params, view.params, strict=True)}
-        if function.name == "days_between":
-            returns = "int; negative when the second date is before the first"
-        returns = _published_names(returns, names)
-        overrides = {
-            param.name: _published_names(overrides.get(param.name, param.description), names) for param in view.params
-        }
-        if function.name == "linear_regression":
-            overrides[names["y"]] = "list of dependent values, as many as there are independent values"
         if band:
-            annotations.append(("Note", f"Replaces `{entry.replaces}`, which was removed."))
+            annotations.extend(("Note", note) for note in mutation.band_notes)
     if entry.example:
         annotations.append(("Example", entry.example))
     if see_also:
@@ -136,10 +115,6 @@ def function_doc(entry: DocEntry, see_also: list[str], band: bool, owner: str = 
         (param.name, f"{overrides.get(param.name, param.description)}{_flags(param)}") for param in view.params
     )
     return FunctionDoc(f"{owner}.{view.name}({view.signature()})", summary, params, returns, tuple(annotations))
-
-
-def _published_names(text: str, names: dict[str, str]) -> str:
-    return re.sub(r"`(\w+)`", lambda match: f"`{names.get(match[1], match[1])}`", text)
 
 
 def _flags(param: Param) -> str:

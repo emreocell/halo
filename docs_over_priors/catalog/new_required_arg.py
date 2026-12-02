@@ -10,7 +10,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from docs_over_priors.catalog.mutation import ApiView, Call, Mutation, MutationFamily, refs, required_names
-from docs_over_priors.catalog.return_shape import LIST_RETURNING
 from docs_over_priors.pool import Param, PoolFunction
 
 
@@ -27,6 +26,7 @@ class Extension:
     active_values: tuple[str, ...]
     spec: Callable[[str], Callable[[Callable], Callable]]
     changelog: str
+    doc_notes: tuple[str, ...] = ()
 
 
 def _limit_spec(value: str) -> Callable[[Callable], Callable]:
@@ -62,12 +62,13 @@ EXTENSIONS = (
         spec=_reverse_spec,
         changelog="`{name}` now requires the keyword-only argument `reverse`; pass `True` for reversed output and "
         "`False` for the usual order.",
+        doc_notes=("The return description gives the order when `reverse` is False.",),
     ),
 )
 
 
 def is_eligible(function: PoolFunction) -> bool:
-    return function.name in LIST_RETURNING
+    return function.supports_list_mutations
 
 
 def mutate(function: PoolFunction, rng: random.Random) -> Mutation:
@@ -91,6 +92,7 @@ def mutate(function: PoolFunction, rng: random.Random) -> Mutation:
         naive_call=Call(function.name, refs(required_names(function))),
         details={"argument": extension.key, "value": value},
         shim_body=f"result = _original_{function.name}({call_args})\n{extension.shim_line}",
+        doc_notes=extension.doc_notes,
         param_text={extension.key: extension.description},
         spec=spec,
         task_note=task_note,

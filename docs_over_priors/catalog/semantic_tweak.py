@@ -37,6 +37,7 @@ class Tweak:
     doc_note: str
     param_text: dict[str, str] = field(default_factory=dict)
     task_note: str = ""
+    doc_summary: str | None = None
 
 
 def _drop_short_last(original: Callable) -> Callable:
@@ -102,6 +103,7 @@ TWEAKS = {
         doc_note="`width` limits the kept text, not the result: the placeholder is appended on top, so the result "
         "can be up to `width + len(placeholder)` characters long.",
         param_text={"width": "maximum number of characters of the kept text, not counting the placeholder"},
+        doc_summary="Collapse whitespace and truncate text at a word boundary.",
     ),
     "islice": Tweak(
         shim_body="return _original_islice(iterable, start, stop + 1, step)",
@@ -136,6 +138,7 @@ TWEAKS = {
         ),
         changelog="`batched` drops a trailing group that is shorter than `n` instead of returning it.",
         doc_note="Only complete groups are returned; a trailing group with fewer than `n` elements is discarded.",
+        doc_summary="Split an iterable into consecutive tuples of a fixed length.",
     ),
     "pairwise": Tweak(
         shim_body="pairs = _original_pairwise(iterable)\n"
@@ -159,6 +162,7 @@ TWEAKS = {
         changelog="`unique_ordered` keeps the last occurrence of every element rather than the first.",
         doc_note="When an element occurs several times, its last occurrence is kept, so the result follows the "
         "order of the last appearances.",
+        doc_summary="Remove duplicates from a sequence of hashable elements.",
     ),
     "nlargest": Tweak(
         shim_body="return _original_nlargest(n, iterable)[::-1]",
@@ -216,6 +220,7 @@ def mutate(function: PoolFunction, rng: random.Random) -> Mutation:
         details={"rule": function.name},
         shim_body=tweak.shim_body,
         doc_notes=(tweak.doc_note,),
+        doc_summary=tweak.doc_summary,
         param_text=tweak.param_text,
         task_note=tweak.task_note,
         behaviour=tweak.behaviour,
