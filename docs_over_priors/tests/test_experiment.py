@@ -19,7 +19,7 @@ from docs_over_priors.build.generation import generate_dataset
 from docs_over_priors.build.splits import SEED_RANGES, SEEDS_PER_RUN, split_pairs
 from docs_over_priors.catalog.prompts import SYSTEM_MESSAGE
 from docs_over_priors.data_pipeline.cli import main as data_pipeline_main
-from docs_over_priors.data_pipeline.leakage import LeakageError, check_train_items
+from docs_over_priors.data_pipeline.leakage import LeakageError, check_train_items, prompt_fingerprint
 from docs_over_priors.data_pipeline.records import read_jsonl
 from docs_over_priors.data_pipeline.reference_sft import reference_answer
 from docs_over_priors.data_pipeline.stage_inputs import scoring_rows
@@ -27,6 +27,7 @@ from docs_over_priors.eval.run_eval import EXTERNAL_EVALS
 from docs_over_priors.harness.scoring import score_response
 from docs_over_priors.modal import experiment as exp
 from docs_over_priors.modal import experiment_report as report
+from docs_over_priors.modal import replay_datasets
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 KEYS = "keys-wrapper.ps1"
@@ -328,42 +329,42 @@ class TestReplay:
         return [{"prompt": [{"role": "user", "content": str(index)}]} for index in range(count)]
 
     def test_fraction_is_the_replay_share_of_the_mixture(self):
-        mixed = exp.mix_replay(self.rows(30), [{"replay": index} for index in range(40)], 0.25, seed=1)
+        mixed = replay_datasets.mix_replay(self.rows(30), [{"replay": index} for index in range(40)], 0.25, seed=1)
         replay = [row for row in mixed if "replay" in row]
         assert len(mixed) == 40 and len(replay) == 10
 
     def test_without_a_fraction_every_replay_row_is_appended(self):
-        mixed = exp.mix_replay(self.rows(5), [{"replay": index} for index in range(3)], None, seed=1)
+        mixed = replay_datasets.mix_replay(self.rows(5), [{"replay": index} for index in range(3)], None, seed=1)
         assert len(mixed) == 8 and sum("replay" in row for row in mixed) == 3
 
     def test_mix_is_deterministic_and_shuffled(self):
         replay = [{"replay": index} for index in range(20)]
-        first, second = (exp.mix_replay(self.rows(20), replay, 0.5, seed=3) for _ in range(2))
+        first, second = (replay_datasets.mix_replay(self.rows(20), replay, 0.5, seed=3) for _ in range(2))
         assert first == second
         assert first != [*self.rows(20), *replay[:20]]
 
     def test_too_few_replay_rows_raise(self):
         with pytest.raises(exp.ExperimentError, match="needs 30 replay rows"):
-            exp.mix_replay(self.rows(30), [{"replay": 0}], 0.5, seed=1)
+            replay_datasets.mix_replay(self.rows(30), [{"replay": 0}], 0.5, seed=1)
 
     def test_rows_must_start_with_the_fixed_system_message(self, tmp_path):
         path = write_replay(tmp_path / "other.jsonl", 1, system="You are helpful.")
         with pytest.raises(exp.ExperimentError, match="fixed system message"):
-            exp.load_replay_rows([path], set())
+            replay_datasets.load_replay_rows([path], set())
 
     def test_rows_must_end_with_an_assistant_answer(self, tmp_path):
         path = tmp_path / "bad.jsonl"
         row = {"prompt": [{"role": "system", "content": SYSTEM_MESSAGE}, {"role": "user", "content": "a"}] * 2}
         path.write_text(json.dumps(row) + "\n", encoding="utf-8")
         with pytest.raises(exp.ExperimentError, match="assistant"):
-            exp.load_replay_rows([path], set())
+            replay_datasets.load_replay_rows([path], set())
 
     def test_a_row_equal_to_an_eval_prompt_is_refused(self, tmp_path):
         path = write_replay(tmp_path / "replay.jsonl", 1)
         row = read_jsonl(path)[0]
-        fingerprint = exp.prompt_fingerprint(row)
+        fingerprint = prompt_fingerprint(row)
         with pytest.raises(exp.ExperimentError, match="identical to an eval item"):
-            exp.load_replay_rows([path], {fingerprint})
+            replay_datasets.load_replay_rows([path], {fingerprint})
 
 
 class TestFullRun:
@@ -748,12 +749,11 @@ class TestCostGuard:
         assert experiment.estimate(True, True, True) == []
 
     def test_max_steps_caps_the_training_estimate(self, tmp_path):
-        capped, _ = make_experiment(parse(tmp_path, methods=("grpo",)), FakeRunner())
-        full = replace(parse(tmp_path, methods=("grpo",)), max_steps=0, items_per_level=500)
-        uncapped, _ = make_experiment(full, FakeRunner())
-        assert (
-            capped.estimate(False, True, False)[0].gpu_seconds < uncapped.estimate(False, True, False)[0].gpu_seconds
-        )
+        settings = parse(tmp_path, "--items-per-level", "500", methods=("grpo",))
+        capped, _ = make_experiment(settings, FakeRunner())
+        uncapped, _ = make_experiment(replace(settings, max_steps=0), FakeRunner())
+        assert capped.estimate(False, True, False) == [exp.CostLine("train-grpo", 316.0)]
+        assert uncapped.estimate(False, True, False) == [exp.CostLine("train-grpo", 2300.0)]
 
 
 class TestCuaSamples:

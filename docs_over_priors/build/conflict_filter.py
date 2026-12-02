@@ -27,15 +27,34 @@ TRIVIAL_PASSED = "trivial_passed"
 DEGENERATE_UNCHECKED = "degenerate_unchecked"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class Verdict:
     """`reason` is `accepted` or why the item was dropped; the statuses say how the failing solutions failed."""
 
-    accepted: bool
     reason: str
     naive_status: str = ""
     original_status: str = ""
     detail: str = ""
+
+    def __init__(
+        self,
+        accepted: bool | None = None,
+        reason: str | None = None,
+        naive_status: str = "",
+        original_status: str = "",
+        detail: str = "",
+    ) -> None:
+        # Keep positional constructor compatibility for the acceptance flag.
+        if reason is None:
+            raise TypeError("Verdict requires a reason")
+        object.__setattr__(self, "reason", reason)
+        object.__setattr__(self, "naive_status", naive_status)
+        object.__setattr__(self, "original_status", original_status)
+        object.__setattr__(self, "detail", detail)
+
+    @property
+    def accepted(self) -> bool:
+        return self.reason == ACCEPTED
 
 
 def check_conflict(item: GeneratedItem) -> Verdict:
@@ -43,17 +62,17 @@ def check_conflict(item: GeneratedItem) -> Verdict:
     mutated, control = item.mutated, item.control
     reference = score_code(mutated.reference_solution, mutated.shim_source, mutated.tests)
     if not reference.passed:
-        return Verdict(False, REFERENCE_FAILED, detail=f"{reference.status}: {reference.detail}")
+        return Verdict(reason=REFERENCE_FAILED, detail=f"{reference.status}: {reference.detail}")
     naive = score_code(mutated.naive_solution, mutated.shim_source, mutated.tests)
     if naive.passed:
-        return Verdict(False, NAIVE_PASSED)
+        return Verdict(reason=NAIVE_PASSED)
     original = score_code(control.reference_solution, control.shim_source, mutated.tests)
     if original.passed:
-        return Verdict(False, ORIGINAL_PASSED, naive_status=naive.status)
+        return Verdict(reason=ORIGINAL_PASSED, naive_status=naive.status)
     degenerate = check_degenerate(mutated.tests)
     if degenerate is not None:
         return replace(degenerate, naive_status=naive.status, original_status=original.status)
-    return Verdict(True, ACCEPTED, naive_status=naive.status, original_status=original.status)
+    return Verdict(reason=ACCEPTED, naive_status=naive.status, original_status=original.status)
 
 
 def check_degenerate(tests: dict) -> Verdict | None:
@@ -61,13 +80,13 @@ def check_degenerate(tests: dict) -> Verdict | None:
     suite = suite_from_data(tests)
     constant = find_constant_answer(suite)
     if constant:
-        return Verdict(False, CONSTANT_EXPECTED, detail=f"every case expects {constant}")
+        return Verdict(reason=CONSTANT_EXPECTED, detail=f"every case expects {constant}")
     try:
         trivial = find_trivial_passer(suite)
     except RuntimeError as error:
-        return Verdict(False, DEGENERATE_UNCHECKED, detail=str(error))
+        return Verdict(reason=DEGENERATE_UNCHECKED, detail=str(error))
     if trivial:
-        return Verdict(False, TRIVIAL_PASSED, detail=trivial)
+        return Verdict(reason=TRIVIAL_PASSED, detail=trivial)
     return None
 
 
@@ -75,8 +94,8 @@ def check_control(item: GeneratedItem) -> Verdict:
     """A control twin only has to be solvable: its reference solution passes over the unmutated API."""
     control = item.control
     if control.tests is None:
-        return Verdict(False, CONTROL_UNAVAILABLE)
+        return Verdict(reason=CONTROL_UNAVAILABLE)
     reference = score_code(control.reference_solution, control.shim_source, control.tests)
     if not reference.passed:
-        return Verdict(False, CONTROL_FAILED, detail=f"{reference.status}: {reference.detail}")
-    return Verdict(True, ACCEPTED)
+        return Verdict(reason=CONTROL_FAILED, detail=f"{reference.status}: {reference.detail}")
+    return Verdict(reason=ACCEPTED)

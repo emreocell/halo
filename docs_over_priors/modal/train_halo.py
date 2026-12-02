@@ -7,12 +7,13 @@ import re
 import shutil
 import subprocess
 import sys
-import threading
 import time
 from functools import partial
 from pathlib import Path, PurePosixPath
 
 import modal
+
+from docs_over_priors.modal.gpu_memory import measure_gpu_memory
 
 HALO_IMAGE = "public.ecr.aws/whitecircle/halo:hopper-1.3.0"
 VOLUME_MOUNT = "/mnt/halo"
@@ -43,6 +44,7 @@ image = (
         }
     )
     .add_local_dir(str(Path(__file__).resolve().parents[1] / "configs"), remote_path=CONFIG_ROOT)
+    .add_local_python_source("docs_over_priors.modal.inline_config", "docs_over_priors.modal.gpu_memory")
 )
 
 with image.imports():
@@ -50,6 +52,7 @@ with image.imports():
     import yaml
     from transformers import AutoTokenizer
 
+    from docs_over_priors.modal.inline_config import build_inline_config
     from halo.configs.parser import HaloArgumentParser
     from halo.data.chat_render import render_chat_template, tokenize_rendered
     from halo.data.pipeline.prompt_completion import render_prompt_completions, tokenize_prompt_completions
@@ -61,25 +64,6 @@ volume = modal.Volume.from_name("halo-dop-smoke", create_if_missing=True, versio
 # modal volume put halo-dop-smoke ./reference_sft.jsonl data/reference_sft.jsonl
 # modal run docs_over_priors/modal/train_halo.py --stage train --config-name sft_reference \
 #   --dataset-path data/reference_sft.jsonl --output-name reference-v1 --max-steps 20 --timeout 2400
-
-
-def config_entries(values: dict) -> tuple:
-    entries = []
-    for key, value in values.items():
-        if isinstance(value, dict):
-            value = wh.ConfigTable(entries=config_entries(value))
-        entries.append(wh.ConfigEntry(key=key, value=value))
-    return tuple(entries)
-
-
-def inline_config(values: dict):
-    reserved = ("model_name_or_path", "output_dir", "dataset")
-    return wh.InlineConfig(
-        model_name_or_path=values["model_name_or_path"],
-        output_dir=Path(values["output_dir"]),
-        dataset=tuple(values["dataset"]),
-        extra=config_entries({key: value for key, value in values.items() if key not in reserved}),
-    )
 
 
 def resolve_volume_path(value: str) -> Path:
@@ -148,6 +132,48 @@ def validate_messages(messages: list, role: str | None = None) -> None:
         raise ValueError(f"conversation must start with an explicit {role} message")
 
 
+def count_sft_tokens(row: dict, tokenizer, render, values: dict, line_number: int) -> tuple[int, int, int]:
+    prompt = row["prompt"]
+    if prompt[-1]["role"] != "assistant":
+        raise ValueError(f"row {line_number}: SFT prompt must include its assistant answer")
+    sequence_tokens = len(tokenize_rendered(tokenizer, render(prompt))["input_ids"])
+    prompt_tokens = len(tokenize_rendered(tokenizer, render(prompt[:-1]), for_generation=True)["input_ids"])
+    if sequence_tokens > values["max_length"]:
+        raise ValueError(f"row {line_number}: {sequence_tokens} tokens exceed max_length")
+    return prompt_tokens, sequence_tokens - prompt_tokens, sequence_tokens
+
+
+def count_grpo_tokens(row: dict, tokenizer, render, values: dict, line_number: int) -> tuple[int, int, int]:
+    completions, rewards = row["completions"], row["rewards"]
+    if not isinstance(completions, list) or not isinstance(rewards, list) or len(completions) != len(rewards):
+        raise ValueError(f"row {line_number}: completions/rewards must be aligned lists")
+    if any(type(reward) not in (int, float) or reward not in (0, 1) for reward in rewards):
+        raise ValueError(f"row {line_number}: pipeline rewards must be binary numbers")
+    if set(rewards) != {0, 1}:
+        raise ValueError(f"row {line_number}: GRPO needs both passing and failing completions")
+    for completion in completions:
+        validate_messages(completion, "assistant")
+    prompt_text, texts = render_prompt_completions(
+        render, row["prompt"], [("completions", completion) for completion in completions]
+    )
+    prompt_ids, answers = tokenize_prompt_completions(
+        prompt_text,
+        texts,
+        tokenizer,
+        max_prompt_length=None,
+        max_completion_length=None,
+        truncation_mode="keep_end",
+        joint_boundary=False,
+        eos_token_ids=resolve_eos_token_ids(tokenizer),
+    )
+    prompt_tokens, completion_tokens = len(prompt_ids), max(map(len, answers))
+    if prompt_tokens > values["max_prompt_length"] or completion_tokens > values["max_completion_length"]:
+        raise ValueError(
+            f"row {line_number}: {prompt_tokens} prompt/{completion_tokens} completion tokens exceed caps"
+        )
+    return prompt_tokens, completion_tokens, prompt_tokens + completion_tokens
+
+
 def check_dataset(config_name: str, values: dict) -> dict:
     """Reject schema drift and truncation using Halo's rendering/tokenization before allocating a GPU."""
     path = resolve_volume_path(values["dataset"][0])
@@ -156,6 +182,7 @@ def check_dataset(config_name: str, values: dict) -> dict:
     tokenizer = AutoTokenizer.from_pretrained(values["model_name_or_path"], token=False)
     render = partial(render_chat_template, tokenizer)
     peaks = {"rows": 0, "max_prompt_tokens": 0, "max_completion_tokens": 0, "max_sequence_tokens": 0}
+    count_tokens = count_grpo_tokens if config_name == "grpo_offline" else count_sft_tokens
     system_message = None
     with path.open(encoding="utf-8") as handle:
         for line_number, line in enumerate(handle, 1):
@@ -168,49 +195,9 @@ def check_dataset(config_name: str, values: dict) -> dict:
                 system_message = prompt[0]["content"]
             if prompt[0]["content"] != system_message:
                 raise ValueError(f"row {line_number}: system message must be fixed across the dataset")
-            if config_name == "grpo_offline":
-                completions, rewards = row["completions"], row["rewards"]
-                if (
-                    not isinstance(completions, list)
-                    or not isinstance(rewards, list)
-                    or len(completions) != len(rewards)
-                ):
-                    raise ValueError(f"row {line_number}: completions/rewards must be aligned lists")
-                if any(type(reward) not in (int, float) or reward not in (0, 1) for reward in rewards):
-                    raise ValueError(f"row {line_number}: pipeline rewards must be binary numbers")
-                if set(rewards) != {0, 1}:
-                    raise ValueError(f"row {line_number}: GRPO needs both passing and failing completions")
-                for completion in completions:
-                    validate_messages(completion, "assistant")
-                prompt_text, texts = render_prompt_completions(
-                    render, prompt, [("completions", completion) for completion in completions]
-                )
-                prompt_ids, answers = tokenize_prompt_completions(
-                    prompt_text,
-                    texts,
-                    tokenizer,
-                    max_prompt_length=None,
-                    max_completion_length=None,
-                    truncation_mode="keep_end",
-                    joint_boundary=False,
-                    eos_token_ids=resolve_eos_token_ids(tokenizer),
-                )
-                prompt_tokens, completion_tokens = len(prompt_ids), max(map(len, answers))
-                sequence_tokens = prompt_tokens + completion_tokens
-                if prompt_tokens > values["max_prompt_length"] or completion_tokens > values["max_completion_length"]:
-                    raise ValueError(
-                        f"row {line_number}: {prompt_tokens} prompt/{completion_tokens} completion tokens exceed caps"
-                    )
-            else:
-                if prompt[-1]["role"] != "assistant":
-                    raise ValueError(f"row {line_number}: SFT prompt must include its assistant answer")
-                sequence_tokens = len(tokenize_rendered(tokenizer, render(prompt))["input_ids"])
-                prompt_tokens = len(
-                    tokenize_rendered(tokenizer, render(prompt[:-1]), for_generation=True)["input_ids"]
-                )
-                completion_tokens = sequence_tokens - prompt_tokens
-                if sequence_tokens > values["max_length"]:
-                    raise ValueError(f"row {line_number}: {sequence_tokens} tokens exceed max_length")
+            prompt_tokens, completion_tokens, sequence_tokens = count_tokens(
+                row, tokenizer, render, values, line_number
+            )
             peaks["rows"] += 1
             peaks["max_prompt_tokens"] = max(peaks["max_prompt_tokens"], prompt_tokens)
             peaks["max_completion_tokens"] = max(peaks["max_completion_tokens"], completion_tokens)
@@ -231,23 +218,6 @@ def check_configs(config_name: str, dataset_path: str, output_name: str, max_ste
         result["dataset"] = check_dataset(config_name, values)
         volume.commit()
     return result
-
-
-def sample_gpu_memory(stop: threading.Event, peaks: list[int], errors: list[str]) -> None:
-    while not stop.is_set():
-        try:
-            result = subprocess.run(
-                ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
-                capture_output=True,
-                text=True,
-                check=True,
-                timeout=15,
-            )
-            peaks.append(max(int(value) for value in result.stdout.split()))
-        except (OSError, subprocess.SubprocessError, ValueError) as error:
-            errors.append(f"{type(error).__name__}: {error}")
-            return
-        stop.wait(GPU_POLL_SECONDS)
 
 
 def summarize_log(output_dir: Path) -> list[str]:
@@ -274,21 +244,20 @@ def train(config_name: str, dataset_path: str, output_name: str, max_steps: int 
         )
     subprocess.run(["nvidia-smi"], check=True, capture_output=True, text=True)
     os.chdir("/workspace")
-    cfg = inline_config(values)
+    cfg = build_inline_config(values)
     peaks: list[int] = []
     errors: list[str] = []
-    stop = threading.Event()
-    sampler = threading.Thread(target=sample_gpu_memory, args=(stop, peaks, errors), daemon=True)
-    sampler.start()
     started = time.monotonic()
     result = None
     try:
-        result = (
-            wh.grpo(cfg, mode=wh.GrpoMode.OFFLINE, nproc=1) if config_name == "grpo_offline" else wh.sft(cfg, nproc=1)
-        )
+        with measure_gpu_memory(GPU_POLL_SECONDS, check=True) as (peaks, errors):
+            started = time.monotonic()
+            result = (
+                wh.grpo(cfg, mode=wh.GrpoMode.OFFLINE, nproc=1)
+                if config_name == "grpo_offline"
+                else wh.sft(cfg, nproc=1)
+            )
     finally:
-        stop.set()
-        sampler.join(timeout=20)
         summary = {
             "returncode": result.returncode if result is not None else None,
             "wall_seconds": round(time.monotonic() - started, 1),
@@ -305,7 +274,7 @@ def train(config_name: str, dataset_path: str, output_name: str, max_steps: int 
     return summary
 
 
-def find_latest_adapter(output_dir: Path) -> Path:
+def require_latest_adapter(output_dir: Path) -> Path:
     candidates = []
     for path in output_dir.glob("checkpoint-*"):
         match = re.fullmatch(r"checkpoint-(\d+)", path.name)
@@ -327,7 +296,7 @@ def merge(output_name: str) -> dict:
     summary_path = output_dir / "training_summary.json"
     if not summary_path.is_file() or json.loads(summary_path.read_text(encoding="utf-8"))["returncode"] != 0:
         raise RuntimeError("merge requires a completed successful train stage; inspect training_summary.json")
-    adapter_dir = find_latest_adapter(output_dir)
+    adapter_dir = require_latest_adapter(output_dir)
     step = json.loads((adapter_dir / "trainer_state.json").read_text(encoding="utf-8"))["global_step"]
     merged_dir = VOLUME_ROOT / "merged" / output_name
     if merged_dir.exists() and any(merged_dir.iterdir()):

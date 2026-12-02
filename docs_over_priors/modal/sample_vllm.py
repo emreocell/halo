@@ -14,14 +14,14 @@ Input rows: {"id": str, "prompt": [{"role", "content"}, ...]}. Output rows: {"id
 """
 
 import json
-import subprocess
 import sys
-import threading
 import time
 from collections import Counter
 from pathlib import Path
 
 import modal
+
+from docs_over_priors.modal.gpu_memory import measure_gpu_memory
 
 VLLM_IMAGE = "public.ecr.aws/whitecircle/halo:vllm-0.32.0"
 MODEL_ID = "mistralai/Ministral-3-8B-Instruct-2512-BF16"
@@ -55,6 +55,7 @@ image = (
         "python3 -c 'import grpclib, synchronicity, cbor2, aiohttp'",
     )
     .env({"HF_HOME": "/mnt/halo/hf", "VLLM_CACHE_ROOT": "/mnt/halo/vllm_cache"})
+    .add_local_python_source("docs_over_priors.modal.gpu_memory")
 )
 
 with image.imports():
@@ -102,19 +103,6 @@ def check_system_rendering(rendered: str, system_text: str) -> dict:
         "contains_explicit_system_text": system_text in rendered,
         "default_prompt_markers_found": [m for m in UNWANTED_DEFAULT_PROMPT_MARKERS if m in rendered],
     }
-
-
-def sample_gpu_memory(stop: threading.Event, peaks: list[int], errors: list[str]) -> None:
-    query = ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"]
-    while not stop.is_set():
-        try:
-            out = subprocess.run(query, capture_output=True, text=True, check=False, timeout=15).stdout.split()
-            if out:
-                peaks.append(max(int(value) for value in out))
-        except (OSError, subprocess.SubprocessError, ValueError) as error:
-            errors.append(f"{type(error).__name__}: {error}")
-            return
-        stop.wait(GPU_POLL_SECONDS)
 
 
 @app.function(image=image, volumes={VOLUME_MOUNT: volume}, cpu=4, memory=16384, timeout=900)
@@ -175,44 +163,37 @@ def sample(
     rows = read_prompts(INPUT_DIR / input_name, num_prompts)
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-    peaks: list[int] = []
-    errors: list[str] = []
-    stop = threading.Event()
-    sampler = threading.Thread(target=sample_gpu_memory, args=(stop, peaks, errors), daemon=True)
-    sampler.start()
+    with measure_gpu_memory(GPU_POLL_SECONDS) as (peaks, errors):
+        started = time.monotonic()
+        llm = LLM(**engine_kwargs(max_model_len, seed))
+        init_seconds = time.monotonic() - started
 
-    started = time.monotonic()
-    llm = LLM(**engine_kwargs(max_model_len, seed))
-    init_seconds = time.monotonic() - started
+        params = SamplingParams(n=num_samples, temperature=temperature, top_p=1.0, max_tokens=max_tokens, seed=seed)
+        finish_reasons: Counter = Counter()
+        prompt_tokens = completion_tokens = 0
+        first_prompt_check: dict = {}
+        started = time.monotonic()
+        with (OUTPUT_DIR / output_name).open("w", encoding="utf-8") as sink:
+            for start in range(0, len(rows), chunk_size):
+                chunk = rows[start : start + chunk_size]
+                outputs = llm.chat([row["prompt"] for row in chunk], params, use_tqdm=False)
+                if not first_prompt_check:
+                    head = chunk[0]["prompt"]
+                    expected = encode_prompt(head)
+                    first_prompt_check = {
+                        **check_system_rendering(expected.text, head[0]["content"]),
+                        "engine_prompt_tokens": len(outputs[0].prompt_token_ids),
+                        "mistral_common_prompt_tokens": len(expected.tokens),
+                        "engine_matches_mistral_common": list(outputs[0].prompt_token_ids) == list(expected.tokens),
+                    }
+                for row, output in zip(chunk, outputs, strict=True):
+                    prompt_tokens += len(output.prompt_token_ids)
+                    for completion in output.outputs:
+                        completion_tokens += len(completion.token_ids)
+                        finish_reasons[completion.finish_reason] += 1
+                    sink.write(json.dumps({"id": row["id"], "completions": [c.text for c in output.outputs]}) + "\n")
+        generate_seconds = time.monotonic() - started
 
-    params = SamplingParams(n=num_samples, temperature=temperature, top_p=1.0, max_tokens=max_tokens, seed=seed)
-    finish_reasons: Counter = Counter()
-    prompt_tokens = completion_tokens = 0
-    first_prompt_check: dict = {}
-    started = time.monotonic()
-    with (OUTPUT_DIR / output_name).open("w", encoding="utf-8") as sink:
-        for start in range(0, len(rows), chunk_size):
-            chunk = rows[start : start + chunk_size]
-            outputs = llm.chat([row["prompt"] for row in chunk], params, use_tqdm=False)
-            if not first_prompt_check:
-                head = chunk[0]["prompt"]
-                expected = encode_prompt(head)
-                first_prompt_check = {
-                    **check_system_rendering(expected.text, head[0]["content"]),
-                    "engine_prompt_tokens": len(outputs[0].prompt_token_ids),
-                    "mistral_common_prompt_tokens": len(expected.tokens),
-                    "engine_matches_mistral_common": list(outputs[0].prompt_token_ids) == list(expected.tokens),
-                }
-            for row, output in zip(chunk, outputs, strict=True):
-                prompt_tokens += len(output.prompt_token_ids)
-                for completion in output.outputs:
-                    completion_tokens += len(completion.token_ids)
-                    finish_reasons[completion.finish_reason] += 1
-                sink.write(json.dumps({"id": row["id"], "completions": [c.text for c in output.outputs]}) + "\n")
-    generate_seconds = time.monotonic() - started
-
-    stop.set()
-    sampler.join()
     report = {
         "prompts": len(rows),
         "samples_per_prompt": num_samples,

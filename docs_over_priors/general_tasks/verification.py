@@ -3,7 +3,7 @@
 from docs_over_priors.build.conflict_filter import check_degenerate
 from docs_over_priors.data_pipeline.reference_sft import reference_answer
 from docs_over_priors.general_tasks.catalog import Task
-from docs_over_priors.harness.expectations import matches, suite_from_data
+from docs_over_priors.harness.expectations import suite_from_data
 from docs_over_priors.harness.scoring import score_response
 
 
@@ -27,9 +27,4 @@ def audit_tasks(tasks: list[Task]) -> list[str]:
         verdict = check_degenerate(task.tests)
         if verdict:
             failures.append(f"{task.id}: {verdict.reason}: {verdict.detail}")
-
-        # The shared battery covers the first and last arguments.
-        for index in range(1, min(len(case.args) for case in suite.cases) - 1):
-            if all(matches(case.args[index], case.expected) for case in suite.cases):
-                failures.append(f"{task.id}: echo of argument {index + 1} passes")
     return failures

@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from itertools import repeat
 
-from docs_over_priors.build.conflict_filter import ACCEPTED, GENERATION_FAILED, Verdict, check_conflict, check_control
+from docs_over_priors.build.conflict_filter import GENERATION_FAILED, Verdict, check_conflict, check_control
 from docs_over_priors.build.splits import (
     FAMILY_ORDER,
     SEEDS_PER_FAMILY,
@@ -85,7 +85,7 @@ def run_attempt(
     try:
         item = generate_item(FAMILIES[family_name], function, seed, difficulty, split_pairs(split), chosen)
     except ValueError as error:
-        verdict = Verdict(False, GENERATION_FAILED, detail=str(error))
+        verdict = Verdict(reason=GENERATION_FAILED, detail=str(error))
         return Attempt(seed, function.name, function.library, verdict, presentation=chosen)
     verdict = check_conflict(item)
     control_verdict = check_control(item) if controls and verdict.accepted else None
@@ -114,7 +114,13 @@ def build_row(family_name: str, split: str, attempt: Attempt, difficulty: int) -
 
 
 def build_control_row(row: dict, twin: ItemParts) -> dict:
-    return {**row, "id": f"{row['id']}-control", "control": True, **_fields(twin), "meta": {**twin.meta, "twin_of": row["id"]}}
+    return {
+        **row,
+        "id": f"{row['id']}-control",
+        "control": True,
+        **_fields(twin),
+        "meta": {**twin.meta, "twin_of": row["id"]},
+    }
 
 
 def _fields(parts: ItemParts) -> dict:
@@ -178,7 +184,7 @@ def generate_dataset(
                         break
                     family_stats.attempts += 1
                     family_stats.library_attempts[attempt.library] += 1
-                    if attempt.verdict.reason != ACCEPTED:
+                    if not attempt.verdict.accepted:
                         family_stats.rejections[attempt.verdict.reason] += 1
                         continue
                     family_stats.accepted += 1

@@ -11,11 +11,8 @@ The results folder (outside the repository) holds the items, datasets, logs, mar
 """
 
 import argparse
-import hashlib
 import json
 import os
-import random
-import re
 import shutil
 import subprocess
 import sys
@@ -24,7 +21,7 @@ import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 
 from docs_over_priors.build.cli import write_jsonl
@@ -32,13 +29,26 @@ from docs_over_priors.build.generation import PRESENTATION_CHOICES
 from docs_over_priors.build.splits import SEED_RANGES, SEEDS_PER_RUN
 from docs_over_priors.catalog import LEVELS
 from docs_over_priors.catalog.in_place import MODULE
-from docs_over_priors.catalog.prompts import SYSTEM_MESSAGE
 from docs_over_priors.data_pipeline.cli import OFFLINE_GRPO_FILE, REFERENCE_SFT_FILE, REJECTION_SFT_FILE, REPORT_FILE
-from docs_over_priors.data_pipeline.leakage import check_train_items, prompt_fingerprint
-from docs_over_priors.data_pipeline.records import load_items, read_jsonl
+from docs_over_priors.data_pipeline.leakage import check_train_items
+from docs_over_priors.data_pipeline.records import load_items
 from docs_over_priors.data_pipeline.reference_sft import build_reference_rows
+from docs_over_priors.eval.code_update_arena import DEFAULT_ITEMS as DEFAULT_CUA_ITEMS
+from docs_over_priors.eval.settings import DEFAULT_ITEMS, DEFAULT_SEEDS
+from docs_over_priors.modal.experiment_errors import ExperimentError, StepFailed
+from docs_over_priors.modal.experiment_workspace import (
+    REPO_ROOT,
+    Workspace,
+    file_digest,
+    validate_extra_sft,
+    validate_name,
+    validate_results_dir,
+)
+from docs_over_priors.modal.replay_datasets import (
+    SUPERVISED_DATASETS,
+    finalize_datasets,
+)
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
 HACKATHON_ROOT = Path.home() / "Desktop" / "emre" / "hackathon"
 DEFAULT_RESULTS_ROOT = HACKATHON_ROOT / "_results"
 DEFAULT_KEYS_SCRIPT = HACKATHON_ROOT / "_keys" / "halo-keys.ps1"
@@ -48,25 +58,8 @@ TRAINING_VOLUME = "halo-dop-smoke"
 VOLUME_MOUNT = "/mnt/halo"
 EXTERNAL_EVAL = "code_update_arena"
 NATURAL_EVAL = "natural"
-MAX_NAME_LENGTH = 40
-NAME_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
-MAX_EXTRA_SFT_BYTES = 200 * 1024 * 1024
-FORBIDDEN_DIRECTORY = "_keys"
 STAGES = ("all", "data", "train", "eval")
-MESSAGE_ROLES = ("system", "user", "assistant")
-PIPELINE_REPORT = "dataset_report.json"
-# Results folders written before these options existed hold no value for them; they were module runs without
-# the natural slice.
-MANIFEST_DEFAULTS = {
-    "train_presentation": MODULE,
-    "eval_presentation": MODULE,
-    "external_natural": False,
-    "cua_samples": 1,
-}
-
-# Rough Modal prices and timings for the cost guard, fitted to the pilot runs (reference SFT 400 rows in 160 s, RFT
-# 512 rows in 220 s, offline GRPO 225 rows in 868 s, a three-seed eval with 150 CodeUpdateArena items in 606 s). The
-# estimates lean high; CPU containers (scoring, merge) cost cents and are left out.
+# The cost guard estimates GPU spend; CPU stages contribute little to the total.
 H100_USD_PER_HOUR = 3.95
 CONFIRM_ABOVE_USD = 10.0
 SAMPLING_FIXED_SECONDS = 150.0
@@ -80,19 +73,10 @@ EVAL_SECONDS_PER_CUA_ITEM = 2.2
 EVAL_SECONDS_NATURAL = 60.0
 ROWS_PER_PROMPT_ESTIMATE = {"ref": 1.0, "rft": 1.3, "grpo": 0.56}
 ROWS_PER_OPTIMIZER_STEP = 16
-# Modal refuses a burst of app creations; three methods launching together lost one to it.
 RATE_LIMIT_MESSAGE = "App create rate limit exceeded"
 APP_LAUNCH_GAP_SECONDS = 10.0
 RATE_LIMIT_RETRIES = 4
 RATE_LIMIT_BACKOFF_SECONDS = 30.0
-
-
-class ExperimentError(ValueError):
-    """The request is invalid, inconsistent with the results folder, or refused by the cost guard."""
-
-
-class StepFailed(RuntimeError):
-    """A stage did not produce what it promised."""
 
 
 @dataclass(frozen=True)
@@ -111,8 +95,6 @@ METHODS = {
     "rft": Method("sft_rft", REJECTION_SFT_FILE, True),
     "grpo": Method("grpo_offline", OFFLINE_GRPO_FILE, True, "grpo"),
 }
-SUPERVISED_DATASETS = (REFERENCE_SFT_FILE, REJECTION_SFT_FILE)
-
 Runner = Callable[[Sequence[str], Path], int]
 
 
@@ -194,49 +176,6 @@ class Settings:
         }
 
 
-def file_digest(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
-def contains_forbidden_directory(path: Path) -> bool:
-    return FORBIDDEN_DIRECTORY in path.resolve().parts
-
-
-def validate_name(name: str) -> str:
-    if len(name) > MAX_NAME_LENGTH or not NAME_PATTERN.fullmatch(name):
-        raise ExperimentError(
-            f"--name must be lowercase letters, digits and single dashes, at most {MAX_NAME_LENGTH} characters"
-        )
-    return name
-
-
-def validate_results_dir(root: Path, name: str) -> Path:
-    directory = (root / name).resolve()
-    if directory.is_relative_to(REPO_ROOT):
-        raise ExperimentError("the results folder must lie outside the repository")
-    if contains_forbidden_directory(directory):
-        raise ExperimentError(f"the results folder must not lie inside a {FORBIDDEN_DIRECTORY} folder")
-    return directory
-
-
-def validate_extra_sft(paths: Sequence[Path]) -> tuple[Path, ...]:
-    resolved = []
-    for path in paths:
-        path = path.resolve()
-        if contains_forbidden_directory(path):
-            raise ExperimentError(f"--extra-sft {path.name}: files inside a {FORBIDDEN_DIRECTORY} folder are refused")
-        if path.suffix != ".jsonl" or not path.is_file():
-            raise ExperimentError(f"--extra-sft {path.name}: must be an existing .jsonl file")
-        if path.stat().st_size > MAX_EXTRA_SFT_BYTES:
-            raise ExperimentError(f"--extra-sft {path.name}: larger than {MAX_EXTRA_SFT_BYTES >> 20} MiB")
-        resolved.append(path)
-    return tuple(resolved)
-
-
 def settings_from_args(args: argparse.Namespace) -> Settings:
     """Check every argument and return the frozen settings; raises `ExperimentError` on the first problem."""
     max_seed_base = SEED_RANGES["train"].stop // SEEDS_PER_RUN
@@ -296,51 +235,6 @@ def settings_from_args(args: argparse.Namespace) -> Settings:
     )
 
 
-def validate_replay_row(row: dict, source: str) -> None:
-    """A replay row is a chat in the pipeline's SFT format: the fixed system message, turns, an assistant answer."""
-    messages = row.get("prompt") if isinstance(row, dict) else None
-    if not isinstance(messages, list) or len(messages) < 3:
-        raise ExperimentError(f"{source}: a row needs a `prompt` list of at least system, user and assistant messages")
-    for message in messages:
-        text = message.get("content") if isinstance(message, dict) else None
-        if not isinstance(text, str) or not text.strip() or message.get("role") not in MESSAGE_ROLES:
-            raise ExperimentError(f"{source}: every message needs a supported role and non-empty text content")
-    if messages[0]["role"] != "system" or messages[0]["content"] != SYSTEM_MESSAGE:
-        raise ExperimentError(f"{source}: the first message must be the fixed system message the training data uses")
-    if messages[-1]["role"] != "assistant":
-        raise ExperimentError(f"{source}: the last message must be the assistant's answer")
-
-
-def load_replay_rows(paths: Sequence[Path], eval_prompts: set[str]) -> list[dict]:
-    """Read and check the replay files; a row whose user text equals an eval item's is refused as leakage."""
-    rows = []
-    for path in paths:
-        for number, row in enumerate(read_jsonl(path), 1):
-            source = f"{path.name} row {number}"
-            validate_replay_row(row, source)
-            if prompt_fingerprint(row) in eval_prompts:
-                raise ExperimentError(f"{source}: its user prompt is identical to an eval item's")
-            rows.append({"prompt": row["prompt"]})
-    return rows
-
-
-def mix_replay(task_rows: list[dict], replay_rows: list[dict], fraction: float | None, seed: int) -> list[dict]:
-    """Task rows plus replay rows, shuffled; `fraction` is the share of replay rows in the result (all of them if None)."""
-    if fraction is None:
-        chosen = list(replay_rows)
-    else:
-        wanted = round(len(task_rows) * fraction / (1 - fraction))
-        if wanted > len(replay_rows):
-            raise ExperimentError(
-                f"--replay-fraction {fraction} needs {wanted} replay rows for {len(task_rows)} task rows, "
-                f"but the --extra-sft files hold {len(replay_rows)}"
-            )
-        chosen = random.Random(seed).sample(replay_rows, wanted)
-    mixed = [*task_rows, *chosen]
-    random.Random(seed).shuffle(mixed)
-    return mixed
-
-
 def count_lines(path: Path) -> int:
     with path.open(encoding="utf-8") as handle:
         return sum(1 for line in handle if line.strip())
@@ -362,55 +256,6 @@ def format_estimate(lines: Sequence[CostLine]) -> str:
     return "\n".join(
         ["estimated cost (H100 at list price, rough):", *rows, f"  {'total':<14}{'':>20}  ~{total:>5.2f} USD"]
     )
-
-
-class Workspace:
-    """The results folder: logs, markers and the manifest that keeps a re-run consistent."""
-
-    def __init__(self, directory: Path):
-        self.directory = directory
-
-    def path(self, *parts: str) -> Path:
-        return self.directory.joinpath(*parts)
-
-    def log_path(self, name: str) -> Path:
-        return self.path("logs", f"{name}.log")
-
-    def _marker(self, step: str) -> Path:
-        return self.path("markers", f"{step}.json")
-
-    def bind(self, manifest: dict) -> None:
-        """Create the folder with its manifest, or refuse when an existing manifest differs."""
-        file = self.path("experiment.json")
-        if file.is_file():
-            saved = json.loads(file.read_text(encoding="utf-8"))["manifest"]
-            changed = sorted(key for key in manifest if saved.get(key, MANIFEST_DEFAULTS.get(key)) != manifest[key])
-            if changed:
-                raise ExperimentError(
-                    f"{self.directory.name} was started with different {', '.join(changed)}; "
-                    "use a new --name or repeat the original arguments"
-                )
-            return
-        self.directory.mkdir(parents=True, exist_ok=True)
-        payload = {"created": datetime.now(UTC).isoformat(), "manifest": manifest}
-        file.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-
-    def is_done(self, step: str, token: str = "") -> bool:
-        marker = self._marker(step)
-        return marker.is_file() and json.loads(marker.read_text(encoding="utf-8")).get("token", "") == token
-
-    def clear_marker(self, step: str) -> None:
-        self._marker(step).unlink(missing_ok=True)
-
-    def mark_done(self, step: str, seconds: float, token: str = "") -> None:
-        marker = self._marker(step)
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"finished": datetime.now(UTC).isoformat(), "seconds": round(seconds, 1), "token": token}
-        marker.write_text(json.dumps(payload) + "\n", encoding="utf-8")
-
-    def timings(self) -> dict[str, float]:
-        markers = sorted(self.path("markers").glob("*.json")) if self.path("markers").is_dir() else []
-        return {file.stem: json.loads(file.read_text(encoding="utf-8"))["seconds"] for file in markers}
 
 
 def run_subprocess(argv: Sequence[str], log_path: Path) -> int:
@@ -671,7 +516,19 @@ class Experiment:
                 [pipeline / REFERENCE_SFT_FILE],
                 lambda: self._write_reference_only(item_files, eval_files),
             )
-        self.step("finalize", self._final_files(), lambda: self._finalize_datasets(eval_files))
+        self.step(
+            "finalize",
+            self._final_files(),
+            lambda: finalize_datasets(
+                pipeline,
+                workspace.path("datasets"),
+                self._dataset_files(),
+                eval_files=eval_files,
+                extra_sft=settings.extra_sft,
+                fraction=settings.replay_fraction,
+                seed=settings.seed_base,
+            ),
+        )
         self.step("upload", [], self._upload_datasets, token=self._upload_token())
 
     def _generate_items(self) -> list[Path]:
@@ -810,30 +667,6 @@ class Experiment:
     def _final_files(self) -> list[Path]:
         return [self.workspace.path("datasets", name) for name in self._dataset_files()]
 
-    def _finalize_datasets(self, eval_files: list[Path]) -> None:
-        """Copy each method's dataset to `datasets/`, mixing the replay rows into the supervised ones."""
-        settings, workspace = self.settings, self.workspace
-        replay_rows = []
-        if settings.extra_sft:
-            eval_prompts = {prompt_fingerprint(item) for item in load_items(eval_files)}
-            replay_rows = load_replay_rows(settings.extra_sft, eval_prompts)
-        counts = {}
-        for name in self._dataset_files():
-            rows = read_jsonl(workspace.path("pipeline", name))
-            if name in SUPERVISED_DATASETS and replay_rows:
-                rows = mix_replay(rows, replay_rows, settings.replay_fraction, settings.seed_base)
-            if not rows:
-                raise StepFailed(f"{name} is empty; sample more items or relax the filters")
-            write_jsonl(workspace.path("datasets", name), rows)
-            counts[name] = len(rows)
-        report = {
-            "rows": counts,
-            "replay_rows_available": len(replay_rows),
-            "replay_fraction": settings.replay_fraction,
-            "extra_sft": [path.name for path in settings.extra_sft],
-        }
-        workspace.path("datasets", PIPELINE_REPORT).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-
     def _upload_token(self) -> str:
         return ",".join(self._dataset_files())
 
@@ -969,7 +802,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="share of replay rows in each supervised dataset (default: append every replay row)",
     )
     parser.add_argument("--max-steps", type=int, default=0, help="optimizer steps per training run; 0 is one epoch")
-    parser.add_argument("--cua-n", type=int, default=150, help="CodeUpdateArena items; 0 skips the external eval")
+    parser.add_argument(
+        "--cua-n", type=int, default=DEFAULT_CUA_ITEMS, help="CodeUpdateArena items; 0 skips the external eval"
+    )
     parser.add_argument(
         "--cua-samples",
         type=int,
@@ -986,8 +821,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--keys-script", type=Path, default=DEFAULT_KEYS_SCRIPT, help="the key wrapper Modal runs through"
     )
-    parser.add_argument("--eval-seeds", type=int, nargs="+", default=[0, 1, 2])
-    parser.add_argument("--eval-n", type=int, default=128, help="mutated eval items per seed")
+    parser.add_argument("--eval-seeds", type=int, nargs="+", default=list(DEFAULT_SEEDS))
+    parser.add_argument("--eval-n", type=int, default=DEFAULT_ITEMS, help="mutated eval items per seed")
     parser.add_argument("--eval-difficulty", type=int, choices=LEVELS, default=3)
     parser.add_argument(
         "--train-presentation",

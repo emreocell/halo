@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 import urllib.error
 
@@ -9,9 +10,10 @@ from docs_over_priors.build.splits import SEED_RANGES, split_functions, split_pa
 from docs_over_priors.catalog import FAMILIES, generate_item
 from docs_over_priors.catalog.prompts import SYSTEM_MESSAGE
 from docs_over_priors.eval import code_update_arena as cua
-from docs_over_priors.eval import run_eval
+from docs_over_priors.eval import hf_generation, run_eval
 from docs_over_priors.eval.breakdown import Rate
-from docs_over_priors.eval.run_eval import Completion, RenderingError, Settings
+from docs_over_priors.eval.hf_generation import Completion, RenderingError
+from docs_over_priors.eval.run_eval import Settings
 
 SEEN_FAMILY = "rename"
 UNSEEN_FAMILY = "semantic_tweak"
@@ -133,18 +135,18 @@ def test_every_item_prompt_starts_with_the_fixed_system_message(rows_by_seed):
 
 def test_rendering_keeps_the_explicit_system_message_and_never_the_default(rows_by_seed):
     prompts = [row["prompt"] for row in rows_by_seed[1]]
-    rendered = run_eval.render_prompts(HubLikeTokenizer(), prompts)
+    rendered = hf_generation.render_prompts(HubLikeTokenizer(), prompts)
     assert all(SYSTEM_MESSAGE in text and "current date" not in text for text in rendered)
     with pytest.raises(RenderingError, match="explicit system message"):
-        run_eval.render_prompts(HubLikeTokenizer(), [[{"role": "user", "content": "no system message"}]])
+        hf_generation.render_prompts(HubLikeTokenizer(), [[{"role": "user", "content": "no system message"}]])
     with pytest.raises(RenderingError):
-        run_eval.render_prompts(SystemIgnoringTokenizer(), prompts)
+        hf_generation.render_prompts(SystemIgnoringTokenizer(), prompts)
 
 
 def test_check_rendering_flags_the_dated_default_prompt():
-    run_eval.check_rendering("[SYSTEM_PROMPT]be careful[/SYSTEM_PROMPT]", "be careful")
+    hf_generation.check_rendering("[SYSTEM_PROMPT]be careful[/SYSTEM_PROMPT]", "be careful")
     with pytest.raises(RenderingError, match="default system prompt"):
-        run_eval.check_rendering("be careful. The current date is 2026-01-01.", "be careful")
+        hf_generation.check_rendering("be careful. The current date is 2026-01-01.", "be careful")
 
 
 def test_slice_stats_average_the_seeds_and_use_the_sample_deviation():
@@ -249,21 +251,21 @@ def test_empty_overlong_and_unfinished_answers_earn_zero_without_crashing(rows_b
 
 def test_batches_group_similar_lengths_and_cover_every_prompt_once():
     texts = ["x" * 50, "y", "z" * 20, "w" * 3, "v" * 20]
-    batches = run_eval.length_batches(texts, 2)
+    batches = hf_generation.length_batches(texts, 2)
     assert batches == [[1, 3], [2, 4], [0]]
     assert sorted(index for batch in batches for index in batch) == list(range(5))
-    assert run_eval.length_batches([], 4) == []
+    assert hf_generation.length_batches([], 4) == []
 
 
 def test_generation_stops_at_the_first_stop_token_and_flags_runaways():
-    assert run_eval.cut_at_stop([5, 6, 2, 9, 2], {2}) == ([5, 6], False)
-    assert run_eval.cut_at_stop([2, 7], {2, 3}) == ([], False)
-    assert run_eval.cut_at_stop([5, 6, 7], {2}) == ([5, 6, 7], True)
-    assert run_eval.cut_at_stop([], {2}) == ([], True)
+    assert hf_generation.cut_at_stop([5, 6, 2, 9, 2], {2}) == ([5, 6], False)
+    assert hf_generation.cut_at_stop([2, 7], {2, 3}) == ([], False)
+    assert hf_generation.cut_at_stop([5, 6, 7], {2}) == ([5, 6, 7], True)
+    assert hf_generation.cut_at_stop([], {2}) == ([], True)
 
 
 def test_sampling_arguments_use_plain_temperature_sampling_or_greedy_decoding():
-    sampled = run_eval.sampling_arguments(0.7, 700, 11)
+    sampled = hf_generation.sampling_arguments(0.7, 700, 11)
     assert sampled == {
         "max_new_tokens": 700,
         "pad_token_id": 11,
@@ -272,7 +274,7 @@ def test_sampling_arguments_use_plain_temperature_sampling_or_greedy_decoding():
         "top_p": 1.0,
         "top_k": 0,
     }
-    greedy = run_eval.sampling_arguments(0.0, 64, None)
+    greedy = hf_generation.sampling_arguments(0.0, 64, None)
     assert greedy == {"max_new_tokens": 64, "pad_token_id": None, "do_sample": False}
 
 
@@ -397,18 +399,54 @@ def test_several_cua_samples_need_sampling_and_a_positive_count():
 
 
 def test_default_output_path_is_outside_the_repository_and_named_after_the_model_and_its_settings():
-    path = run_eval.default_output_path(Settings("org/model-8b:main", (0, 1), 3, 128, 700, 0.7, 4, 4))
-    assert path.name == "org_model-8b_main_d3_n128_s0-1_t0.7_k700.json"
+    hub_args = run_eval.parse_args(["--model", "org/model-8b:main", "--seeds", "0", "1"])
+    path = run_eval.default_output_path(hub_args)
+    assert re.fullmatch(r"org_model-8b_main_d3_n128_s0-1_t0\.7_k700_[0-9a-f]{16}\.json", path.name)
     assert "docs_over_priors" not in path.parent.parent.parts
-    assert run_eval.default_output_path(Settings("/mnt/halo/merged/x/", (2,), 1, 8, 64, 0.0, 4, 4)).name == (
-        "mnt_halo_merged_x_d1_n8_s2_t0_k64.json"
+    local_args = run_eval.parse_args(
+        [
+            "--model",
+            "/mnt/halo/merged/x/",
+            "--seeds",
+            "2",
+            "--difficulty",
+            "1",
+            "--n",
+            "8",
+            "--temperature",
+            "0",
+            "--max-new-tokens",
+            "64",
+        ]
     )
-    first = run_eval.default_output_path(settings_for((1, 2)))
-    assert first != run_eval.default_output_path(Settings("scripted/model", (1, 2), 3, 9, 700, 0.7, 4, 2))
-    assert first != run_eval.default_output_path(Settings("scripted/model", (1, 2), 3, 8, 700, 0.3, 4, 2))
-    assert first != run_eval.default_output_path(Settings("scripted/model", (1, 2), 2, 8, 700, 0.7, 4, 2))
-    in_place = Settings("scripted/model", (1, 2), 3, 8, 700, 0.7, 4, 2, presentation="in_place")
-    assert first != run_eval.default_output_path(in_place)
+    assert re.fullmatch(
+        r"mnt_halo_merged_x_d1_n8_s2_t0_k64_[0-9a-f]{16}\.json", run_eval.default_output_path(local_args).name
+    )
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        ["--n", "9"],
+        ["--temperature", "0.3"],
+        ["--difficulty", "2"],
+        ["--presentation", "in_place"],
+        ["--batch-size", "1"],
+        ["--cua-n", "7"],
+        ["--cua-data", "local.jsonl"],
+        ["--cua-cache-dir", "cache"],
+        ["--cua-samples", "2"],
+        ["--cua-max-new-tokens", "512"],
+        ["--external", "natural"],
+        ["--natural-max-new-tokens", "64"],
+    ],
+)
+def test_default_output_path_distinguishes_evaluation_arguments(changed):
+    base = ["--model", "scripted/model", "--n", "8", "--external", "code_update_arena"]
+    if changed[0] == "--natural-max-new-tokens":
+        base += ["--external", "natural"]
+    original = run_eval.default_output_path(run_eval.parse_args(base))
+    assert original != run_eval.default_output_path(run_eval.parse_args([*base, *changed]))
 
 
 def test_each_seed_builds_its_own_eval_block_deterministically():
@@ -490,7 +528,13 @@ def test_select_rows_is_a_stable_sample_in_id_order():
     rows = [cua_row(f"[p]:[u]:[prog_syn-{index:02d}]") for index in range(20)]
     sample = cua.select_rows(rows, 5)
     assert sample == cua.select_rows(list(reversed(rows)), 5)
-    assert [row["prog_syn_id"] for row in sample] == sorted(row["prog_syn_id"] for row in sample)
+    assert [row["prog_syn_id"] for row in sample] == [
+        "[p]:[u]:[prog_syn-01]",
+        "[p]:[u]:[prog_syn-08]",
+        "[p]:[u]:[prog_syn-12]",
+        "[p]:[u]:[prog_syn-13]",
+        "[p]:[u]:[prog_syn-15]",
+    ]
     assert len(cua.select_rows(rows, 0)) == len(cua.select_rows(rows, 99)) == 20
 
 
@@ -498,6 +542,7 @@ def test_wilson_interval_brackets_the_rate():
     assert cua.wilson_interval(0, 0) is None
     low, high = cua.wilson_interval(5, 10)
     assert low < 0.5 < high and low >= 0.0 and high <= 1.0
+    assert cua.wilson_interval(3, 10) == pytest.approx((0.10778929, 0.60322678))
     assert cua.wilson_interval(10, 10)[1] == 1.0
 
 
