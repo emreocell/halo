@@ -1,4 +1,4 @@
-"""Untrusted side of the sandbox: load the shim, run the candidate, report what `solve` returned.
+"""Untrusted side of the sandbox: load the shim, run the candidate, report what its entry point returned.
 
 Runs as a script in a fresh interpreter. It never holds expected values: the parent
 sends call arguments, this process answers with plain values, the parent judges.
@@ -101,6 +101,7 @@ FRAME_ATTRIBUTES = frozenset({"ag_frame", "cr_frame", "f_back", "gi_frame", "tb_
 # Public helpers that resolve attribute paths or evaluate expressions written inside strings,
 # where the AST screen cannot see them (`string.Formatter().get_field("0.__class__", ...)`).
 HIDDEN_NAMES = frozenset({"Formatter", "ForwardRef", "attrgetter", "get_type_hints", "methodcaller"})
+FACADE_PATCHES = "_FACADE_PATCHES"
 
 
 class DiscardSink(io.TextIOBase):
@@ -138,9 +139,16 @@ def preload(allowed_imports):
 
 
 def load_shim(source):
+    """Run the trusted, generated shim as `lib_api` before the audit hook arms and return its facade patches.
+
+    An in-place shim maps an allowed module's name to the attributes it adds or
+    replaces and those it hides; the real module stays as released, so the
+    standard library's own callers of a patched function are unaffected.
+    """
     module = types.ModuleType("lib_api")
     exec(compile(source, "lib_api.py", "exec"), module.__dict__)
     sys.modules["lib_api"] = module
+    return module.__dict__.get(FACADE_PATCHES, {})
 
 
 def arm_audit_hook():
@@ -162,12 +170,13 @@ def arm_audit_hook():
     sys.addaudithook(hook)
 
 
-def build_facades(allowed):
+def build_facades(allowed, patches):
     """Return `facade(name)`: a copy of a loaded module holding only its public, non-module-leaking names.
 
     Allowed modules re-export modules such as `sys` (`typing.sys`, `statistics.sys`);
     a facade drops every module attribute outside the allowlist, and assignments a
-    candidate makes to a facade never reach the real module.
+    candidate makes to a facade never reach the real module. `patches` (see
+    `load_shim`) are applied on top of the copy.
     """
     cache = {}
 
@@ -175,10 +184,11 @@ def build_facades(allowed):
         if name in cache:
             return cache[name]
         real = sys.modules[name]
+        replaced, hidden = patches.get(name, ({}, ()))
         view = types.ModuleType(name, real.__doc__)
         cache[name] = view
         for attribute, value in vars(real).items():
-            if attribute.startswith("_") or attribute in HIDDEN_NAMES:
+            if attribute.startswith("_") or attribute in HIDDEN_NAMES or attribute in hidden:
                 continue
             if isinstance(value, types.ModuleType):
                 target = value.__name__
@@ -186,13 +196,15 @@ def build_facades(allowed):
                     continue
                 value = facade(target)
             setattr(view, attribute, value)
+        for attribute, value in replaced.items():
+            setattr(view, attribute, value)
         return view
 
     return facade
 
 
-def build_namespace(allowed):
-    facade = build_facades(allowed)
+def build_namespace(allowed, patches):
+    facade = build_facades(allowed, patches)
 
     def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
         if level or name.partition(".")[0] not in allowed or name not in sys.modules:
@@ -223,8 +235,8 @@ def run_calls(solve, calls):
     return outcomes
 
 
-def execute(request):
-    namespace = build_namespace(frozenset(request["allowed_imports"]))
+def execute(request, patches):
+    namespace = build_namespace(frozenset(request["allowed_imports"]), patches)
     try:
         code = compile(request["candidate"], "candidate.py", "exec")
     except BaseException as error:  # aqg: top-level boundary - reported as a load failure
@@ -234,9 +246,10 @@ def execute(request):
         exec(code, namespace)
     except BaseException as error:  # aqg: top-level boundary - candidate code may raise anything
         return {"status": "load_error", "detail": describe_error(error)}
-    solve = namespace.get("solve")
+    entry_point = request["entry_point"]
+    solve = namespace.get(entry_point)
     if not callable(solve):
-        return {"status": "no_solve", "detail": "candidate does not define a callable solve"}
+        return {"status": "no_solve", "detail": f"candidate does not define a callable {entry_point}"}
     return {"status": "ran", "outcomes": run_calls(solve, request["calls"])}
 
 
@@ -252,9 +265,9 @@ def main():
     apply_posix_limits(request["memory_bytes"], request["cpu_seconds"])
     result_fd = isolate_stdio()
     preload(frozenset(request["allowed_imports"]))
-    load_shim(request["shim"])
+    patches = load_shim(request["shim"])
     try:
-        payload = execute(request)
+        payload = execute(request, patches)
     except BaseException as error:  # aqg: top-level boundary - e.g. a result that cannot be serialized
         payload = {"status": "load_error", "detail": describe_error(error)}
     report(result_fd, nonce, payload)

@@ -1,11 +1,18 @@
-"""Render the `lib_api` module that implements the mutated behavior."""
+"""Render the shim that implements the mutated behavior: the `lib_api` module, or a patch of the real stdlib."""
 
+import importlib
 import re
 import textwrap
 from dataclasses import dataclass
 
+from docs_over_priors.catalog.in_place import IN_PLACE_TARGETS
 from docs_over_priors.catalog.mutation import ApiView
 from docs_over_priors.pool import PoolFunction
+
+UNPATCHED_SHIM = '"""The standard library as released: no update is applied."""\n'
+# Read by the sandbox runner, which cannot import this package: per module, the attributes a shim adds or
+# replaces and the attributes it hides in what candidate code imports.
+FACADE_PATCHES = "_FACADE_PATCHES"
 
 
 @dataclass(frozen=True)
@@ -24,6 +31,38 @@ def render_shim(entries: list[ShimEntry], version: str) -> str:
         parts += [_private_original(entry.function), "", _wrapper(entry), ""]
     parts.append(f"__all__ = {sorted(entry.view.name for entry in entries)!r}")
     return "\n".join(parts) + "\n"
+
+
+def render_in_place_shim(entries: list[ShimEntry]) -> str:
+    """Source that puts each entry's mutated view in place of its real standard-library function.
+
+    The shim leaves the real modules untouched and declares `FACADE_PATCHES`; the
+    sandbox runner applies them to the module views candidate code imports, so
+    standard-library internals that call a patched function (`Counter.most_common`
+    calls `heapq.nlargest`) keep their released behaviour. A view under a new name
+    hides the old attribute. Raises ValueError when a new name would shadow an
+    existing attribute of the module or two entries expose the same name.
+    """
+    names = [entry.view.name for entry in entries]
+    if len(set(names)) != len(names):
+        raise ValueError(f"two in-place entries expose the same name: {names}")
+    parts = ['"""Standard library update: what candidate code sees in place of the released functions."""', ""]
+    added: dict[str, list[str]] = {}
+    removed: dict[str, list[str]] = {}
+    for entry in entries:
+        target = IN_PLACE_TARGETS[entry.function.name]
+        parts += [_private_original(entry.function), "", _wrapper(entry), ""]
+        if entry.view.name != target.attribute:
+            if hasattr(importlib.import_module(target.module), entry.view.name):
+                raise ValueError(f"{target.module}.{entry.view.name} already exists; a rename must not shadow it")
+            removed.setdefault(target.module, []).append(target.attribute)
+        added.setdefault(target.module, []).append(entry.view.name)
+    patches = [
+        f"    {module!r}: ({{{', '.join(f'{name!r}: {name}' for name in added[module])}}}, "
+        f"{tuple(removed.get(module, ()))!r}),"
+        for module in sorted(added)
+    ]
+    return "\n".join([*parts, f"{FACADE_PATCHES} = {{", *patches, "}"]) + "\n"
 
 
 def _private_original(function: PoolFunction) -> str:

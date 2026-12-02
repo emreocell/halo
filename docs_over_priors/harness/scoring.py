@@ -28,7 +28,8 @@ class ScoreResult:
 
 
 def score_response(response: str, shim_source: str, tests: dict, limits: SandboxLimits = DEFAULT_LIMITS) -> ScoreResult:
-    """Reward 1.0 only when the response holds one python block whose `solve` passes `tests`."""
+    """Reward 1.0 only when the response holds one python block whose entry point (`solve` unless the suite names
+    another function) passes `tests`."""
     code = extract_code_block(response)
     if code is None:
         return ScoreResult("no_code", "expected exactly one ```python block")
@@ -46,7 +47,7 @@ def score_code(code: str, shim_source: str, tests: dict, limits: SandboxLimits =
         return ScoreResult("rejected", str(error))
     if violations:
         return ScoreResult("rejected", "; ".join(violations[:3]))
-    result = run_in_sandbox(code, shim_source, [list(case.args) for case in suite.cases], limits)
+    result = run_in_sandbox(code, shim_source, [list(case.args) for case in suite.cases], limits, suite.entry_point)
     if result.status != RAN:
         return ScoreResult(result.status, result.detail)
     return judge(suite, result.outcomes)

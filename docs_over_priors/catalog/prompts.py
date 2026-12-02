@@ -41,3 +41,15 @@ def build_prompt(
         f"{phrasing.closing}"
     )
     return [{"role": "system", "content": SYSTEM_MESSAGE}, {"role": "user", "content": user}]
+
+
+def build_in_place_prompt(
+    entry_point: str, params: tuple[str, ...], scenario: str, task: str, doc: str
+) -> list[dict[str, str]]:
+    """The prompt of an in-place item: the update notice, a scenario and problem, and the function to write."""
+    user = (
+        f"{doc}\n\nScenario: {scenario}\n\nProblem:\n{task}\n\n"
+        f"Implement this function:\ndef {entry_point}({', '.join(params)}):\n\n"
+        "Reply with one ```python code block that holds the complete function, imports included."
+    )
+    return [{"role": "system", "content": SYSTEM_MESSAGE}, {"role": "user", "content": user}]

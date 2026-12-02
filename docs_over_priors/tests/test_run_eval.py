@@ -58,7 +58,7 @@ def rows_by_seed():
 
 
 def stub_build_rows(rows_by_seed):
-    def build(split, n, seed, workers, difficulty, controls):
+    def build(split, n, seed, workers, difficulty, controls, presentation="module"):
         stats = {family: FamilyStats(attempts=1, accepted=1) for family in (SEEN_FAMILY, UNSEEN_FAMILY)}
         return rows_by_seed[seed], stats
 

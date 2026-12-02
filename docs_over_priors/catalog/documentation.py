@@ -10,7 +10,7 @@ import re
 from dataclasses import dataclass
 
 from docs_over_priors.catalog.doc_styles import STYLES, FunctionDoc
-from docs_over_priors.catalog.mutation import ApiView, Mutation
+from docs_over_priors.catalog.mutation import LIB_API, ApiView, Mutation
 from docs_over_priors.pool import Param, PoolFunction
 
 INTRO = (
@@ -93,7 +93,7 @@ def render_doc(
             lines += ["", changes_title.format(version=version), *(f"  * {bullet}" for bullet in bullets)]
     lines += ["", reference_title]
     render = STYLES[style]
-    blocks = [render(_function_doc(entry, _see_also(entry, entries), band)) for entry in entries]
+    blocks = [render(function_doc(entry, _see_also(entry, entries), band)) for entry in entries]
     return "\n".join(lines) + "\n" + "\n\n".join(blocks)
 
 
@@ -104,7 +104,8 @@ def _see_also(entry: DocEntry, entries: list[DocEntry]) -> list[str]:
     return related[:MAX_SEE_ALSO]
 
 
-def _function_doc(entry: DocEntry, see_also: list[str], band: bool) -> FunctionDoc:
+def function_doc(entry: DocEntry, see_also: list[str], band: bool, owner: str = LIB_API) -> FunctionDoc:
+    """The documented fields of one entry; its signature is spelled as an attribute of the module `owner`."""
     function, view, mutation = entry.function, entry.view, entry.mutation
     returns = mutation.return_text if mutation and mutation.return_text else function.returns
     overrides = mutation.param_text if mutation else {}
@@ -134,7 +135,7 @@ def _function_doc(entry: DocEntry, see_also: list[str], band: bool) -> FunctionD
     params = tuple(
         (param.name, f"{overrides.get(param.name, param.description)}{_flags(param)}") for param in view.params
     )
-    return FunctionDoc(f"lib_api.{view.name}({view.signature()})", summary, params, returns, tuple(annotations))
+    return FunctionDoc(f"{owner}.{view.name}({view.signature()})", summary, params, returns, tuple(annotations))
 
 
 def _published_names(text: str, names: dict[str, str]) -> str:

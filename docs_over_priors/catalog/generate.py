@@ -1,5 +1,6 @@
 """Assemble every field of one item from a (family, function, seed, difficulty) tuple."""
 
+import dataclasses
 import random
 from collections.abc import Collection
 from dataclasses import dataclass
@@ -7,13 +8,25 @@ from dataclasses import dataclass
 from docs_over_priors.catalog.difficulty import PROFILES
 from docs_over_priors.catalog.doc_styles import resolve_doc_style
 from docs_over_priors.catalog.documentation import NO_CHANGE_BULLET, DocEntry, render_doc, usage_example
-from docs_over_priors.catalog.hidden_tests import CASES_PER_ITEM, build_suites
+from docs_over_priors.catalog.families import FAMILIES
+from docs_over_priors.catalog.hidden_tests import CASES_PER_ITEM, Suites, build_suites
+from docs_over_priors.catalog.in_place import (
+    IN_PLACE,
+    IN_PLACE_TARGETS,
+    MODULE,
+    PRESENTATIONS,
+    in_place_pairs,
+    is_in_place_function,
+    real_view,
+)
 from docs_over_priors.catalog.mutation import MutationFamily, original_view
 from docs_over_priors.catalog.plan import Plan, PlannedStep, build_plan, control_plan
-from docs_over_priors.catalog.prompts import WORDINGS, build_prompt
-from docs_over_priors.catalog.shim import ShimEntry, render_shim
+from docs_over_priors.catalog.prompts import WORDINGS, build_in_place_prompt, build_prompt
+from docs_over_priors.catalog.scenarios import pick_scenario
+from docs_over_priors.catalog.shim import UNPATCHED_SHIM, ShimEntry, render_in_place_shim, render_shim
 from docs_over_priors.catalog.solutions import render_solution
-from docs_over_priors.harness.expectations import suite_to_data
+from docs_over_priors.catalog.update_notice import Update, render_notice
+from docs_over_priors.harness.expectations import Suite, suite_to_data
 from docs_over_priors.pool import POOL, PoolFunction
 
 
@@ -49,18 +62,30 @@ def generate_item(
     seed: int,
     difficulty: int = 1,
     allowed: Collection[tuple[str, str]] | None = None,
+    presentation: str = MODULE,
 ) -> GeneratedItem:
     """Deterministic in its arguments: the same tuple always yields the same item and twin.
 
     `allowed` restricts the (family, function) pairs the item may mutate. The twin
     has the same task, inputs and layout over an unmutated API; its reference
-    solution is the habitual one.
+    solution is the habitual one. `presentation` is `module` (the `lib_api` module)
+    or `in_place` (the real standard library, patched; every step's function must
+    have an in-place target, and the primary one raises ValueError otherwise).
     """
+    if presentation not in PRESENTATIONS:
+        raise ValueError(f"unknown presentation {presentation!r}; expected one of {PRESENTATIONS}")
+    in_place = presentation == IN_PLACE
+    if in_place:
+        if not is_in_place_function(function):
+            raise ValueError(f"{function.name} has no real standard-library callable to update in place")
+        allowed = in_place_pairs(allowed, FAMILIES)
     profile = PROFILES[difficulty]
     rng = random.Random(seed)
     version = f"{rng.randint(2, 6)}.{rng.randint(0, 9)}.0"
-    plan = build_plan(family, function, rng, rng.choice(profile.steps), allowed)
+    plan = build_plan(family, function, rng, rng.choice(profile.steps), allowed, in_place=in_place)
     suites = build_suites(plan, random.Random(f"tests-{seed}"))
+    if in_place:
+        return _in_place_item(plan, family, function, seed, difficulty, suites)
     layout_seed = f"layout-{seed}"
     layout = random.Random(layout_seed)
     band = layout.random() < profile.band
@@ -98,6 +123,58 @@ def generate_item(
     )
 
 
+def _in_place_item(
+    plan: Plan, family: MutationFamily, function: PoolFunction, seed: int, difficulty: int, suites: Suites
+) -> GeneratedItem:
+    """Both twins over the real standard library: the mutated one patches it, the control twin leaves it alone.
+
+    The documentation is an update notice of the plan's functions only, the task
+    names none of them, and the answer defines a descriptively named function.
+    """
+    scenario = pick_scenario(function, random.Random(f"scenario-{seed}"))
+    modules = {IN_PLACE_TARGETS[step.function.name].module for step in plan.steps}
+    clashes = modules & {scenario.entry_point, *plan.solve_names}
+    if clashes:
+        raise ValueError(f"solution names would shadow the imported modules {sorted(clashes)}")
+    order = list(range(len(plan.steps)))
+    random.Random(f"layout-{seed}-order").shuffle(order)
+    doc_style = resolve_doc_style(seed)
+    meta = {
+        # Every section of an update notice states its change, the role the changelog band plays for `lib_api`.
+        **_meta(plan, family, function, difficulty, True, None, [], suites.differing),
+        "doc_style": doc_style,
+        "presentation": IN_PLACE,
+        "entry_point": scenario.entry_point,
+    }
+
+    def render(shown: Plan, control: bool, suite: Suite | None) -> ItemParts:
+        steps = [shown.steps[index] for index in order]
+        updates = [Update(_in_place_entry(step), "" if control else step.family.name) for step in steps]
+        doc = render_notice(updates, doc_style, random.Random(f"notice-{seed}"))
+        prompt = build_in_place_prompt(scenario.entry_point, plan.solve_names, scenario.text, plan.task, doc)
+        shim_entries = [
+            ShimEntry(step.function, real_view(step.function, step.mutation.view), step.mutation.shim_body)
+            for step in shown.steps
+        ]
+        reference = render_solution(shown, naive=False, entry_point=scenario.entry_point, in_place=True)
+        naive = render_solution(plan, naive=True, entry_point=scenario.entry_point, in_place=True)
+        tests = None if suite is None else suite_to_data(dataclasses.replace(suite, entry_point=scenario.entry_point))
+        return ItemParts(
+            doc=doc,
+            prompt=prompt,
+            shim_source=UNPATCHED_SHIM if control else render_in_place_shim(shim_entries),
+            tests=tests,
+            reference_solution=reference,
+            naive_solution=reference if control else naive,
+            meta={**meta, "control": control, "doc_chars": len(doc), "prompt_chars": _chars(prompt)},
+        )
+
+    return GeneratedItem(
+        mutated=render(plan, False, suites.mutated),
+        control=render(control_plan(plan), True, suites.control),
+    )
+
+
 def pick_distractors(plan: Plan, count: int, rng: random.Random) -> list[PoolFunction]:
     """Unchanged functions to document alongside the plan's, similar ones (same library or name token) first."""
     used = {step.function.name for step in plan.steps}
@@ -114,6 +191,10 @@ def pick_distractors(plan: Plan, count: int, rng: random.Random) -> list[PoolFun
 def _step_entry(step: PlannedStep) -> DocEntry:
     replaces = step.mutation.details.get("old_name", "") if step.family.name == "deprecate_replace" else ""
     return DocEntry(step.function, step.mutation.view, step.mutation, replaces)
+
+
+def _in_place_entry(step: PlannedStep) -> DocEntry:
+    return dataclasses.replace(_step_entry(step), view=real_view(step.function, step.mutation.view))
 
 
 def _chars(prompt: list[dict[str, str]]) -> int:

@@ -10,25 +10,33 @@ from docs_over_priors.build.conflict_filter import ACCEPTED, GENERATION_FAILED, 
 from docs_over_priors.build.splits import (
     FAMILY_ORDER,
     SEEDS_PER_FAMILY,
-    SPLIT_FAMILIES,
     attempt_seed,
+    split_families,
     split_functions,
     split_pairs,
 )
 from docs_over_priors.catalog import FAMILIES, GeneratedItem, ItemParts, generate_item
+from docs_over_priors.catalog.in_place import IN_PLACE, MODULE, PRESENTATIONS
 
 ATTEMPTS_PER_BATCH = 16
+MIXED = "mixed"
+PRESENTATION_CHOICES = (*PRESENTATIONS, MIXED)
 
 
 @dataclass
 class FamilyStats:
-    """Attempts of one family; `controls_kept` and `controls_dropped` count the unmutated twins."""
+    """Attempts of one family; `controls_kept` and `controls_dropped` count the unmutated twins.
+
+    `library_attempts` and `library_accepted` split the counts by the library of each attempt's primary function.
+    """
 
     attempts: int = 0
     accepted: int = 0
     rejections: Counter = field(default_factory=Counter)
     controls_kept: int = 0
     controls_dropped: int = 0
+    library_attempts: Counter = field(default_factory=Counter)
+    library_accepted: Counter = field(default_factory=Counter)
 
     @property
     def rejected(self) -> int:
@@ -47,30 +55,49 @@ class Attempt:
     verdict: Verdict
     item: GeneratedItem | None = None
     control_verdict: Verdict | None = None
+    presentation: str = MODULE
 
 
-def family_quotas(n: int, split: str = "train") -> dict[str, int]:
+def family_quotas(n: int, split: str = "train", presentation: str = MODULE) -> dict[str, int]:
     """Split `n` items across the split's families as evenly as possible; earlier families take the remainder."""
-    families = SPLIT_FAMILIES[split]
+    families = split_families(split, presentation)
     base, extra = divmod(n, len(families))
     return {family: base + (index < extra) for index, family in enumerate(families)}
 
 
-def run_attempt(family_name: str, split: str, seed: int, difficulty: int, controls: bool) -> Attempt:
-    function = random.Random(f"select-{seed}").choice(split_functions(family_name, split))
+def attempt_presentation(presentation: str, family_name: str, split: str, seed: int) -> str:
+    """The presentation of one attempt; `mixed` draws in-place with probability one half, seeded by the attempt.
+
+    A family without in-place functions in the split always draws `module` under `mixed`.
+    """
+    if presentation != MIXED:
+        return presentation
+    if not split_functions(family_name, split, IN_PLACE):
+        return MODULE
+    return IN_PLACE if random.Random(f"presentation-{seed}").random() < 0.5 else MODULE
+
+
+def run_attempt(
+    family_name: str, split: str, seed: int, difficulty: int, controls: bool, presentation: str = MODULE
+) -> Attempt:
+    chosen = attempt_presentation(presentation, family_name, split, seed)
+    function = random.Random(f"select-{seed}").choice(split_functions(family_name, split, chosen))
     try:
-        item = generate_item(FAMILIES[family_name], function, seed, difficulty, split_pairs(split))
+        item = generate_item(FAMILIES[family_name], function, seed, difficulty, split_pairs(split), chosen)
     except ValueError as error:
-        return Attempt(seed, function.name, function.library, Verdict(False, GENERATION_FAILED, detail=str(error)))
+        verdict = Verdict(False, GENERATION_FAILED, detail=str(error))
+        return Attempt(seed, function.name, function.library, verdict, presentation=chosen)
     verdict = check_conflict(item)
     control_verdict = check_control(item) if controls and verdict.accepted else None
-    return Attempt(seed, function.name, function.library, verdict, item, control_verdict)
+    return Attempt(seed, function.name, function.library, verdict, item, control_verdict, chosen)
 
 
 def build_row(family_name: str, split: str, attempt: Attempt, difficulty: int) -> dict:
     parts = attempt.item.mutated
+    # Under `mixed` both presentations draw from one seed block, so an in-place id needs its own suffix.
+    suffix = f"-{IN_PLACE}" if attempt.presentation == IN_PLACE else ""
     row = {
-        "id": f"{family_name}-{attempt.function}-d{difficulty}-{attempt.seed}",
+        "id": f"{family_name}-{attempt.function}-d{difficulty}-{attempt.seed}{suffix}",
         "seed": attempt.seed,
         "split": split,
         "family": family_name,
@@ -102,7 +129,13 @@ def _fields(parts: ItemParts) -> dict:
 
 
 def generate_dataset(
-    split: str, n: int, run_seed: int, workers: int, difficulty: int = 1, controls: bool = False
+    split: str,
+    n: int,
+    run_seed: int,
+    workers: int,
+    difficulty: int = 1,
+    controls: bool = False,
+    presentation: str = MODULE,
 ) -> tuple[list[dict], dict[str, FamilyStats]]:
     """Return `n` accepted rows (family-balanced) and per-family attempt statistics.
 
@@ -110,12 +143,16 @@ def generate_dataset(
     twin is valid and its reference solution passes. Attempts run in parallel
     batches, but acceptance is decided in seed order, so the result does not depend
     on `workers`. Statistics count only the attempts up to the last accepted row of
-    each family.
+    each family. `presentation` is one of `PRESENTATION_CHOICES`; under `in_place`
+    only the families with in-place functions in the split take part.
     """
+    if presentation not in PRESENTATION_CHOICES:
+        raise ValueError(f"unknown presentation {presentation!r}; expected one of {PRESENTATION_CHOICES}")
     rows: list[dict] = []
-    stats = {family: FamilyStats() for family in SPLIT_FAMILIES[split]}
+    quotas = family_quotas(n, split, presentation)
+    stats = {family: FamilyStats() for family in quotas}
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        for family_name, quota in family_quotas(n, split).items():
+        for family_name, quota in quotas.items():
             family_stats = stats[family_name]
             family_index = FAMILY_ORDER.index(family_name)
             next_attempt = 0
@@ -128,16 +165,24 @@ def generate_dataset(
                 ]
                 next_attempt += len(seeds)
                 attempts = executor.map(
-                    run_attempt, repeat(family_name), repeat(split), seeds, repeat(difficulty), repeat(controls)
+                    run_attempt,
+                    repeat(family_name),
+                    repeat(split),
+                    seeds,
+                    repeat(difficulty),
+                    repeat(controls),
+                    repeat(presentation),
                 )
                 for attempt in attempts:
                     if family_stats.accepted == quota:
                         break
                     family_stats.attempts += 1
+                    family_stats.library_attempts[attempt.library] += 1
                     if attempt.verdict.reason != ACCEPTED:
                         family_stats.rejections[attempt.verdict.reason] += 1
                         continue
                     family_stats.accepted += 1
+                    family_stats.library_accepted[attempt.library] += 1
                     row = build_row(family_name, split, attempt, difficulty)
                     rows.append(row)
                     if attempt.control_verdict is None:
