@@ -1,9 +1,8 @@
 """Slice sampled pass/fail outcomes by family, difficulty level, control twin and family novelty.
 
-A result row is `{"id", "family", "difficulty", "control", "family_seen", "outcomes"}`
-where `outcomes` holds one boolean per sampled answer. The headline numbers are
-the rates over mutated rows of unseen families (never trained on) and of seen
-families, each reported apart from the control twins.
+A result row is `{"id", "family", "difficulty", "control", "family_seen", "outcomes"}`: `outcomes`
+holds one boolean per sampled answer, and `family_seen` is True only when every mutated step of
+the item comes from a family seen in training. Mutated and control rows are reported apart.
 """
 
 from collections import Counter, defaultdict

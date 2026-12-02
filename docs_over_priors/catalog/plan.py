@@ -107,7 +107,7 @@ def library_options(allowed: Allowed, taken: set[str]) -> list[tuple[MutationFam
         for function in POOL
         if function.name not in taken
         for family in FAMILIES.values()
-        if family.changes_behaviour and is_allowed(family, function, allowed)
+        if family.changes_behaviour and family.is_library_eligible(function) and is_allowed(family, function, allowed)
     ]
 
 

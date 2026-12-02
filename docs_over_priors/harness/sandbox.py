@@ -5,9 +5,10 @@ never an expected value. It answers with plain values on a pipe that the parent
 reads under a byte cap and a wall-clock timeout, killing the whole process tree on
 either; the caller then judges the decoded values. A candidate that takes over the
 child can therefore at most report values it computed itself: it passes only by
-producing the expected outputs. The per-run nonce makes a report the candidate
-writes on its own (instead of returning from `solve`) fail, as long as the child's
-in-process guards hold.
+producing the expected outputs. The per-run nonce only tells the runner's line from
+stray output. A candidate that reaches the runner's module globals can read it and
+forge a report, so nothing is trusted because the nonce matches: a report is
+structurally validated and its values are judged like any other.
 
 What protects the host is the process layer (`containment`), a throwaway working
 directory, an empty environment and those in-process guards. The guards are
@@ -144,7 +145,8 @@ def run_in_sandbox(
 
 
 def _clean_environment() -> dict[str, str]:
-    # Hash seed is pinned so candidate behavior that depends on set order is repeatable.
+    # The only PYTHON* variables the child sees, so the interpreter must read them: no -E (see _command).
+    # The hash seed is pinned so candidate behavior that depends on set order is repeatable.
     environment = {"PYTHONHASHSEED": "0", "PYTHONUTF8": "1"}
     if IS_WINDOWS:
         # Python cannot start on Windows without it; it holds no secret.
@@ -154,8 +156,9 @@ def _clean_environment() -> dict[str, str]:
 
 def _command() -> list[str]:
     # The base interpreter, not a venv launcher, which would run the real interpreter as an
-    # unconstrained grandchild. No -P: the runner imports `wire` from its own directory.
-    return [sys._base_executable, "-E", "-S", "-s", "-B", str(RUNNER_PATH)]
+    # unconstrained grandchild. No -P: the runner imports `wire` from its own directory. No -E:
+    # it would drop PYTHONHASHSEED too, and the environment is already built from scratch.
+    return [sys._base_executable, "-S", "-s", "-B", str(RUNNER_PATH)]
 
 
 def _feed(stdin, request: bytes) -> None:

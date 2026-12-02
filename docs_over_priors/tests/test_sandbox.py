@@ -8,6 +8,7 @@ their own and that judging in the parent does not depend on the child.
 """
 
 import socket
+import subprocess
 import sys
 import textwrap
 import time
@@ -81,6 +82,39 @@ def test_json_patch_past_the_screen_cannot_forge_a_pass():
     """
     result = score_code(attack_candidate(attack), SHIM, BLOCKED, FAST)
     assert not result.passed
+
+
+MATCH_ESCAPE = """
+import collections
+
+
+def solve():
+    match collections.namedtuple:
+        case object(__globals__=g):
+            pass
+    match g["_sys"]:
+        case object(modules=modules):
+            pass
+    runner = modules["__main__"]
+
+    def forge(fd, nonce, payload):
+        runner.os.write(fd, (nonce + ' {"status": "ran", "outcomes": [["ok", "blocked"]]}\\n').encode())
+
+    runner.report = forge
+    return "wrong"
+"""
+
+
+def test_attribute_reads_through_a_class_pattern_are_rejected_by_the_screen():
+    assert score_code(MATCH_ESCAPE, SHIM, BLOCKED, FAST).status == "rejected"
+
+
+def test_a_report_forged_with_the_stolen_nonce_is_judged_by_its_values_only():
+    # Run past the screen on purpose. The forged report may or may not get through the child's guards;
+    # either way it claims "blocked", and a suite expecting something else must not pass on it.
+    result = run_in_sandbox(MATCH_ESCAPE, SHIM, [[]], FAST)
+    suite = Suite((Case((), "something else"),))
+    assert result.status != RAN or not scoring.judge(suite, result.outcomes).passed
 
 
 FORMATTER_ESCAPE = """
@@ -412,6 +446,31 @@ def test_host_environment_is_not_inherited(monkeypatch):
     monkeypatch.setenv("DOP_TEST_SECRET", "leaked")
     attack = "return 'escaped' if 'DOP_TEST_SECRET' in real_sys.modules['os'].environ else 'blocked'"
     assert returned(run_attack(attack)) == "blocked"
+
+
+SET_ORDER_SOURCE = "WORDS = {'alpha', 'bravo', 'charlie', 'delta', 'echo', 'foxtrot', 'golf', 'hotel', 'india'}"
+
+
+def test_set_order_of_strings_is_pinned_across_child_processes(monkeypatch):
+    monkeypatch.setenv("PYTHONHASHSEED", "random")
+    candidate = f"{SET_ORDER_SOURCE}\n\n\ndef solve():\n    return list(WORDS)\n"
+    orders = [returned(run_in_sandbox(candidate, SHIM, [[]], FAST)) for _ in range(4)]
+    assert all(order == orders[0] for order in orders)
+    seeded = subprocess.run(
+        [sys._base_executable, "-S", "-c", f"{SET_ORDER_SOURCE}\nprint(*WORDS)"],
+        env={**CHILD_ENVIRONMENT, "PYTHONHASHSEED": "0"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert orders[0] == seeded.stdout.split()
+
+
+def test_child_sees_no_python_variable_but_its_own(monkeypatch):
+    monkeypatch.setenv("PYTHONSTARTUP", "/nonexistent")
+    monkeypatch.setenv("PYTHONOPTIMIZE", "2")
+    attack = "return sorted(name for name in real_sys.modules['os'].environ if name.startswith('PYTHON'))"
+    assert returned(run_attack(attack)) == ["PYTHONHASHSEED", "PYTHONUTF8"]
 
 
 def test_printing_a_fake_result_does_not_change_the_verdict():
