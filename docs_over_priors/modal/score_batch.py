@@ -19,6 +19,9 @@ from pathlib import Path
 
 import modal
 
+from docs_over_priors.data_pipeline.jsonl import read_jsonl, write_jsonl
+from docs_over_priors.data_pipeline.records import validate_scoring_record
+
 REPO_PACKAGE = Path(__file__).resolve().parents[1]
 REMOTE_ROOT = "/root"
 CPU_CORES = 8
@@ -53,16 +56,14 @@ def score_chunk(rows: list[dict]) -> dict:
     return {"results": results, "seconds": round(time.monotonic() - started, 1)}
 
 
-def read_rows(path: Path) -> list[dict]:
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-
-
 @app.local_entrypoint()
 def main(input_path: str, output_path: str, chunk_items: int = 25) -> None:
     source = Path(input_path)
     if not source.is_file():
         raise SystemExit("--input-path must point at the JSONL written by `data_pipeline score-input`")
-    rows = read_rows(source)
+    rows = read_jsonl(source, splitlines=True)
+    for row in rows:
+        validate_scoring_record(row, source)
     chunks = [rows[start : start + chunk_items] for start in range(0, len(rows), chunk_items)]
     started = time.monotonic()
     results: list[dict] = []
@@ -73,10 +74,7 @@ def main(input_path: str, output_path: str, chunk_items: int = 25) -> None:
     wall_seconds = time.monotonic() - started
     results.sort(key=lambda entry: (entry["id"], entry["index"]))
     sink = Path(output_path)
-    sink.parent.mkdir(parents=True, exist_ok=True)
-    with sink.open("w", encoding="utf-8", newline="\n") as handle:
-        for entry in results:
-            handle.write(json.dumps(entry) + "\n")
+    write_jsonl(sink, results)
     report = {
         "items": len(rows),
         "completions": len(results),

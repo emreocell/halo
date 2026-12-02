@@ -32,6 +32,7 @@ from docs_over_priors.build.splits import FAMILY_ORDER
 from docs_over_priors.catalog import LEVELS
 from docs_over_priors.catalog.in_place import MODULE, PRESENTATIONS
 from docs_over_priors.catalog.prompts import SYSTEM_MESSAGE
+from docs_over_priors.data_pipeline.jsonl import write_jsonl
 from docs_over_priors.eval import code_update_arena
 from docs_over_priors.eval.breakdown import Rate, pooled
 from docs_over_priors.harness.scoring import score_response
@@ -489,10 +490,7 @@ def write_outputs(result: dict, rows: list[dict], path: Path, completions_path: 
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(sanitize(result), indent=2, allow_nan=False) + "\n", encoding="utf-8")
     if completions_path is not None:
-        completions_path.parent.mkdir(parents=True, exist_ok=True)
-        with completions_path.open("w", encoding="utf-8", newline="\n") as handle:
-            for row in rows:
-                handle.write(json.dumps(row, ensure_ascii=True) + "\n")
+        write_jsonl(completions_path, rows)
 
 
 def run_external(

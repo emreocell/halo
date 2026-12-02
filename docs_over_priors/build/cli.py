@@ -1,7 +1,6 @@
 """Command line entry point: write a JSONL split and print per-family rejection rates and per-library counts."""
 
 import argparse
-import json
 import os
 import sys
 from collections import Counter
@@ -11,6 +10,7 @@ from docs_over_priors.build.generation import PRESENTATION_CHOICES, FamilyStats,
 from docs_over_priors.build.splits import SPLITS
 from docs_over_priors.catalog import LEVELS
 from docs_over_priors.catalog.in_place import MODULE
+from docs_over_priors.data_pipeline.jsonl import write_jsonl as write_jsonl
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -43,13 +43,6 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     if args.n < 0 or args.workers < 1:
         parser.error("--n must be non-negative and --workers at least 1")
     return args
-
-
-def write_jsonl(path: Path, rows: list[dict]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8", newline="\n") as handle:
-        for row in rows:
-            handle.write(json.dumps(row, ensure_ascii=True) + "\n")
 
 
 def format_report(stats: dict[str, FamilyStats], difficulty: int = 1) -> str:

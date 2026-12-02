@@ -658,6 +658,17 @@ def test_hostile_programs_time_out_fail_loudly_or_cannot_reach_the_network():
     assert cua.run_program(row, probe, True, FAST).all_passed
 
 
+def test_cua_program_exit_without_report_is_crashed(monkeypatch):
+    command = "import sys; sys.stdin.buffer.readline(); sys.stderr.write('aborted'); sys.exit(7)"
+    monkeypatch.setattr(cua.cua_program, "CHILD_COMMAND", command)
+
+    result = cua.run_program(cua_row(), GOOD_SOLUTION, True, FAST)
+
+    assert result == cua.ProgramRun(
+        "crashed", "", (), "ValueError: the result channel does not hold exactly one line from the child; aborted"
+    )
+
+
 def test_run_scores_both_conditions_and_reports_what_it_skipped(tmp_path, monkeypatch):
     rows = [
         cua_row("[math.sqrt]:[update-0]:[prog_syn-0]"),

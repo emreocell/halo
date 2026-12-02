@@ -1,25 +1,7 @@
-"""Train/eval separation: disjoint (family, function) pairs, disjoint seed ranges, held-out families.
+"""Assign family/function pairs and item seeds to disjoint train and eval splits.
 
-Pair rule. For a family seen in training, its eligible functions are sorted by
-name and every `EVAL_EVERY`-th one (indices 3, 7, 11, ...) is held out for eval;
-the rest train. A family held out of training (`seen_in_training` is False) has no
-train functions and offers all its eligible functions to eval. A (family, function)
-pair therefore lands in exactly one split. The same function can still appear in
-both splits under different families (`rename` in train, `default_flip` in eval,
-say); the pair is the unit that never crosses. Chained items draw every one of
-their mutated steps from the pairs of their own split.
-
-Seed rule. Train item seeds come from `SEED_RANGES["train"]` and eval item seeds
-from `SEED_RANGES["eval"]`, which do not overlap. Within a split, run seed S owns
-seeds `[start + S * SEEDS_PER_RUN, start + (S + 1) * SEEDS_PER_RUN)`, and each
-family owns a `SEEDS_PER_FAMILY` slice of that block, one seed per attempt, so
-rejected attempts burn their seed and a re-run reproduces them exactly. The
-difficulty level is not part of the seed; items of different levels built from
-one run seed share seeds, so mix levels by using different run seeds.
-
-Presentation. An in-place item draws only functions with a real standard-library
-target, so its pairs are a subset of its split's pairs and both rules hold
-unchanged; a split's family may have no such function, and then no in-place item.
+Every fourth eligible function by name goes to eval for families seen in training.
+Held-out families go entirely to eval. Presentation filters apply after the assignment.
 """
 
 from functools import cache
@@ -66,9 +48,7 @@ def split_families(split: str, presentation: str = MODULE) -> tuple[str, ...]:
 
 @cache
 def split_pairs(split: str) -> frozenset[tuple[str, str]]:
-    return frozenset(
-        (family, function.name) for family in FAMILY_ORDER for function in split_functions(family, split)
-    )
+    return frozenset((family, function.name) for family in FAMILY_ORDER for function in split_functions(family, split))
 
 
 def attempt_seed(split: str, run_seed: int, family_index: int, attempt: int) -> int:
