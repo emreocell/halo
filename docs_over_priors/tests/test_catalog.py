@@ -13,6 +13,7 @@ from docs_over_priors.catalog.plan import DOMAIN, LIBRARY, PARALLEL, PIPELINE, P
 from docs_over_priors.catalog.stages import STAGE_BY_FUNCTION
 from docs_over_priors.harness.expectations import suite_from_data
 from docs_over_priors.pool import POOL, POOL_BY_NAME
+from docs_over_priors.tests.golden_files import sha256_json
 
 PAIRS = [(family, function.name) for family in FAMILIES for function in POOL if FAMILIES[family].is_eligible(function)]
 SEEDS = (101, 102, 103, 104)
@@ -95,6 +96,54 @@ def test_generation_is_deterministic(pair):
     family, function = FAMILIES[pair[0]], POOL_BY_NAME[pair[1]]
     seed = next(seed for seed in SEEDS if _generates(family, function, seed))
     assert generate_item(family, function, seed) == generate_item(family, function, seed)
+
+
+KNOWN_ITEMS = {
+    ("rename", "batched", 3): ("516ffb8a3852", "7bfbfe1eec16", "8019ca817cd8", "6cc45205401f"),
+    ("arg_order", "nlargest", 4): ("6caf34bc23e6", "a38a2116c1b3", "1c31ece55932", "ab8795596eb6"),
+    ("default_flip", "linear_regression", 6): ("38ce1f948ed2", "e4920813c2bd", "107bf864ea77", "f52faaa0ffd5"),
+    ("deprecate_replace", "comb", 2): ("ce392c1ed3e8", "9ce7dd4a8883", "f7aa1ba1c458", "e78270706019"),
+}
+
+
+@pytest.mark.parametrize("known", KNOWN_ITEMS, ids=lambda known: "-".join(map(str, known)))
+def test_known_items_keep_their_exact_fields(known):
+    family, function, seed = known
+    item = generate_item(FAMILIES[family], POOL_BY_NAME[function], seed)
+    mutated = item.mutated
+    actual = (
+        sha256_json([mutated.doc, mutated.prompt])[:12],
+        sha256_json([mutated.shim_source, mutated.tests])[:12],
+        sha256_json(mutated.meta)[:12],
+        sha256_json([item.control.doc, item.control.shim_source, item.control.tests])[:12],
+    )
+    assert actual == KNOWN_ITEMS[known], "doc and prompt, shim and tests, meta, control twin"
+
+
+def test_a_known_chained_item_has_exactly_these_steps_and_solutions():
+    item = generate_item(FAMILIES["rename"], POOL_BY_NAME["batched"], 3)
+    mutated, control = item.mutated, item.control
+    assert mutated.meta["mutation"] == {"old_name": "batched", "new_name": "split_groups"}
+    assert [(step["family"], step["function"], step["mode"]) for step in mutated.meta["steps"]] == [
+        ("rename", "batched", DOMAIN),
+        ("semantic_tweak", "pairwise", LIBRARY),
+    ]
+    assert mutated.meta["doc_chars"] == 2289
+    body = "def solve(iterable, n, iterable_2):\n    main = lib_api.{}(iterable, n)\n"
+    tail = "    check = lib_api.pairwise(iterable_2)\n    return (main, check)\n"
+    header = "import lib_api\n\n\n"
+    assert mutated.reference_solution == header + body.format("split_groups") + tail
+    assert mutated.naive_solution == header + body.format("batched") + tail
+    assert control.reference_solution == mutated.naive_solution
+    assert mutated.tests["cases"][0] == {
+        "args": [[38, 49, 58, -13, 54, 34, 59, 2], 4, [3, 0, 28]],
+        "expected": {
+            "tuple": [
+                [{"tuple": [38, 49, 58, -13]}, {"tuple": [54, 34, 59, 2]}],
+                [{"tuple": [3, 0]}, {"tuple": [0, 28]}, {"tuple": [28, 3]}],
+            ]
+        },
+    }
 
 
 def _generates(family, function, seed) -> bool:
