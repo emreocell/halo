@@ -54,6 +54,17 @@ def test_forwards_cua_samples_to_eval_worker(tmp_path: Path, sample_args: list[s
     assert arguments[index + 1] == sample_count
 
 
+def test_external_takes_a_comma_list_and_repeated_flags_and_forwards_each_name(tmp_path: Path):
+    args = build_parser().parse_args(
+        ["eval", "--external", "natural,general", "--external", "humaneval", "--out", str(tmp_path / "result.json")]
+    )
+    arguments = build_request(args, "example", RUN_ID).options["arguments"]
+    forwarded = [arguments[index + 1] for index, name in enumerate(arguments) if name == "--external"]
+    assert forwarded == ["natural", "general", "humaneval"]
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["eval", "--external", "general,nope"])
+
+
 def test_stage_artifact_uri_is_scoped_to_workspace_and_kind():
     repo_id = "example/halo-dop-work"
     path = f"runs/train-{RUN_ID}/outputs/adapter"

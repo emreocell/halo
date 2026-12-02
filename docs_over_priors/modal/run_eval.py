@@ -13,7 +13,7 @@ result. The model comes from the public Hub, or from the merged SFT smoke model 
     modal run docs_over_priors/modal/run_eval.py --stage eval --presentation mixed --out result.json
     modal run docs_over_priors/modal/run_eval.py --stage eval --external code_update_arena --completions-out base.jsonl
     modal run docs_over_priors/modal/run_eval.py --stage eval --external code_update_arena --cua-samples 5
-    modal run docs_over_priors/modal/run_eval.py --stage eval --external code_update_arena,natural
+    modal run docs_over_priors/modal/run_eval.py --stage eval --external code_update_arena,natural,general,humaneval
     modal volume get halo-dop-smoke eval_out/base.jsonl ./base.jsonl
 
 `--model` takes `base`, `smoke-sft` or any Hub id or Volume path.
@@ -50,7 +50,7 @@ STDOUT_TAIL_CHARS = 6000
 # The Mistral-format copy of the weights is not what transformers reads.
 SKIPPED_MODEL_FILES = ["consolidated*.safetensors"]
 PRESENTATIONS = ("module", "in_place", "mixed")
-EXTERNAL_EVALS = ("code_update_arena", "natural")
+EXTERNAL_EVALS = ("code_update_arena", "natural", "general", "humaneval")
 
 REPO_ROOT = Path(__file__).resolve().parents[2] if modal.is_local() else Path(WORKSPACE)
 

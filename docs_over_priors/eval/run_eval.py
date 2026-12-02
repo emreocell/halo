@@ -34,7 +34,7 @@ from docs_over_priors.catalog import LEVELS
 from docs_over_priors.catalog.in_place import MODULE, PRESENTATIONS
 from docs_over_priors.catalog.prompts import SYSTEM_MESSAGE
 from docs_over_priors.data_pipeline.jsonl import write_jsonl
-from docs_over_priors.eval import code_update_arena
+from docs_over_priors.eval import code_update_arena, general_slice, humaneval
 from docs_over_priors.eval.breakdown import Rate, pooled
 from docs_over_priors.eval.hf_generation import Completion, HfGenerator, RenderingError
 from docs_over_priors.eval.settings import (
@@ -47,7 +47,12 @@ from docs_over_priors.eval.settings import (
 from docs_over_priors.harness.scoring import score_response
 from docs_over_priors.natural import evaluation as natural_evaluation
 
-EXTERNAL_EVALS = {"code_update_arena": code_update_arena, natural_evaluation.NAME: natural_evaluation}
+EXTERNAL_EVALS = {
+    "code_update_arena": code_update_arena,
+    natural_evaluation.NAME: natural_evaluation,
+    general_slice.NAME: general_slice,
+    humaneval.NAME: humaneval,
+}
 EXTERNAL_UNAVAILABLE_EXIT_CODE = 3
 # A completion is at most a few thousand characters; anything this long is a runaway the extractor never sees.
 MAX_RESPONSE_CHARS = 200_000
@@ -109,6 +114,18 @@ def _log(message: str) -> None:
     sys.stderr.flush()
 
 
+class ExternalNames(argparse.Action):
+    """Collect benchmark names from `--external a,b` and repeated `--external` flags, once each, in the order given."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        names = [name for name in re.split(r"[,\s]+", values) if name]
+        unknown = [name for name in names if name not in EXTERNAL_EVALS]
+        if unknown or not names:
+            parser.error(f"argument {option_string}: choose from {', '.join(sorted(EXTERNAL_EVALS))}, not {values!r}")
+        chosen = list(getattr(namespace, self.dest))
+        setattr(namespace, self.dest, chosen + [name for name in dict.fromkeys(names) if name not in chosen])
+
+
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="python -m docs_over_priors.eval.run_eval", description=__doc__)
     parser.add_argument("--model", required=True, help="Hugging Face Hub id or local directory (Mistral3 format)")
@@ -135,13 +152,18 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--external",
-        choices=sorted(EXTERNAL_EVALS),
-        action="append",
+        action=ExternalNames,
         default=[],
-        help="also run an evaluation-only benchmark (code_update_arena downloads its data; natural needs no network)",
+        help=(
+            "also run evaluation-only benchmarks, comma-separated or repeated: "
+            f"{', '.join(sorted(EXTERNAL_EVALS))} (code_update_arena and humaneval download their data; "
+            "natural and general need no network)"
+        ),
     )
     code_update_arena.add_arguments(parser)
     natural_evaluation.add_arguments(parser)
+    general_slice.add_arguments(parser)
+    humaneval.add_arguments(parser)
     args = parser.parse_args(argv)
     if len(set(args.seeds)) != len(args.seeds) or min(args.seeds) < 0:
         parser.error("--seeds must be distinct non-negative integers")
@@ -153,6 +175,10 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         parser.error("--cua-samples must be positive")
     if args.cua_samples > 1 and args.temperature == 0:
         parser.error("--cua-samples above 1 needs --temperature above 0: greedy decoding repeats one answer")
+    if args.humaneval_samples < 1:
+        parser.error("--humaneval-samples must be positive")
+    if args.humaneval_samples > 1 and args.temperature == 0:
+        parser.error("--humaneval-samples above 1 needs --temperature above 0: greedy decoding repeats one answer")
     return args
 
 
