@@ -10,6 +10,7 @@ from docs_over_priors.build.conflict_filter import GENERATION_FAILED, Verdict, c
 from docs_over_priors.build.splits import (
     FAMILY_ORDER,
     SEEDS_PER_FAMILY,
+    STDLIB,
     attempt_seed,
     split_families,
     split_functions,
@@ -27,7 +28,8 @@ PRESENTATION_CHOICES = (*PRESENTATIONS, MIXED)
 class FamilyStats:
     """Attempts of one family; `controls_kept` and `controls_dropped` count the unmutated twins.
 
-    `library_attempts` and `library_accepted` split the counts by the library of each attempt's primary function.
+    `library_attempts` and `library_accepted` split the counts by the library of each attempt's primary function,
+    `function_attempts` and `function_accepted` by that function.
     """
 
     attempts: int = 0
@@ -37,6 +39,8 @@ class FamilyStats:
     controls_dropped: int = 0
     library_attempts: Counter = field(default_factory=Counter)
     library_accepted: Counter = field(default_factory=Counter)
+    function_attempts: Counter = field(default_factory=Counter)
+    function_accepted: Counter = field(default_factory=Counter)
 
     @property
     def rejected(self) -> int:
@@ -58,32 +62,38 @@ class Attempt:
     presentation: str = MODULE
 
 
-def family_quotas(n: int, split: str = "train", presentation: str = MODULE) -> dict[str, int]:
+def family_quotas(n: int, split: str = "train", presentation: str = MODULE, pools: str = STDLIB) -> dict[str, int]:
     """Split `n` items across the split's families as evenly as possible; earlier families take the remainder."""
-    families = split_families(split, presentation)
+    families = split_families(split, presentation, pools)
     base, extra = divmod(n, len(families))
     return {family: base + (index < extra) for index, family in enumerate(families)}
 
 
-def attempt_presentation(presentation: str, family_name: str, split: str, seed: int) -> str:
+def attempt_presentation(presentation: str, family_name: str, split: str, seed: int, pools: str = STDLIB) -> str:
     """The presentation of one attempt; `mixed` draws in-place with probability one half, seeded by the attempt.
 
     A family without in-place functions in the split always draws `module` under `mixed`.
     """
     if presentation != MIXED:
         return presentation
-    if not split_functions(family_name, split, IN_PLACE):
+    if not split_functions(family_name, split, IN_PLACE, pools):
         return MODULE
     return IN_PLACE if random.Random(f"presentation-{seed}").random() < 0.5 else MODULE
 
 
 def run_attempt(
-    family_name: str, split: str, seed: int, difficulty: int, controls: bool, presentation: str = MODULE
+    family_name: str,
+    split: str,
+    seed: int,
+    difficulty: int,
+    controls: bool,
+    presentation: str = MODULE,
+    pools: str = STDLIB,
 ) -> Attempt:
-    chosen = attempt_presentation(presentation, family_name, split, seed)
-    function = random.Random(f"select-{seed}").choice(split_functions(family_name, split, chosen))
+    chosen = attempt_presentation(presentation, family_name, split, seed, pools)
+    function = random.Random(f"select-{seed}").choice(split_functions(family_name, split, chosen, pools))
     try:
-        item = generate_item(FAMILIES[family_name], function, seed, difficulty, split_pairs(split), chosen)
+        item = generate_item(FAMILIES[family_name], function, seed, difficulty, split_pairs(split, pools), chosen)
     except ValueError as error:
         verdict = Verdict(reason=GENERATION_FAILED, detail=str(error))
         return Attempt(seed, function.name, function.library, verdict, presentation=chosen)
@@ -142,6 +152,7 @@ def generate_dataset(
     difficulty: int = 1,
     controls: bool = False,
     presentation: str = MODULE,
+    pools: str = STDLIB,
 ) -> tuple[list[dict], dict[str, FamilyStats]]:
     """Return `n` accepted rows (family-balanced) and per-family attempt statistics.
 
@@ -150,12 +161,13 @@ def generate_dataset(
     batches, but acceptance is decided in seed order, so the result does not depend
     on `workers`. Statistics count only the attempts up to the last accepted row of
     each family. `presentation` is one of `PRESENTATION_CHOICES`; under `in_place`
-    only the families with in-place functions in the split take part.
+    only the families with in-place functions in the split take part. `pools` is one of `POOL_CHOICES`:
+    the standard library (default), numpy or both.
     """
     if presentation not in PRESENTATION_CHOICES:
         raise ValueError(f"unknown presentation {presentation!r}; expected one of {PRESENTATION_CHOICES}")
     rows: list[dict] = []
-    quotas = family_quotas(n, split, presentation)
+    quotas = family_quotas(n, split, presentation, pools)
     stats = {family: FamilyStats() for family in quotas}
     with ThreadPoolExecutor(max_workers=workers) as executor:
         for family_name, quota in quotas.items():
@@ -178,17 +190,20 @@ def generate_dataset(
                     repeat(difficulty),
                     repeat(controls),
                     repeat(presentation),
+                    repeat(pools),
                 )
                 for attempt in attempts:
                     if family_stats.accepted == quota:
                         break
                     family_stats.attempts += 1
                     family_stats.library_attempts[attempt.library] += 1
+                    family_stats.function_attempts[attempt.function] += 1
                     if not attempt.verdict.accepted:
                         family_stats.rejections[attempt.verdict.reason] += 1
                         continue
                     family_stats.accepted += 1
                     family_stats.library_accepted[attempt.library] += 1
+                    family_stats.function_accepted[attempt.function] += 1
                     row = build_row(family_name, split, attempt, difficulty)
                     rows.append(row)
                     if attempt.control_verdict is None:

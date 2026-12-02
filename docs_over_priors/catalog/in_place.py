@@ -48,7 +48,7 @@ class InPlaceTarget:
 # defaults. Left out: wrappers that convert the result (an iterator turned into a list, rounding, a field of a
 # named tuple), compositions of several calls, and functions whose real parameters are named differently
 # (`capwords` takes `s`, `ldexp` takes `x` and `i`).
-IN_PLACE_TARGETS: dict[str, InPlaceTarget] = {
+STDLIB_IN_PLACE_TARGETS: dict[str, InPlaceTarget] = {
     "bisect_left": InPlaceTarget(
         "bisect",
         "bisect_left",
@@ -228,6 +228,244 @@ IN_PLACE_TARGETS: dict[str, InPlaceTarget] = {
         ),
     ),
 }
+
+# Bare calls of the NumPy callable that expose a leading subset of its parameters, with the real names, order and
+# defaults; items that use them import numpy (see `harness.numpy_surface`).
+NUMPY_IN_PLACE_TARGETS: dict[str, InPlaceTarget] = {
+    "cumsum": InPlaceTarget(
+        "numpy",
+        "cumsum",
+        "adds up the elements of an array cumulatively",
+        scenarios=(
+            Scenario("A cashier tool turns daily takings into running balances.", "running_balance"),
+            Scenario("A fitness app shows distance covered after each interval of a workout.", "distance_so_far"),
+        ),
+    ),
+    "cumprod": InPlaceTarget(
+        "numpy",
+        "cumprod",
+        "multiplies the elements of an array cumulatively",
+        scenarios=(
+            Scenario("A savings model compounds a chain of growth factors.", "compounded_growth"),
+            Scenario("A reliability report chains survival rates across stages.", "chained_survival"),
+        ),
+    ),
+    "diff": InPlaceTarget(
+        "numpy",
+        "diff",
+        "takes the differences between consecutive elements of an array",
+        scenarios=(
+            Scenario("A trading dashboard shows the change between consecutive closing prices.", "price_moves"),
+            Scenario("A thermostat log reports the temperature change between readings.", "reading_changes"),
+        ),
+    ),
+    "clip": InPlaceTarget(
+        "numpy",
+        "clip",
+        "limits the values of an array to an interval",
+        scenarios=(
+            Scenario("A photo tool keeps pixel intensities inside the displayable range.", "keep_in_range"),
+            Scenario("A sensor gateway caps readings at the limits of the instrument.", "cap_sensor_readings"),
+        ),
+    ),
+    "searchsorted": InPlaceTarget(
+        "numpy",
+        "searchsorted",
+        "finds where a value would be inserted into a sorted array to keep it sorted",
+        scenarios=(
+            Scenario(
+                "A timetable app finds the slot a new departure takes among sorted times.", "find_departure_slot"
+            ),
+            Scenario("A grading tool finds where a score falls among sorted cut-offs.", "locate_grade_boundary"),
+        ),
+    ),
+    "percentile": InPlaceTarget(
+        "numpy",
+        "percentile",
+        "computes a percentile of the values of an array by linear interpolation",
+        scenarios=(
+            Scenario(
+                "A latency report states the response time that a given share of requests stay under.",
+                "latency_threshold",
+            ),
+            Scenario("A school report states the mark below which a given share of pupils fall.", "mark_cutoff"),
+        ),
+    ),
+    "median": InPlaceTarget(
+        "numpy",
+        "median",
+        "computes the median of the values of an array",
+        scenarios=(
+            Scenario("A housing report states the typical sale price of a district.", "typical_sale_price"),
+            Scenario("A weather summary states the typical rainfall of a month.", "typical_rainfall"),
+        ),
+    ),
+    "digitize": InPlaceTarget(
+        "numpy",
+        "digitize",
+        "places each value into the bin whose edges enclose it",
+        scenarios=(
+            Scenario("A tax tool assigns each income to its bracket.", "assign_bracket"),
+            Scenario("A shipping tool assigns each parcel weight to a price band.", "assign_price_band"),
+        ),
+    ),
+    "histogram": InPlaceTarget(
+        "numpy",
+        "histogram",
+        "counts values in equal-width bins over their range",
+        scenarios=(
+            Scenario("A survey tool tallies ages into equal-width groups.", "tally_age_groups"),
+            Scenario("A quality tool tallies part lengths into equal-width classes.", "tally_length_classes"),
+        ),
+    ),
+    "convolve": InPlaceTarget(
+        "numpy",
+        "convolve",
+        "computes the discrete linear convolution of two sequences",
+        scenarios=(
+            Scenario("A signal tool smooths a recording with a small weighting window.", "smooth_recording"),
+            Scenario("A dice calculator combines the outcome counts of two games.", "combine_outcome_counts"),
+        ),
+    ),
+    "interp": InPlaceTarget(
+        "numpy",
+        "interp",
+        "interpolates linearly between known points",
+        scenarios=(
+            Scenario("A tariff tool reads a price off a curve between published points.", "price_on_curve"),
+            Scenario(
+                "A calibration tool converts raw readings using measured reference points.", "calibrate_readings"
+            ),
+        ),
+    ),
+    "pad": InPlaceTarget(
+        "numpy",
+        "pad",
+        "adds values around the edges of an array",
+        scenarios=(
+            Scenario("A signal tool extends a recording at both ends before filtering it.", "extend_recording"),
+            Scenario("A layout tool adds margin cells around a row of items.", "add_row_margin"),
+        ),
+    ),
+    "roll": InPlaceTarget(
+        "numpy",
+        "roll",
+        "shifts the elements of an array cyclically",
+        scenarios=(
+            Scenario("A rota planner moves every employee to a later shift in a repeating cycle.", "advance_rota"),
+            Scenario("A playlist app rotates a queue of tracks.", "rotate_queue"),
+        ),
+    ),
+    "flip": InPlaceTarget(
+        "numpy",
+        "flip",
+        "reverses the order of the elements of an array",
+        scenarios=(
+            Scenario("A chart tool mirrors a table of values for display.", "mirror_table"),
+            Scenario("A game board tool turns a grid of cells around.", "turn_board"),
+        ),
+    ),
+    "repeat": InPlaceTarget(
+        "numpy",
+        "repeat",
+        "repeats each element of an array",
+        scenarios=(
+            Scenario("A scheduler holds every value of a daily plan for several periods.", "hold_each_value"),
+            Scenario("A banner tool stretches a pixel row to a larger size.", "stretch_pixels"),
+        ),
+    ),
+    "append": InPlaceTarget(
+        "numpy",
+        "append",
+        "adds values after the last element of an array",
+        scenarios=(
+            Scenario("A log tool attaches the newest readings to a table of past ones.", "attach_new_readings"),
+            Scenario("A report tool extends a table with late entries.", "extend_with_late_entries"),
+        ),
+    ),
+    "take": InPlaceTarget(
+        "numpy",
+        "take",
+        "picks the elements of an array at given indices",
+        scenarios=(
+            Scenario("A report tool pulls chosen rows from a table of results.", "pull_chosen_rows"),
+            Scenario("A sampler selects measurements at planned positions.", "sample_at_positions"),
+        ),
+    ),
+    "concatenate": InPlaceTarget(
+        "numpy",
+        "concatenate",
+        "joins several arrays along an existing axis",
+        scenarios=(
+            Scenario("A data loader merges batches of records into one table.", "merge_record_batches"),
+            Scenario("A report tool attaches a second table to the first.", "attach_second_table"),
+        ),
+    ),
+    "stack": InPlaceTarget(
+        "numpy",
+        "stack",
+        "joins equal-shaped arrays along a new axis",
+        scenarios=(
+            Scenario("A dashboard layers several equal-length series into one grid.", "layer_series"),
+            Scenario("A feature builder collects per-sensor vectors into one matrix.", "collect_sensor_vectors"),
+        ),
+    ),
+    "sort": InPlaceTarget(
+        "numpy",
+        "sort",
+        "returns a sorted copy of an array",
+        scenarios=(
+            Scenario("A leaderboard orders its scores without changing the originals.", "order_scores"),
+            Scenario("An inventory tool orders stock counts for a report.", "order_stock_counts"),
+        ),
+    ),
+    "argsort": InPlaceTarget(
+        "numpy",
+        "argsort",
+        "gives the indices that would sort an array",
+        scenarios=(
+            Scenario("A ranking tool reports the order in which entries would be listed.", "listing_order"),
+            Scenario("A scheduler reports which tasks to run first.", "run_order"),
+        ),
+    ),
+    "linspace": InPlaceTarget(
+        "numpy",
+        "linspace",
+        "generates evenly spaced numbers over an interval",
+        scenarios=(
+            Scenario("A plotting tool prepares evenly spaced sample points for an axis.", "axis_sample_points"),
+            Scenario("A test rig plans evenly spaced voltage steps.", "voltage_steps"),
+        ),
+    ),
+    "setdiff1d": InPlaceTarget(
+        "numpy",
+        "setdiff1d",
+        "finds the values of one array that are missing from another",
+        scenarios=(
+            Scenario("A stock tool lists the product codes that were not sold.", "unsold_codes"),
+            Scenario("A roll-call tool lists the ids of absent members.", "absent_members"),
+        ),
+    ),
+    "where": InPlaceTarget(
+        "numpy",
+        "where",
+        "chooses between two arrays element by element by a condition",
+        scenarios=(
+            Scenario("A pricing tool applies a sale price wherever a flag is set.", "apply_sale_price"),
+            Scenario("A cleaning step replaces flagged readings with fallback values.", "replace_flagged"),
+        ),
+    ),
+    "unique": InPlaceTarget(
+        "numpy",
+        "unique",
+        "finds the sorted distinct values of an array",
+        scenarios=(
+            Scenario("A catalogue tool lists the distinct sizes in stock.", "distinct_sizes"),
+            Scenario("A log tool lists the distinct error codes seen.", "distinct_error_codes"),
+        ),
+    ),
+}
+IN_PLACE_TARGETS: dict[str, InPlaceTarget] = {**STDLIB_IN_PLACE_TARGETS, **NUMPY_IN_PLACE_TARGETS}
 
 
 def pick_scenario(function: PoolFunction, rng: random.Random) -> Scenario:

@@ -2,9 +2,12 @@
 
 import copy
 import random
+import sys
 from collections.abc import Callable
 
 from docs_over_priors.catalog.plan import LIBRARY, PARALLEL, Plan, PlannedStep, control_plan
+from docs_over_priors.harness.wire import plainify
+from docs_over_priors.pool import NUMPY_LIBRARY
 
 
 def build_oracles(plan: Plan) -> tuple[list[Callable], list[Callable]]:
@@ -35,6 +38,13 @@ def project_arguments(plan: Plan, drawn: list[tuple]) -> tuple:
 
 
 def evaluate_plan(plan: Plan, functions: list[Callable], drawn: list[tuple]) -> object:
+    """The plan's result as plain values: a NumPy array or scalar becomes lists and Python numbers, as it does at
+    the sandbox boundary."""
+    numpy = sys.modules.get(NUMPY_LIBRARY)
+    return plainify(_evaluate(plan, functions, drawn), () if numpy is None else (numpy.ndarray, numpy.generic))
+
+
+def _evaluate(plan: Plan, functions: list[Callable], drawn: list[tuple]) -> object:
     carried: object = None
     outputs: list[object] = []
     for step, function, args in zip(plan.steps, functions, drawn, strict=True):

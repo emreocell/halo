@@ -24,7 +24,7 @@ from docs_over_priors.build.splits import (
     split_pairs,
 )
 from docs_over_priors.catalog import FAMILIES, generate, generate_item, plan, solutions
-from docs_over_priors.catalog.in_place import IN_PLACE, IN_PLACE_TARGETS, MODULE, real_view
+from docs_over_priors.catalog.in_place import IN_PLACE, IN_PLACE_TARGETS, MODULE, STDLIB_IN_PLACE_TARGETS, real_view
 from docs_over_priors.catalog.mutation import ApiView
 from docs_over_priors.catalog.prompts import SYSTEM_MESSAGE
 from docs_over_priors.catalog.semantic_tweak import TWEAKS
@@ -64,7 +64,7 @@ def observe(shim: str, candidate: str, *calls: tuple, status: str = RAN) -> list
     return [outcome.value if outcome.ok else f"error: {outcome.error}" for outcome in result.outcomes]
 
 
-@pytest.mark.parametrize("name", sorted(IN_PLACE_TARGETS))
+@pytest.mark.parametrize("name", sorted(STDLIB_IN_PLACE_TARGETS))
 def test_every_target_behaves_exactly_like_its_real_callable(name):
     function, target = POOL_BY_NAME[name], IN_PLACE_TARGETS[name]
     real = getattr(importlib.import_module(target.module), target.attribute)
@@ -75,7 +75,7 @@ def test_every_target_behaves_exactly_like_its_real_callable(name):
         assert type(actual) is type(expected) and actual == expected, args
 
 
-@pytest.mark.parametrize("name", sorted(IN_PLACE_TARGETS))
+@pytest.mark.parametrize("name", sorted(STDLIB_IN_PLACE_TARGETS))
 def test_every_target_signature_agrees_with_the_pool_parameters(name):
     function, target = POOL_BY_NAME[name], IN_PLACE_TARGETS[name]
     real = inspect.signature(getattr(importlib.import_module(target.module), target.attribute)).parameters
@@ -92,7 +92,7 @@ def test_every_target_signature_agrees_with_the_pool_parameters(name):
 
 
 def test_scenarios_and_rationales_cover_exactly_their_rosters():
-    assert tuple(IN_PLACE_TARGETS) == (
+    assert tuple(STDLIB_IN_PLACE_TARGETS) == (
         "bisect_left",
         "bisect_right",
         "comb",

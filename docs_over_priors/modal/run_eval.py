@@ -38,6 +38,7 @@ from docs_over_priors.eval.settings import (
     DEFAULT_SEEDS,
     DEFAULT_TEMPERATURE,
 )
+from docs_over_priors.harness.numpy_surface import CONTAINER_MARKER
 from docs_over_priors.modal.gpu_memory import measure_gpu_memory
 
 HALO_IMAGE = "public.ecr.aws/whitecircle/halo:hopper-1.3.0"
@@ -66,6 +67,7 @@ image = (
             "HF_HOME": f"{VOLUME_MOUNT}/hf",
             "HF_HUB_DISABLE_TELEMETRY": "1",
             "TMPDIR": f"{VOLUME_MOUNT}/tmp",
+            CONTAINER_MARKER: "1",
         }
     )
     .add_local_dir(
