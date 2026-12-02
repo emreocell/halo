@@ -70,6 +70,7 @@ def build_parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--batch-size", type=positive, default=run_eval.DEFAULT_BATCH_SIZE)
     evaluate.add_argument("--external", choices=sorted(run_eval.EXTERNAL_EVALS), action="append", default=[])
     evaluate.add_argument("--cua-n", type=nonnegative, default=run_eval.code_update_arena.DEFAULT_ITEMS)
+    evaluate.add_argument("--cua-samples", type=positive, default=1)
     evaluate.add_argument("--completions-out", type=Path)
     sample = subparsers.add_parser("sample", help="Sample BF16 Ministral completions with vLLM")
     sample.add_argument("--input-path", "--dataset-path", type=Path)
@@ -117,6 +118,8 @@ def eval_arguments(args: argparse.Namespace) -> list[str]:
         str(args.batch_size),
         "--cua-n",
         str(args.cua_n),
+        "--cua-samples",
+        str(args.cua_samples),
     ]
     for external in args.external:
         arguments += ["--external", external]

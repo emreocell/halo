@@ -38,7 +38,7 @@ TYPE_OR_SHAPE = re.compile(
 class Sample:
     category: str
     passed: bool
-    upass: bool
+    upass: bool | None
 
 
 @dataclass(frozen=True)
@@ -63,8 +63,9 @@ class Outcome:
         return sum(sample.passed for sample in self.samples) / len(self.samples)
 
     @property
-    def upass_fraction(self) -> float:
-        return sum(sample.upass for sample in self.samples) / len(self.samples)
+    def upass_fraction(self) -> float | None:
+        decided = [sample.upass for sample in self.samples if sample.upass is not None]
+        return sum(decided) / len(decided) if decided else None
 
 
 def _calls_old_name(code: str, old: str, signature: str) -> bool:
@@ -253,7 +254,8 @@ def load_run(path: Path, generations: Path | None = None, arena: dict | None = N
             raise ValueError(f"{path}: invalid two-environment outcome for {key!r}")
         lines = (row["error"] or "").splitlines()
         row["error"] = lines[0] if lines else ""
-        collected.setdefault(key, {})[sample] = Sample(classify(row, arena_item), fresh, fresh and stale is False)
+        upass = None if stale_unrun else fresh and stale is False
+        collected.setdefault(key, {})[sample] = Sample(classify(row, arena_item), fresh, upass)
         labels[key] = (row["package"], row["update_type"])
     if answers:
         raise ValueError(f"{generations}: {len(answers)} unmatched generations")
@@ -321,7 +323,7 @@ def compare(baseline: dict, candidate: dict) -> dict:
             ("pass", before.pass_fraction, after.pass_fraction),
             ("upass", before.upass_fraction, after.upass_fraction),
         ):
-            if first != second:
+            if first is not None and second is not None and first != second:
                 entry = {"id": item_id, "before": before.category, "after": after.category}
                 if sampled:
                     entry |= {"before_fraction": first, "after_fraction": second}

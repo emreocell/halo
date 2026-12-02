@@ -23,6 +23,7 @@ import json
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -176,19 +177,21 @@ def evaluate(model: str, arguments: list[str], submitted_at: float) -> dict:
     entered = time.monotonic()
     queue_seconds = time.time() - submitted_at
     volume.reload()
-    out_path = f"{VOLUME_MOUNT}/eval/result-{int(time.time())}.json"
-    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     peaks: list[int] = []
     errors: list[str] = []
     stop = threading.Event()
     sampler = threading.Thread(target=sample_gpu_memory, args=(stop, peaks, errors), daemon=True)
-    sampler.start()
-    started = time.monotonic()
-    done = run_module("docs_over_priors.eval.run_eval", ["--model", model, "--out", out_path, *arguments])
-    wall_seconds = time.monotonic() - started
-    stop.set()
-    sampler.join()
-    result = json.loads(Path(out_path).read_text(encoding="utf-8")) if Path(out_path).is_file() else None
+    with tempfile.TemporaryDirectory(prefix="dop-eval-") as directory:
+        out_path = Path(directory) / "result.json"
+        sampler.start()
+        started = time.monotonic()
+        try:
+            done = run_module("docs_over_priors.eval.run_eval", ["--model", model, "--out", str(out_path), *arguments])
+        finally:
+            wall_seconds = time.monotonic() - started
+            stop.set()
+            sampler.join()
+        result = json.loads(out_path.read_text(encoding="utf-8")) if out_path.is_file() else None
     volume.commit()
     return {
         "returncode": done.returncode,
@@ -266,3 +269,5 @@ def main(
     else:
         raise SystemExit("stage must be probe, download, cua-references or eval")
     sys.stdout.write(json.dumps(result, indent=2) + "\n")
+    if stage in ("eval", "cua-references") and result["returncode"]:
+        raise SystemExit(result["returncode"])

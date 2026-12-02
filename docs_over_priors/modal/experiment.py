@@ -399,6 +399,9 @@ class Workspace:
         marker = self._marker(step)
         return marker.is_file() and json.loads(marker.read_text(encoding="utf-8")).get("token", "") == token
 
+    def clear_marker(self, step: str) -> None:
+        self._marker(step).unlink(missing_ok=True)
+
     def mark_done(self, step: str, seconds: float, token: str = "") -> None:
         marker = self._marker(step)
         marker.parent.mkdir(parents=True, exist_ok=True)
@@ -477,9 +480,22 @@ def verify_eval_result(
         status = result.get("external", {}).get(name, {}).get("status")
         if expected and status != "ok":
             raise StepFailed(f"{name} did not run (status {status!r}) in {path.name}")
-    if expect_external and expect_samples > 1:
+    if not expect_external:
+        return
+    cua = result["external"][EXTERNAL_EVAL]
+    scorable = cua.get("references", {}).get("scorable")
+    if type(scorable) is not int or scorable <= 0:
+        raise StepFailed(f"CodeUpdateArena requires a positive scorable count in {path.name}, got {scorable!r}")
+    conditions = cua.get("conditions", {})
+    if not isinstance(conditions, dict):
+        raise StepFailed(f"CodeUpdateArena has invalid conditions in {path.name}")
+    for condition in ("documented", "undocumented"):
+        record = conditions.get(condition)
+        if not isinstance(record, dict) or not record:
+            raise StepFailed(f"CodeUpdateArena has no {condition} condition record in {path.name}")
+    if expect_samples > 1:
         # A wrapper that drops the flag would silently run one sample per item.
-        scored_samples = result["external"][EXTERNAL_EVAL].get("samples", {}).get("per_item", 1)
+        scored_samples = cua.get("samples", {}).get("per_item", 1)
         if scored_samples != expect_samples:
             raise StepFailed(
                 f"{path.name} holds {scored_samples} CodeUpdateArena samples per item, not {expect_samples}"
@@ -585,6 +601,7 @@ class Experiment:
         if self.workspace.is_done(name, token) and all(path.is_file() for path in outputs):
             self.say(f"skip  {name} (finished earlier)")
             return
+        self.workspace.clear_marker(name)
         self.say(f"start {name}")
         started = time.monotonic()
         action()
@@ -913,7 +930,11 @@ class Experiment:
         spend = sum(CostLine(name, seconds).usd for name, seconds in gpu_steps.items())
         summary = {"step_seconds": timings, "gpu_step_seconds": gpu_steps, "approx_gpu_usd": round(spend, 2)}
         self.workspace.path("summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-        results = sorted(self.workspace.directory.glob("eval_*.json"))
+        results = []
+        for method in sorted(METHODS):
+            result = self.workspace.path(f"eval_{method}.json")
+            if result.is_file() and self.workspace.is_done(f"eval-{method}", self.settings.output_name(method)):
+                results.append(result)
         self.say(f"steps finished: {len(timings)}, GPU time billed about {spend:.2f} USD at list price")
         if results:
             self.say(

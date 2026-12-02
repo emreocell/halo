@@ -2,6 +2,7 @@
 
 from importlib import import_module
 from pathlib import Path
+from subprocess import CalledProcessError
 from types import SimpleNamespace
 from unittest.mock import Mock, create_autospec
 from zipfile import ZipFile
@@ -9,6 +10,7 @@ from zipfile import ZipFile
 import pytest
 
 hub = pytest.importorskip("huggingface_hub")
+bootstrap = import_module("docs_over_priors.hf_jobs.bootstrap")
 launcher = import_module("docs_over_priors.hf_jobs.__main__")
 workspace = import_module("docs_over_priors.hf_jobs.workspace")
 worker = import_module("docs_over_priors.hf_jobs.worker")
@@ -78,7 +80,7 @@ def test_download_refuses_to_replace_a_concurrent_writer(tmp_path: Path, monkeyp
     assert destination.read_text(encoding="utf-8") == '{"local": true}'
 
 
-def test_eval_retrieves_partial_output_and_returns_failure(tmp_path: Path, monkeypatch):
+def test_eval_retrieves_partial_output_and_returns_failure(tmp_path: Path, monkeypatch, capsys):
     api = create_autospec(hub.HfApi, instance=True)
     api.repo_info.return_value = SimpleNamespace(private=True, sha="revision")
     api.file_exists.side_effect = [True, False]
@@ -91,6 +93,27 @@ def test_eval_retrieves_partial_output_and_returns_failure(tmp_path: Path, monke
     )
     request = launcher.build_request(args, "owner", "a1b2c3d4e5f6")
     assert launcher.follow(api, request, "id", 0.03, cancel_on_exit=False) == 1
+    assert "Job id ended with status ERROR" in capsys.readouterr().err
     download.assert_called_once_with(
         api, request.repo_id, f"{request.prefix}/outputs/result.json", tmp_path / "eval.json", "revision"
     )
+
+
+def test_bootstrap_propagates_worker_exit_status(tmp_path: Path, monkeypatch, capsys):
+    api = Mock()
+    api.repo_info.return_value = SimpleNamespace(private=True)
+    bundle = tmp_path / "source.zip"
+    with ZipFile(bundle, "w") as archive:
+        archive.writestr("docs_over_priors/__init__.py", "")
+    monkeypatch.setattr(bootstrap, "HfApi", Mock(return_value=api))
+    monkeypatch.setattr(bootstrap, "hf_hub_download", Mock(return_value=str(bundle)))
+    monkeypatch.setattr(bootstrap.ctypes, "CDLL", Mock(return_value=SimpleNamespace(prctl=Mock(return_value=0))))
+    monkeypatch.setattr(bootstrap.sys, "argv", ["bootstrap", "owner/data", "runs/eval", "revision"])
+    child = Mock(side_effect=CalledProcessError(7, ["python", "-m", "docs_over_priors.hf_jobs.worker"]))
+    monkeypatch.setattr(bootstrap.subprocess, "run", child)
+
+    with pytest.raises(SystemExit) as failure:
+        bootstrap.main()
+
+    assert failure.value.code == 7
+    assert "Job worker exited with status 7" in capsys.readouterr().err

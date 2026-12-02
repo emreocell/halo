@@ -66,9 +66,10 @@ def follow(api: HfApi, request: Request, job_id: str, price: float, *, cancel_on
         write_progress(
             f"HF running duration {running}s, running-time compute estimate ${estimated_cost(running, price):.4f}"
         )
-    completed = str(job.status.stage) == "COMPLETED"
+    terminal_stage = str(job.status.stage)
+    completed = terminal_stage == "COMPLETED"
     if not completed:
-        sys.stderr.write(f"Job {job_id} did not complete. Inspect its logs in HF Jobs.\n")
+        sys.stderr.write(f"Job {job_id} ended with status {terminal_stage}. Inspect its logs in HF Jobs.\n")
         if request.stage != "eval":
             return 1
     info = api.repo_info(request.repo_id, repo_type="dataset")
