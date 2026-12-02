@@ -10,7 +10,14 @@ from docs_over_priors.pool.text_ops import TEXT_FUNCTIONS
 
 POOL: tuple[PoolFunction, ...] = tuple(
     sorted(
-        (*SEQUENCE_FUNCTIONS, *NUMERIC_FUNCTIONS, *TEXT_FUNCTIONS, *CALENDAR_FUNCTIONS, *POSITION_FUNCTIONS, *ITERATION_FUNCTIONS),
+        (
+            *SEQUENCE_FUNCTIONS,
+            *NUMERIC_FUNCTIONS,
+            *TEXT_FUNCTIONS,
+            *CALENDAR_FUNCTIONS,
+            *POSITION_FUNCTIONS,
+            *ITERATION_FUNCTIONS,
+        ),
         key=lambda function: function.name,
     )
 )

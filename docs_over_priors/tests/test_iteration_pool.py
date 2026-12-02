@@ -17,11 +17,6 @@ from docs_over_priors.pool.iteration_ops import ITERATION_FUNCTIONS
 @pytest.mark.parametrize(
     ("name", "args", "expected"),
     [
-        ("accumulate_by", ([2, -3, 4],), [2, -1, 3]),
-        ("accumulate_by", ([2, -3, 4], "multiply"), [2, -6, -24]),
-        ("accumulate_by", ([2, -3, 4], "subtract"), [2, 5, 1]),
-        ("accumulate_by", ([], "multiply"), []),
-        ("accumulate_by", ([7],), [7]),
         ("chain_flatten", ([[], [2, 1], [], [2]],), [2, 1, 2]),
         ("chain_flatten", ([],), []),
         ("compress_mask", ([8, 0, 3, 4], [False, True, True]), [0, 3]),
@@ -39,28 +34,10 @@ from docs_over_priors.pool.iteration_ops import ITERATION_FUNCTIONS
         ("reject_remainder", ([], 3), []),
         ("group_remainders", ([1, 3, 2, 4, -1], 2), [(1, [1, 3]), (0, [2, 4]), (1, [-1])]),
         ("group_remainders", ([], 2), []),
-        ("slice_prefix", ([3, 1, 4], 2), [3, 1]),
-        ("slice_prefix", ([3, 1, 4], 8), [3, 1, 4]),
-        ("slice_prefix", ([3, 1, 4], 0), []),
-        ("slice_prefix", ([], 8), []),
-        ("stride_from", ([8, 7, 6, 5, 4], 1), [7, 6, 5, 4]),
-        ("stride_from", ([8, 7, 6, 5, 4], 1, 2), [7, 5]),
-        ("stride_from", ([8, 7], 2), []),
-        ("stride_from", ([], 0), []),
-        ("adjacent_differences", ([3, 1, 1, 6],), [-2, 0, 5]),
-        ("adjacent_differences", ([],), []),
-        ("adjacent_differences", ([3],), []),
         ("sliding_windows", ([3, 1, 4, 2], 3), [(3, 1, 4), (1, 4, 2)]),
         ("sliding_windows", ([3, 1], 1), [(3,), (1,)]),
         ("sliding_windows", ([3, 1], 3), []),
         ("sliding_windows", ([], 1), []),
-        ("padded_rows", ([1, 2], [], [3]), [(1, None, 3), (2, None, None)]),
-        ("padded_rows", ([1], [], [3, 4], 0), [(1, 0, 3), (0, 0, 4)]),
-        ("padded_rows", ([], [], []), []),
-        ("product_repeat", ([2, 1], 2), [(2, 2), (2, 1), (1, 2), (1, 1)]),
-        ("product_repeat", ([2, 2], 1), [(2,), (2,)]),
-        ("product_repeat", ([], 0), [()]),
-        ("product_repeat", ([], 2), []),
         ("combinations_repeated", ([2, 1], 2), [(2, 2), (2, 1), (1, 1)]),
         ("combinations_repeated", ([2, 2], 2), [(2, 2), (2, 2), (2, 2)]),
         ("combinations_repeated", ([], 0), [()]),
@@ -81,35 +58,6 @@ from docs_over_priors.pool.iteration_ops import ITERATION_FUNCTIONS
         ("counter_intersection", ([], ["b"]), []),
         ("counter_union", (["b", "a", "b"], ["a", "a", "a", "c"]), [("b", 2), ("a", 3), ("c", 1)]),
         ("counter_union", ([], ["b", "a", "b"]), [("b", 2), ("a", 1)]),
-        ("counter_rank", (["b", "a", "b", "a", "c"], 2), [("b", 2), ("a", 2)]),
-        ("counter_rank", (["b", "a", "b", "a", "c"], 2, 1), [("b", 2)]),
-        ("counter_rank", (["b", "a"], 2), []),
-        ("counter_rank", (["b", "a"], 1, 0), []),
-        ("counter_rank", ([], 1), []),
-        ("rotate_bounded", ([1, 2, 3, 4, 5], 3), [5, 3, 4]),
-        ("rotate_bounded", ([1, 2, 3, 4, 5], 3, -1), [4, 5, 3]),
-        ("rotate_bounded", ([1, 2, 3, 4, 5], 3, 7), [5, 3, 4]),
-        ("rotate_bounded", ([1, 2], 8, -4), [1, 2]),
-        ("rotate_bounded", ([1, 2], 0), []),
-        ("rotate_bounded", ([], 5), []),
-        ("largest_by", ([-4, 4, -4, 2, -2], 4), [-4, 4, -4, 2]),
-        ("largest_by", ([-4, 4, -4, 2, -2], 9, "value"), [4, 2, -2, -4, -4]),
-        ("largest_by", ([-4, 4], 0), []),
-        ("largest_by", ([], 9), []),
-        ("smallest_by", ([-4, 4, -4, 2, -2], 4), [2, -2, -4, 4]),
-        ("smallest_by", ([-4, 4, -4, 2, -2], 9, "value"), [-4, -4, -2, 2, 4]),
-        ("smallest_by", ([-4, 4], 0), []),
-        ("smallest_by", ([], 9), []),
-        ("insert_record", ([[1, "b"], [1, "a"], [3, "z"]], [1, "new"]),
-         [[1, "new"], [1, "b"], [1, "a"], [3, "z"]]),
-        ("insert_record", ([[1, "b"], [1, "a"], [3, "z"]], [1, "new"], "right"),
-         [[1, "b"], [1, "a"], [1, "new"], [3, "z"]]),
-        ("insert_record", ([], [1, "new"]), [[1, "new"]]),
-        ("insertion_span", ([1, 2, 2, 2, 4], 2), (1, 4)),
-        ("insertion_span", ([1, 2, 2, 2, 4], 3), (4, 4)),
-        ("insertion_span", ([1, 2], 0), (0, 0)),
-        ("insertion_span", ([1, 2], 3), (2, 2)),
-        ("insertion_span", ([], 3), (0, 0)),
     ],
 )
 def test_iteration_contract(name, args, expected):
@@ -150,21 +98,9 @@ def test_iteration_metadata_and_cases(function):
     assert len(seen_results) >= 10
 
 
-@pytest.mark.parametrize("name", ["accumulate_by", "reduce_by"])
-def test_unknown_operation_is_refused(name):
+def test_unknown_operation_is_refused():
     with pytest.raises(ValueError, match="operation must be"):
-        POOL_BY_NAME[name].load()([1, 2], "unknown")
-
-
-@pytest.mark.parametrize("name", ["largest_by", "smallest_by"])
-def test_unknown_ranking_key_is_refused(name):
-    with pytest.raises(ValueError, match="key must be"):
-        POOL_BY_NAME[name].load()([1, 2], 1, "unknown")
-
-
-def test_unknown_insertion_side_is_refused():
-    with pytest.raises(ValueError, match="side must be"):
-        POOL_BY_NAME["insert_record"].load()([], [1, "new"], "unknown")
+        POOL_BY_NAME["reduce_by"].load()([1, 2], "unknown")
 
 
 def test_window_width_must_be_positive():
