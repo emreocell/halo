@@ -27,9 +27,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from docs_over_priors.build.generation import FamilyStats, generate_dataset
+from docs_over_priors.build.generation import PRESENTATION_CHOICES, FamilyStats, generate_dataset
 from docs_over_priors.build.splits import FAMILY_ORDER
 from docs_over_priors.catalog import LEVELS
+from docs_over_priors.catalog.in_place import MODULE, PRESENTATIONS
 from docs_over_priors.catalog.prompts import SYSTEM_MESSAGE
 from docs_over_priors.eval import code_update_arena
 from docs_over_priors.eval.breakdown import Rate, pooled
@@ -50,6 +51,11 @@ DEFAULT_PROMPT_MARKERS = ("Le Chat", "The current date is", "knowledge base was 
 RENDER_PREVIEW_CHARS = 160
 MIB = 1024 * 1024
 
+
+def _presentation_slice(presentation: str, control: bool) -> Callable[[dict], bool]:
+    return lambda row: row["control"] == control and row["presentation"] == presentation
+
+
 # `family` is the family of the primary mutation, the one the item asks about. `family_seen` is only True when every
 # step of a multi-step item is a seen family, so "any unseen step" is wider than "primary family unseen".
 SLICES = {
@@ -63,6 +69,8 @@ SLICES = {
     "any_unseen_step_control": lambda row: row["control"] and not row["family_seen"],
     "all_steps_seen_control": lambda row: row["control"] and row["family_seen"],
     "control": lambda row: row["control"],
+    **{f"mutated_{presentation}": _presentation_slice(presentation, False) for presentation in PRESENTATIONS},
+    **{f"control_{presentation}": _presentation_slice(presentation, True) for presentation in PRESENTATIONS},
 }
 HEADLINES = ("primary_unseen_family_mutated", "any_unseen_step_mutated")
 # Names the result files and their readers used before the primary/any-step split; they always meant "any step".
@@ -101,6 +109,7 @@ class Settings:
     temperature: float
     batch_size: int
     workers: int
+    presentation: str = MODULE
 
 
 class RenderingError(RuntimeError):
@@ -126,6 +135,12 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE, help="0 decodes greedily")
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE, help="prompts per generate call")
     parser.add_argument("--workers", type=int, default=min(8, os.cpu_count() or 1), help="parallel sandbox runs")
+    parser.add_argument(
+        "--presentation",
+        choices=PRESENTATION_CHOICES,
+        default=MODULE,
+        help="item presentation; `mixed` reports the module and in-place slices side by side",
+    )
     parser.add_argument("--out", type=Path, default=None, help="result JSON (default: a file in the system temp dir)")
     parser.add_argument(
         "--completions-out", type=Path, default=None, help="optional JSONL with every scored row and its answer"
@@ -292,7 +307,9 @@ def build_item_sets(
     item_sets = {}
     for seed in settings.seeds:
         started = time.monotonic()
-        rows, stats = build_rows("eval", settings.items, seed, settings.workers, settings.difficulty, True)
+        rows, stats = build_rows(
+            "eval", settings.items, seed, settings.workers, settings.difficulty, True, settings.presentation
+        )
         for row in rows:
             check_system_message(row)
         item_sets[seed] = (rows, stats)
@@ -318,6 +335,7 @@ def score_row(row: dict, seed: int, completion: Completion) -> dict:
         "control": row["control"],
         "family_seen": meta["family_seen"],
         "primary_family_seen": meta["primary_family_seen"],
+        "presentation": meta.get("presentation", MODULE),
         "outcomes": [passed],
         "status": status,
         "detail": detail,
@@ -456,6 +474,8 @@ def default_output_path(settings: Settings) -> Path:
         f"{slug[-80:]}_d{settings.difficulty}_n{settings.items}_s{seeds}"
         f"_t{settings.temperature:g}_k{settings.max_new_tokens}.json"
     )
+    if settings.presentation != MODULE:
+        name = name.replace(".json", f"_p{settings.presentation}.json")
     return Path(tempfile.gettempdir()) / "docs_over_priors_eval" / name
 
 
@@ -507,6 +527,7 @@ def run_evaluation(settings: Settings, generator: Generator, item_sets: dict) ->
             "batch_size": settings.batch_size,
             "system_message": SYSTEM_MESSAGE,
             "split": "eval",
+            "presentation": settings.presentation,
         },
         **summarize(scored),
         "hygiene": summarize_hygiene(scored),
@@ -527,6 +548,7 @@ def main(argv: list[str] | None = None, *, load_generator=load_hf_generator, bui
         temperature=args.temperature,
         batch_size=args.batch_size,
         workers=args.workers,
+        presentation=args.presentation,
     )
     item_sets = build_item_sets(settings, build_rows)
     started = time.monotonic()

@@ -15,6 +15,7 @@ from collections.abc import Callable, Collection
 from dataclasses import dataclass
 
 from docs_over_priors.catalog.families import FAMILIES
+from docs_over_priors.catalog.in_place import IN_PLACE_TARGETS
 from docs_over_priors.catalog.mutation import Call, Mutation, MutationFamily, fill, refs, required_names, unchanged
 from docs_over_priors.catalog.stages import STAGE_BY_FUNCTION, Stage, choose_chain
 from docs_over_priors.pool import POOL, POOL_BY_NAME, PoolFunction
@@ -111,12 +112,21 @@ def library_options(allowed: Allowed, taken: set[str]) -> list[tuple[MutationFam
     ]
 
 
-def build_plan(family: MutationFamily, function: PoolFunction, rng: random.Random, count: int, allowed: Allowed) -> Plan:
+def build_plan(
+    family: MutationFamily,
+    function: PoolFunction,
+    rng: random.Random,
+    count: int,
+    allowed: Allowed,
+    *,
+    in_place: bool = False,
+) -> Plan:
     """Choose the domain steps (a chain of up to `count` stages around `function`, or `function` alone), add a
     library step and mutate each.
 
     `allowed` limits which (family, function) pairs may be mutated, so a split keeps
-    its pairs apart; None allows every eligible pair.
+    its pairs apart; None allows every eligible pair. `in_place` words the library
+    step by what its standard-library function does instead of by its name.
     """
     usable = {
         candidate.name for candidate in POOL if any(is_allowed(other, candidate, allowed) for other in FAMILIES.values())
@@ -132,7 +142,7 @@ def build_plan(family: MutationFamily, function: PoolFunction, rng: random.Rando
             picks.append(Pick(family if chosen is function else rng.choice(options), chosen, stage))
     picks.append(_library_pick(picks, allowed, rng))
     mutations = [pick.family.mutate(pick.function, rng) for pick in picks]
-    return assemble(picks, mutations)
+    return assemble(picks, mutations, in_place=in_place)
 
 
 def _library_pick(domain: list[Pick], allowed: Allowed, rng: random.Random) -> Pick:
@@ -153,7 +163,7 @@ def _library_pick(domain: list[Pick], allowed: Allowed, rng: random.Random) -> P
     return Pick(family, function, None, LIBRARY)
 
 
-def assemble(picks: list[Pick], mutations: list[Mutation]) -> Plan:
+def assemble(picks: list[Pick], mutations: list[Mutation], *, in_place: bool = False) -> Plan:
     layout = PIPELINE if picks[-1].stage is not None else PARALLEL
     used: set[str] = set()
     solve_params: list[tuple[int, str]] = []
@@ -176,7 +186,7 @@ def assemble(picks: list[Pick], mutations: list[Mutation]) -> Plan:
             solve_params.append((index, param.name))
         target = _target(index, len(picks), layout)
         step = PlannedStep(pick.family, pick.function, mutation, binding, target, carried, "", pick.mode)
-        steps.append(dataclasses.replace(step, clause=_clause(step, pick.stage, layout)))
+        steps.append(dataclasses.replace(step, clause=_clause(step, pick.stage, layout, in_place)))
         previous = target
     return Plan(tuple(steps), tuple(solve_params), compose_task(steps, picks[0].stage, layout), layout)
 
@@ -187,13 +197,21 @@ def _target(index: int, total: int, layout: str) -> str:
     return "result" if index == total - 1 else f"step{index + 1}"
 
 
-def _clause(step: PlannedStep, stage: Stage | None, layout: str) -> str:
+def _clause(step: PlannedStep, stage: Stage | None, layout: str, in_place: bool) -> str:
     if step.mode == LIBRARY:
-        return _library_clause(step, layout)
+        return _in_place_library_clause(step, layout) if in_place else _library_clause(step, layout)
     if stage is None:
         return ""
     clause = fill(stage.clause, step.binding)
     return f"{clause} ({step.mutation.task_note})" if step.mutation.task_note else clause
+
+
+def _argument_names(step: PlannedStep) -> list[str]:
+    return [
+        f"`{step.binding[param]}`" if step.binding[param] == param else f"`{step.binding[param]}` as its `{param}`"
+        for param in required_names(step.function)
+        if param != step.carried
+    ]
 
 
 def _library_clause(step: PlannedStep, layout: str) -> str:
@@ -202,13 +220,20 @@ def _library_clause(step: PlannedStep, layout: str) -> str:
     if layout == PARALLEL:
         arguments = ", ".join(step.binding[param] for param in required_names(step.function))
         return f"the value `lib_api.{name}({arguments})` returns, {defaults}"
-    extras = [
-        f"`{step.binding[param]}`" if step.binding[param] == param else f"`{step.binding[param]}` as its `{param}`"
-        for param in required_names(step.function)
-        if param != step.carried
-    ]
+    extras = _argument_names(step)
     tail = f" together with {' and '.join(extras)}" if extras else ""
     return f"pass that to `lib_api.{name}`{tail} and keep what it returns, {defaults}"
+
+
+def _in_place_library_clause(step: PlannedStep, layout: str) -> str:
+    target = IN_PLACE_TARGETS[step.function.name]
+    function = f"the `{target.module}` function that {target.role}, as updated in the notice above,"
+    defaults = "leaving every optional parameter at its documented default"
+    arguments = " and ".join(_argument_names(step))
+    if layout == PARALLEL:
+        return f"the value returned for {arguments} by {function} {defaults}"
+    tail = f" together with {arguments}" if arguments else ""
+    return f"pass that{tail} to {function} and keep what it returns, {defaults}"
 
 
 def compose_task(steps: list[PlannedStep], first_stage: Stage | None, layout: str) -> str:

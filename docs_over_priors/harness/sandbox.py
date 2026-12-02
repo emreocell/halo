@@ -1,4 +1,4 @@
-"""Run untrusted candidate code in a separate, resource-limited process and collect what `solve` returned.
+"""Run untrusted candidate code in a separate, resource-limited process and collect what its entry point returned.
 
 Trust split: the child receives the shim, the candidate and the call arguments,
 never an expected value. It answers with plain values on a pipe that the parent
@@ -30,6 +30,7 @@ from pathlib import Path
 
 from docs_over_priors.harness import wire
 from docs_over_priors.harness.containment import IS_WINDOWS, ContainedProcess
+from docs_over_priors.harness.expectations import DEFAULT_ENTRY_POINT
 from docs_over_priors.harness.screening import ALLOWED_IMPORTS
 
 RUNNER_PATH = Path(__file__).with_name("sandbox_runner.py")
@@ -63,7 +64,7 @@ DEFAULT_LIMITS = SandboxLimits()
 
 @dataclass(frozen=True)
 class CallOutcome:
-    """What one `solve` call produced: a decoded plain value, or the error it raised."""
+    """What one entry-point call produced: a decoded plain value, or the error it raised."""
 
     ok: bool
     value: object = None
@@ -121,8 +122,9 @@ def run_in_sandbox(
     shim_source: str,
     calls: list[list],
     limits: SandboxLimits = DEFAULT_LIMITS,
+    entry_point: str = DEFAULT_ENTRY_POINT,
 ) -> SandboxResult:
-    """Call the candidate's `solve(*args)` once per entry of `calls` in a fresh, contained subprocess.
+    """Call the candidate's `entry_point(*args)` once per entry of `calls` in a fresh, contained subprocess.
 
     This does not screen the source: callers that handle model output run
     `find_violations` first (see `scoring`).
@@ -132,6 +134,7 @@ def run_in_sandbox(
         "nonce": nonce,
         "shim": shim_source,
         "candidate": candidate_source,
+        "entry_point": entry_point,
         "calls": [wire.encode(list(args)) for args in calls],
         "memory_bytes": limits.memory_bytes,
         "cpu_seconds": limits.cpu_seconds,

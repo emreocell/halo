@@ -63,7 +63,7 @@ def rows_by_seed():
 
 
 def stub_build_rows(rows_by_seed):
-    def build(split, n, seed, workers, difficulty, controls):
+    def build(split, n, seed, workers, difficulty, controls, presentation="module"):
         stats = {family: FamilyStats(attempts=1, accepted=1) for family in (SEEN_FAMILY, UNSEEN_FAMILY)}
         return rows_by_seed[seed], stats
 
@@ -193,6 +193,7 @@ def scored_row(family, *, family_seen, primary_family_seen, control, passed):
         "control": control,
         "family_seen": family_seen,
         "primary_family_seen": primary_family_seen,
+        "presentation": "module",
         "outcomes": [passed],
     }
 
@@ -395,6 +396,8 @@ def test_default_output_path_is_outside_the_repository_and_named_after_the_model
     assert first != run_eval.default_output_path(Settings("scripted/model", (1, 2), 3, 9, 700, 0.7, 4, 2))
     assert first != run_eval.default_output_path(Settings("scripted/model", (1, 2), 3, 8, 700, 0.3, 4, 2))
     assert first != run_eval.default_output_path(Settings("scripted/model", (1, 2), 2, 8, 700, 0.7, 4, 2))
+    in_place = Settings("scripted/model", (1, 2), 3, 8, 700, 0.7, 4, 2, presentation="in_place")
+    assert first != run_eval.default_output_path(in_place)
 
 
 def test_each_seed_builds_its_own_eval_block_deterministically():

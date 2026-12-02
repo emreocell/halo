@@ -1,14 +1,16 @@
-"""Command line entry point: write a JSONL split and print per-family rejection rates."""
+"""Command line entry point: write a JSONL split and print per-family rejection rates and per-library counts."""
 
 import argparse
 import json
 import os
 import sys
+from collections import Counter
 from pathlib import Path
 
-from docs_over_priors.build.generation import FamilyStats, generate_dataset
+from docs_over_priors.build.generation import PRESENTATION_CHOICES, FamilyStats, generate_dataset
 from docs_over_priors.build.splits import SPLITS
 from docs_over_priors.catalog import LEVELS
+from docs_over_priors.catalog.in_place import MODULE
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -29,6 +31,13 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--controls",
         action="store_true",
         help="follow every accepted item with its twin over the unmutated API (`control: true`)",
+    )
+    parser.add_argument(
+        "--presentation",
+        choices=PRESENTATION_CHOICES,
+        default=MODULE,
+        help="document the fictional lib_api (module), update the real standard library in place (in_place), "
+        "or draw one of the two per attempt with equal odds (mixed)",
     )
     args = parser.parse_args(argv)
     if args.n < 0 or args.workers < 1:
@@ -54,17 +63,25 @@ def format_report(stats: dict[str, FamilyStats], difficulty: int = 1) -> str:
             f"{difficulty:>5} {family:<18}{family_stats.attempts:>9}{family_stats.accepted:>9}"
             f"{family_stats.rejected:>9}{family_stats.rejection_rate:>11.1%}  {reasons}"
         )
+    attempts = sum((family_stats.library_attempts for family_stats in stats.values()), Counter())
+    accepted = sum((family_stats.library_accepted for family_stats in stats.values()), Counter())
+    lines.append(f"{'level':>5} {'library':<18}{'attempts':>9}{'accepted':>9}")
+    lines.extend(
+        f"{difficulty:>5} {library:<18}{attempts[library]:>9}{accepted[library]:>9}" for library in sorted(attempts)
+    )
     return "\n".join(lines)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    rows, stats = generate_dataset(args.split, args.n, args.seed, args.workers, args.difficulty, args.controls)
+    rows, stats = generate_dataset(
+        args.split, args.n, args.seed, args.workers, args.difficulty, args.controls, args.presentation
+    )
     write_jsonl(args.out, rows)
     controls = sum(row["control"] for row in rows)
     sys.stdout.write(
         f"split={args.split} items={len(rows) - controls} controls={controls} seed={args.seed} "
-        f"difficulty={args.difficulty} out={args.out}\n"
+        f"difficulty={args.difficulty} presentation={args.presentation} out={args.out}\n"
         f"{format_report(stats, args.difficulty)}\n"
     )
     return 0

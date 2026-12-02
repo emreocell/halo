@@ -16,11 +16,16 @@ family owns a `SEEDS_PER_FAMILY` slice of that block, one seed per attempt, so
 rejected attempts burn their seed and a re-run reproduces them exactly. The
 difficulty level is not part of the seed; items of different levels built from
 one run seed share seeds, so mix levels by using different run seeds.
+
+Presentation. An in-place item draws only functions with a real standard-library
+target, so its pairs are a subset of its split's pairs and both rules hold
+unchanged; a split's family may have no such function, and then no in-place item.
 """
 
 from functools import cache
 
 from docs_over_priors.catalog import FAMILIES
+from docs_over_priors.catalog.in_place import IN_PLACE, MODULE, is_in_place_function
 from docs_over_priors.pool import POOL, PoolFunction
 
 SPLITS = ("train", "eval")
@@ -35,17 +40,28 @@ SEEDS_PER_RUN = 100_000
 SEEDS_PER_FAMILY = 3_000
 
 
-def split_functions(family_name: str, split: str) -> tuple[PoolFunction, ...]:
-    """The pool functions `family_name` may use in `split`, ordered by name."""
+def split_functions(family_name: str, split: str, presentation: str = MODULE) -> tuple[PoolFunction, ...]:
+    """The pool functions `family_name` may use in `split` and `presentation`, ordered by name."""
     if split not in SPLITS:
         raise ValueError(f"unknown split {split!r}; expected one of {SPLITS}")
     family = FAMILIES[family_name]
     eligible = [function for function in POOL if family.is_eligible(function)]
     if not family.seen_in_training:
-        return tuple(eligible) if split == "eval" else ()
-    held_out = {function.name for index, function in enumerate(eligible) if index % EVAL_EVERY == EVAL_EVERY - 1}
-    wanted_eval = split == "eval"
-    return tuple(function for function in eligible if (function.name in held_out) == wanted_eval)
+        chosen = eligible if split == "eval" else []
+    else:
+        held_out = {function.name for index, function in enumerate(eligible) if index % EVAL_EVERY == EVAL_EVERY - 1}
+        chosen = [function for function in eligible if (function.name in held_out) == (split == "eval")]
+    # Filtered after the hold-out is drawn, so the presentation never moves a pair between splits.
+    if presentation == IN_PLACE:
+        chosen = [function for function in chosen if is_in_place_function(function)]
+    return tuple(chosen)
+
+
+def split_families(split: str, presentation: str = MODULE) -> tuple[str, ...]:
+    """The families that can supply items of `split` in `presentation`."""
+    if presentation != IN_PLACE:
+        return SPLIT_FAMILIES[split]
+    return tuple(family for family in SPLIT_FAMILIES[split] if split_functions(family, split, IN_PLACE))
 
 
 @cache

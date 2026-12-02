@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from docs_over_priors.pool import Param, PoolFunction
 
 PLACEHOLDER = re.compile(r"<([a-z][a-z0-9_]*)>")
+LIB_API = "lib_api"
 
 Behaviour = Callable[[Callable], Callable]
 
@@ -30,7 +31,7 @@ class ApiView:
 
 @dataclass(frozen=True)
 class Call:
-    """A call to a lib_api function plus the statements that bring its value back to the original shape.
+    """A call to a library function plus the statements that bring its value back to the original shape.
 
     Texts are templates: `<param>` names the solve-side variable that holds the
     original parameter `param`, and `<result>` the variable that receives the value.
@@ -40,10 +41,11 @@ class Call:
     args: tuple[str, ...]
     after: tuple[str, ...] = ()
 
-    def render(self, binding: Mapping[str, str], target: str) -> list[str]:
+    def render(self, binding: Mapping[str, str], target: str, owner: str = LIB_API) -> list[str]:
+        """Statements that call the function as an attribute of the imported module `owner`."""
         names = {**binding, "result": target}
         arguments = ", ".join(fill(arg, names) for arg in self.args)
-        return [f"{target} = lib_api.{self.name}({arguments})", *(fill(line, names) for line in self.after)]
+        return [f"{target} = {owner}.{self.name}({arguments})", *(fill(line, names) for line in self.after)]
 
 
 def fill(template: str, names: Mapping[str, str]) -> str:
