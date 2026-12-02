@@ -111,11 +111,14 @@ def _renumbered(rule: IndexRule, names: tuple[str, ...]) -> Behaviour:
 
     def behaviour(original: Callable) -> Callable:
         def mutated(*args):
-            shifted = [arg - rule.inputs[name] if name in rule.inputs else arg for name, arg in zip(names, args, strict=True)]
+            shifted = [
+                arg - rule.inputs[name] if name in rule.inputs else arg for name, arg in zip(names, args, strict=True)
+            ]
             result = original(*shifted)
             if rule.list_result:
                 return [position + rule.result for position in result]
-            return result + rule.result
+            # Rules with no result offset return elements or lists, which cannot be added to.
+            return result + rule.result if rule.result else result
 
         return mutated
 
