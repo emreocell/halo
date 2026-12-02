@@ -1,38 +1,21 @@
-"""CodeUpdateArena adapter: an evaluation-only transfer benchmark, never used for training.
+"""Select CodeUpdateArena items and score solutions against fresh and stale APIs.
 
-CodeUpdateArena (leo-liuzy/CodeUpdateArena, MIT licence; Liu et al., arXiv 2407.06249)
-pairs a synthetic update of a library function with a programming task that needs
-it. A program is the update's implementation, an optional patch of the real library,
-the model's solution and the task's unit tests, executed in a throwaway interpreter.
-
-Headline metric, UPass: every test passes with the update applied (fresh environment)
-and at least one test fails without it (stale environment). Also reported: plain
-pass in the fresh environment, with the update documented in the prompt and without
-it, per package, and the UPass ceiling of the reference solutions. Items whose own
-reference solution does not pass in the fresh environment are not scored, and so
-are those whose libraries are not installed; both are counted in the output.
-
-Needs network access once for the data (a local copy works through `--cua-data`).
-
-    python -m docs_over_priors.eval.code_update_arena --cua-n 150    # checks the reference solutions only
+UPass requires a fresh pass and a stale failure. Only items with a passing fresh
+reference enter the reported rates.
 """
 
 import argparse
 import ast
 import hashlib
-import importlib
 import json
 import math
 import os
 import random
 import re
-import secrets
-import socket
 import statistics
 import subprocess
 import sys
 import tempfile
-import threading
 import urllib.error
 import urllib.request
 from collections import Counter, defaultdict
@@ -41,13 +24,12 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
-from docs_over_priors.harness.containment import IS_WINDOWS, ContainedProcess
-from docs_over_priors.harness.sandbox import CappedReader
-
-try:
-    import resource
-except ImportError:  # Windows has no resource module; the parent applies a Job Object instead.
-    resource = None
+from docs_over_priors.data_pipeline.jsonl import decode_jsonl_lines
+from docs_over_priors.eval import cua_program
+from docs_over_priors.eval.cua_program import MAX_DETAIL_CHARS, ProgramLimits, child_environment, default_interpreter
+from docs_over_priors.eval.cua_program import RAN as RAN
+from docs_over_priors.eval.cua_program import STAGE_ERROR as STAGE_ERROR
+from docs_over_priors.eval.cua_program import ProgramRun as ProgramRun
 
 DATASET_URL = "https://huggingface.co/datasets/leo-liuzy/CodeUpdateArena/resolve/main/arena-ungrouped.jsonl"
 DATASET_FILE = "arena-ungrouped.jsonl"
@@ -81,12 +63,7 @@ PROBE_MODULES = ("numpy", "pandas", "sympy", "torch")
 HEAVY_PACKAGES = frozenset(PROBE_MODULES)
 FAST_TIMEOUT_SECONDS = 10.0
 HEAVY_TIMEOUT_SECONDS = 30.0
-MEMORY_BYTES = 8 * 1024**3
-FILE_BYTES = 16 * 1024**2
 MAX_RESULT_BYTES = 1024 * 1024
-MAX_STDERR_BYTES = 4096
-MAX_DETAIL_CHARS = 300
-DRAIN_SECONDS = 2.0
 WILSON_Z = 1.96
 
 MAX_SOURCE_CHARS = 20_000
@@ -124,14 +101,8 @@ BANNED_ATTRIBUTES = frozenset(
 )
 MISSING_MODULE = re.compile(r"No module named '([\w.]+)'")
 
-RAN = "ran"
-STAGE_ERROR = "stage_error"
 INFRA_STATUSES = frozenset({"timeout", "output_overflow", "crashed"})
 STALE_UNRUN = "stale_unrun"
-CHILD_COMMAND = (
-    "import sys; sys.path.insert(0, {root!r}); "
-    "from docs_over_priors.eval.code_update_arena import run_child; run_child()"
-)
 
 
 class ExternalEvalUnavailable(RuntimeError):
@@ -145,35 +116,6 @@ class Options:
     count: int
     max_new_tokens: int
     samples: int = 1
-
-
-@dataclass(frozen=True)
-class ProgramLimits:
-    timeout_seconds: float
-    memory_bytes: int = MEMORY_BYTES
-
-    @property
-    def cpu_seconds(self) -> int:
-        return math.ceil(self.timeout_seconds) + 1
-
-
-@dataclass(frozen=True)
-class ProgramRun:
-    """`status` is `ran` (stage `done`), `stage_error` (a stage raised), `timeout`, `output_overflow` or `crashed`."""
-
-    status: str
-    stage: str
-    tests: tuple[tuple[str, bool], ...]
-    detail: str
-
-    @property
-    def all_passed(self) -> bool:
-        return self.status == RAN and bool(self.tests) and all(passed for _, passed in self.tests)
-
-    @property
-    def reached_verdict(self) -> bool:
-        """False for a timeout, a crash or an output overflow: the program says nothing about the API."""
-        return self.status in (RAN, STAGE_ERROR)
 
 
 @dataclass(frozen=True)
@@ -230,7 +172,7 @@ def load_rows(options: Options) -> tuple[list[dict], str]:
         download(path)
     try:
         raw = path.read_bytes()
-        rows = [json.loads(line) for line in raw.decode("utf-8").splitlines() if line.strip()]
+        rows = decode_jsonl_lines(raw.decode("utf-8").splitlines())
     except (OSError, ValueError) as error:
         raise ExternalEvalUnavailable(f"cannot read CodeUpdateArena data at {path}: {error}") from error
     for row in rows:
@@ -437,230 +379,24 @@ def screen_candidate(code: str) -> str:
     return f"use of '{visitor.found}'" if visitor.found else ""
 
 
-# ---- child side: runs inside the throwaway interpreter and must be treated as compromised -------------------------
-
-
-def run_child() -> None:
-    """Entry point of the child interpreter: read one request on stdin, run its program, report on the result fd.
-
-    Containment comes from the parent (process tree kill, wall clock, empty environment, temp working directory),
-    the rlimits set here and, for real runs, the container around the whole evaluation. The tests run in this very
-    process, so a program written to forge a pass could; the benchmark scores a model's honest attempts.
-    """
-    request = json.loads(sys.stdin.buffer.readline())
-    nonce = request.pop("nonce")
-    apply_limits(request["memory_bytes"], request["cpu_seconds"])
-    result_fd = isolate_stdio()
-    block_network()
-    try:
-        payload = execute_program(request)
-    except (
-        BaseException
-    ) as error:  # aqg: top-level boundary - a request that cannot even be run is reported, not raised
-        payload = {"stage": "child", "tests": [], "error": describe_error(error)}
-    data = memoryview(f"{nonce} {json.dumps(payload)}\n".encode())
-    while data:
-        data = data[os.write(result_fd, data) :]
-    # No interpreter shutdown: thread pools and atexit hooks of the libraries under test must not hold the exit.
-    os._exit(0)
-
-
-def apply_limits(memory_bytes: int, cpu_seconds: int) -> None:
-    if resource is None:
-        return
-    resource.setrlimit(resource.RLIMIT_AS, (memory_bytes, memory_bytes))
-    resource.setrlimit(resource.RLIMIT_CPU, (cpu_seconds, cpu_seconds))
-    resource.setrlimit(resource.RLIMIT_FSIZE, (FILE_BYTES, FILE_BYTES))
-    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-
-
-def isolate_stdio() -> int:
-    """Send fds 1 and 2 to the null device and return a private duplicate of the original stdout."""
-    result_fd = os.dup(1)
-    null_fd = os.open(os.devnull, os.O_WRONLY)
-    os.dup2(null_fd, 1)
-    os.dup2(null_fd, 2)
-    os.close(null_fd)
-    sys.stdout = sys.stderr = open(os.devnull, "w")  # noqa: SIM115 - lives as long as the process
-    return result_fd
-
-
-def block_network() -> None:
-    def refuse(*_args, **_kwargs):
-        raise OSError("network access is disabled")
-
-    socket.socket.connect = socket.socket.connect_ex = refuse
-    socket.create_connection = socket.getaddrinfo = refuse
-
-
-def describe_error(error: BaseException) -> str:
-    try:
-        text = f"{type(error).__name__}: {error}"
-    except BaseException:  # aqg: top-level boundary - an exception's __str__ may raise anything
-        text = type(error).__name__
-    return text[:MAX_DETAIL_CHARS]
-
-
-def execute_program(request: dict) -> dict:
-    """Run imports, the update, an optional patch, the solution and the tests in one namespace, stage by stage."""
-    namespace: dict = {"__name__": "cua_program"}
-    stage = "imports"
-    try:
-        exec(compile(request["imports"], "<imports>", "exec"), namespace)
-        stage = "implementation"
-        exec(compile(request["implementation"], "<implementation>", "exec"), namespace)
-        if request["patched"]:
-            stage = "patch"
-            patch_library(namespace, request["implementation"], request["api_path"])
-        stage = "solution"
-        exec(compile(request["solution"], "<solution>", "exec"), namespace)
-        stage = "tests"
-        exec(compile(request["unit_tests"], "<tests>", "exec"), namespace)
-        outcomes = run_tests(namespace, request["unit_tests"])
-    except BaseException as error:  # aqg: top-level boundary - candidate code may raise anything
-        return {"stage": stage, "tests": [], "error": describe_error(error)}
-    return {"stage": "done", "tests": outcomes, "error": ""}
-
-
-def patch_library(namespace: dict, implementation: str, api_path: str) -> None:
-    """Install the update's function at `api_path`; an update that renames the function lands under its own name."""
-    defined = [node.name for node in ast.parse(implementation).body if isinstance(node, ast.FunctionDef)]
-    if not defined:
-        raise ValueError("the update defines no function")
-    *parents, attribute = api_path.split(".")
-    owner = importlib.import_module(parents[0])
-    for part in parents[1:]:
-        owner = getattr(owner, part)
-    name = attribute if attribute in defined else defined[-1]
-    setattr(owner, name, namespace[name])
-
-
-def run_tests(namespace: dict, unit_tests: str) -> list[list]:
-    names = [
-        node.name
-        for node in ast.parse(unit_tests).body
-        if isinstance(node, ast.FunctionDef) and node.name.startswith("test")
-    ]
-    outcomes = []
-    for name in names:
-        try:
-            namespace[name]()
-            outcomes.append([name, True, ""])
-        except BaseException as error:  # aqg: top-level boundary - a test may fail with anything
-            outcomes.append([name, False, describe_error(error)])
-    return outcomes
-
-
-# ---- parent side --------------------------------------------------------------------------------------------------
-
-
-def default_interpreter() -> str:
-    # A Windows venv's python.exe is a launcher that starts the real interpreter as a second process, which the
-    # Job Object's process cap would refuse.
-    return sys._base_executable if IS_WINDOWS else sys.executable
-
-
 def limits_for(package: str) -> ProgramLimits:
     return ProgramLimits(HEAVY_TIMEOUT_SECONDS if package in HEAVY_PACKAGES else FAST_TIMEOUT_SECONDS)
-
-
-def child_environment(workdir: str) -> dict[str, str]:
-    """No inherited variable except the dynamic-loader path; one thread per math library; no GPU."""
-    environment = {
-        "PYTHONHASHSEED": "0",
-        "PYTHONUTF8": "1",
-        "TMPDIR": workdir,
-        "TEMP": workdir,
-        "TMP": workdir,
-        "OMP_NUM_THREADS": "1",
-        "OPENBLAS_NUM_THREADS": "1",
-        "MKL_NUM_THREADS": "1",
-        "CUDA_VISIBLE_DEVICES": "",
-    }
-    if IS_WINDOWS:
-        environment["SYSTEMROOT"] = os.environ.get("SYSTEMROOT", r"C:\Windows")
-    elif "LD_LIBRARY_PATH" in os.environ:
-        environment["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
-    return environment
 
 
 def run_program(
     row: dict, solution: str, patched: bool, limits: ProgramLimits, python: str | None = None
 ) -> ProgramRun:
-    """Execute one assembled program in a fresh child interpreter and decode its report."""
+    """Assemble a CodeUpdateArena row and run its program."""
     update = row["update"]
-    nonce = secrets.token_hex(16)
-    request = {
-        "nonce": nonce,
+    program = {
         "imports": row["imports"],
         "implementation": update["implementation"],
         "api_path": update["api_path"],
         "solution": solution,
         "unit_tests": row["unit_tests"],
         "patched": patched,
-        "memory_bytes": limits.memory_bytes,
-        "cpu_seconds": limits.cpu_seconds,
     }
-    root = Path(__file__).resolve().parents[2]
-    command = [python or default_interpreter(), "-I", "-B", "-c", CHILD_COMMAND.format(root=str(root))]
-    with tempfile.TemporaryDirectory(prefix="dop-cua-", ignore_cleanup_errors=True) as workdir:
-        stdout, stderr, status = _run_child(command, workdir, (json.dumps(request) + "\n").encode("utf-8"), limits)
-    if status != RAN:
-        return ProgramRun(
-            status, "", (), f"no result within {limits.timeout_seconds}s" if status == "timeout" else status
-        )
-    return _decode(stdout, stderr, nonce)
-
-
-def _run_child(command: list[str], workdir: str, request: bytes, limits: ProgramLimits) -> tuple[bytes, bytes, str]:
-    child = ContainedProcess(command, workdir, child_environment(workdir), limits.memory_bytes, limits.cpu_seconds)
-    timed_out = False
-    try:
-        stdout = CappedReader(child.process.stdout, MAX_RESULT_BYTES, on_overflow=child.kill)
-        stderr = CappedReader(child.process.stderr, MAX_STDERR_BYTES)
-        threading.Thread(target=_feed, args=(child.process.stdin, request), daemon=True).start()
-        try:
-            child.process.wait(timeout=limits.timeout_seconds)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-    finally:
-        child.close()
-    drained = stdout.join(DRAIN_SECONDS) and stderr.join(DRAIN_SECONDS)
-    if drained:
-        child.process.stdout.close()
-        child.process.stderr.close()
-    if stdout.overflowed:
-        return b"", b"", "output_overflow"
-    if timed_out:
-        return b"", b"", "timeout"
-    if not drained:
-        return b"", b"", "crashed"
-    return bytes(stdout.data), bytes(stderr.data), RAN
-
-
-def _feed(stdin, request: bytes) -> None:
-    try:
-        stdin.write(request)
-        stdin.close()
-    except OSError:
-        pass  # the child died first; its output tells the story
-
-
-def _decode(stdout: bytes, stderr: bytes, nonce: str) -> ProgramRun:
-    try:
-        text = stdout.decode("utf-8")
-        prefix = f"{nonce} "
-        if not text.startswith(prefix) or text.count("\n") != 1 or not text.endswith("\n"):
-            raise ValueError("the result channel does not hold exactly one line from the child")
-        payload = json.loads(text[len(prefix) :])
-        tests = tuple((str(name), bool(passed)) for name, passed, _ in payload["tests"])
-        failure = next((f"{name}: {error}" for name, passed, error in payload["tests"] if not passed), "")
-        if payload["stage"] != "done":
-            return ProgramRun(STAGE_ERROR, str(payload["stage"]), (), str(payload["error"])[:MAX_DETAIL_CHARS])
-    except (ValueError, TypeError, KeyError, RecursionError) as error:
-        tail = stderr.decode("utf-8", "replace").strip()[-MAX_DETAIL_CHARS:]
-        return ProgramRun("crashed", "", (), f"{type(error).__name__}: {error}; {tail}"[:MAX_DETAIL_CHARS])
-    return ProgramRun(RAN, "done", tests, failure[:MAX_DETAIL_CHARS])
+    return cua_program.run_program(program, limits, python, max_result_bytes=MAX_RESULT_BYTES)
 
 
 def probe_modules(python: str | None = None) -> dict[str, str | None]:
@@ -1007,7 +743,9 @@ def _describe(label: str, rate: dict) -> str:
 def main(argv: list[str] | None = None) -> int:
     """Check that the evaluator reproduces the benchmark's own reference solutions in this environment."""
     parser = argparse.ArgumentParser(
-        prog="python -m docs_over_priors.eval.code_update_arena", description=main.__doc__
+        prog="python -m docs_over_priors.eval.code_update_arena",
+        description=main.__doc__,
+        epilog="Example: python -m docs_over_priors.eval.code_update_arena --cua-n 150",
     )
     parser.add_argument("--workers", type=int, default=min(8, os.cpu_count() or 1))
     add_arguments(parser)

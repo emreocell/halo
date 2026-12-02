@@ -3,7 +3,8 @@
 from dataclasses import dataclass
 from pathlib import Path
 
-from docs_over_priors.data_pipeline.records import read_jsonl
+from docs_over_priors.data_pipeline.jsonl import read_jsonl
+from docs_over_priors.data_pipeline.records import missing_item_ids, require_record_id
 
 
 @dataclass(frozen=True)
@@ -32,10 +33,18 @@ def load_scores(path: Path) -> dict[str, dict[int, tuple[bool, str]]]:
     """Map item id to {completion index: (passed, status)}."""
     scores: dict[str, dict[int, tuple[bool, str]]] = {}
     for row in read_jsonl(path):
-        by_index = scores.setdefault(row["id"], {})
-        if row["index"] in by_index:
-            raise ValueError(f"{path}: duplicate score for {row['id']!r} completion {row['index']}")
-        by_index[row["index"]] = (row["passed"], row["status"])
+        item_id = require_record_id(row, path)
+        index, passed, status = row.get("index"), row.get("passed"), row.get("status")
+        if type(index) is not int or index < 0:
+            raise ValueError(f"{path}: item {item_id!r} score index must be a nonnegative integer")
+        if not isinstance(passed, bool):
+            raise ValueError(f"{path}: item {item_id!r} score passed must be a boolean")
+        if not isinstance(status, str):
+            raise ValueError(f"{path}: item {item_id!r} score status must be a string")
+        by_index = scores.setdefault(item_id, {})
+        if index in by_index:
+            raise ValueError(f"{path}: duplicate score for {item_id!r} completion {index}")
+        by_index[index] = (passed, status)
     return scores
 
 
@@ -48,11 +57,12 @@ def join_groups(
         stray = sorted(set(source) - known)
         if stray:
             raise ValueError(f"{name} for unknown item ids, first: {stray[0]!r}")
+    missing = missing_item_ids(items, samples, scores)
+    if missing:
+        raise ValueError(f"item {missing[0]!r} lacks samples or scores")
     groups = []
     for item in items:
         item_id = item["id"]
-        if item_id not in samples or item_id not in scores:
-            raise ValueError(f"item {item_id!r} lacks samples or scores")
         completions = samples[item_id]
         by_index = scores[item_id]
         if sorted(by_index) != list(range(len(completions))):

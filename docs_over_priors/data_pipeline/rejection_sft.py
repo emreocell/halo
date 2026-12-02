@@ -1,6 +1,7 @@
 """Rejection-sampling SFT rows: completions that passed the hidden tests, as chat conversations."""
 
 from docs_over_priors.data_pipeline.groups import ScoredGroup
+from docs_over_priors.data_pipeline.sft_rows import build_sft_row
 from docs_over_priors.harness.extraction import extract_code_block
 
 
@@ -35,5 +36,5 @@ def select_passing(
             if code in seen:
                 continue
             seen.add(code)
-            rows.append({"prompt": [*group.item["prompt"], {"role": "assistant", "content": text}]})
+            rows.append(build_sft_row(group.item["prompt"], text))
     return rows

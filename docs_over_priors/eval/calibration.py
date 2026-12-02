@@ -18,6 +18,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from docs_over_priors.data_pipeline.jsonl import read_jsonl, write_jsonl
 from docs_over_priors.eval.breakdown import format_breakdown
 from docs_over_priors.eval.run_eval import DEFAULT_MAX_NEW_TOKENS
 from docs_over_priors.harness.scoring import score_response
@@ -114,13 +115,10 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(f"environment variable {args.key_env} is not set\n")
         return 2
     client = ChatClient(args.base_url, args.model, key, args.max_tokens)
-    items = [json.loads(line) for line in args.items.read_text(encoding="utf-8").splitlines() if line.strip()]
+    items = read_jsonl(args.items, splitlines=True)
     with ThreadPoolExecutor(max_workers=args.workers) as executor:
         rows = list(executor.map(lambda item: evaluate(client, item, args.temperature, args.samples), items))
-    args.results.parent.mkdir(parents=True, exist_ok=True)
-    with args.results.open("w", encoding="utf-8", newline="\n") as handle:
-        for row in rows:
-            handle.write(json.dumps(row) + "\n")
+    write_jsonl(args.results, rows)
     scored = [row for row in rows if not row["error"]]
     tokens = sum(row["tokens"] for row in rows)
     sys.stdout.write(

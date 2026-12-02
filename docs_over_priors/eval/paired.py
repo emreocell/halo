@@ -16,7 +16,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from docs_over_priors.catalog.in_place import MODULE
-from docs_over_priors.data_pipeline.records import read_jsonl
+from docs_over_priors.data_pipeline.jsonl import read_jsonl
 from docs_over_priors.eval.code_update_arena import WILSON_Z
 
 DEFAULT_RESAMPLES = 100_000
