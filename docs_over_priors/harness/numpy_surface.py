@@ -17,6 +17,10 @@ see it, so numpy items belong inside the container the large runs use.
 
 PACKAGE = "numpy"
 
+# Set to "1" by the environments that run scoring inside a locked container (Modal images, HF Jobs): a numpy item
+# is scored nowhere else, because numpy can reach raw process memory (see `PROTOCOL_PREFIX`).
+CONTAINER_MARKER = "DOP_SANDBOX_CONTAINER"
+
 CREATION = (
     "array asarray zeros ones full zeros_like ones_like full_like arange linspace logspace eye identity tri tril triu "
     "diag meshgrid indices copy"
@@ -87,9 +91,12 @@ BLOCKED_ATTRIBUTES = frozenset(
     }
 )
 
-# NumPy reads raw memory from any object that carries these attributes; a class built at run time from a string key
-# (`type("X", (), {"__array_interface__": ...})`) has no Attribute or Name node, so the screen reads string constants.
-ARRAY_INTERFACE_NAMES = ("__array_interface__", "__array_struct__")
+# NumPy reads raw memory from any object whose class carries `__array_interface__` or `__array_struct__`. The screen
+# refuses every string that holds this prefix (such a class is built from a string key), every route that can attach
+# an attribute by a computed name, and the modules whose constructors take one.
+PROTOCOL_PREFIX = "__array"
+DYNAMIC_ATTRIBUTE_MODULES = frozenset({"abc", "dataclasses", "enum"})
+DYNAMIC_ATTRIBUTE_NAMES = frozenset({"type"})
 
 # NumPy sizes thread pools from these at import. Threads cannot be created under the process limit the child runs
 # with on POSIX, so they are pinned to one before NumPy is imported.

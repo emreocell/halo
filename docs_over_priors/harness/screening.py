@@ -264,26 +264,36 @@ def _check_attribute(attr: str, node: ast.AST) -> list[str]:
 
 
 def _check_numpy(node: ast.AST) -> list[str]:
-    """Rules for an item that imports numpy: only the top-level module and its allow-listed names, and none of the
-    names that reach files, native code or raw memory through an array or a submodule."""
+    """The stricter profile of an item that imports numpy.
+
+    Only the top-level module and its allow-listed names; none of the names that reach files or native code through
+    an array or a submodule; and no way to give an object an attribute named at run time (`setattr`, `type` with
+    three arguments, class statements, metaclass and dataclass constructors), which is how an object would carry
+    `__array_interface__`. `getattr`, `setattr`, `delattr` and `vars` are refused for every item already.
+    """
     if isinstance(node, ast.Attribute) and node.attr in numpy_surface.BLOCKED_ATTRIBUTES:
         return [f"line {node.lineno}: attribute '{node.attr}' is not allowed"]
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return [
-            f"line {node.lineno}: the string '{name}' is not allowed"
-            for name in numpy_surface.ARRAY_INTERFACE_NAMES
-            if name in node.value
-        ]
+    if isinstance(node, ast.Constant) and isinstance(node.value, str) and numpy_surface.PROTOCOL_PREFIX in node.value:
+        return [f"line {node.lineno}: strings with '{numpy_surface.PROTOCOL_PREFIX}' are not allowed"]
+    if isinstance(node, ast.ClassDef):
+        return [f"line {node.lineno}: class statements are not allowed"]
+    if isinstance(node, ast.Name) and node.id in numpy_surface.DYNAMIC_ATTRIBUTE_NAMES:
+        return [f"line {node.lineno}: use of '{node.id}' is not allowed"]
     if isinstance(node, ast.Import):
         return [
             f"line {node.lineno}: import of '{alias.name}' is not allowed"
             for alias in node.names
             if alias.name.startswith(f"{numpy_surface.PACKAGE}.")
+            or alias.name.split(".")[0] in numpy_surface.DYNAMIC_ATTRIBUTE_MODULES
         ]
-    if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == numpy_surface.PACKAGE:
-        return [
-            f"line {node.lineno}: import of '{node.module}.{alias.name}' is not allowed"
-            for alias in node.names
-            if node.module != numpy_surface.PACKAGE or alias.name not in numpy_surface.ALLOWED_NAMES
-        ]
+    if isinstance(node, ast.ImportFrom):
+        root = (node.module or "").split(".")[0]
+        if root in numpy_surface.DYNAMIC_ATTRIBUTE_MODULES:
+            return [f"line {node.lineno}: import from '{node.module}' is not allowed"]
+        if root == numpy_surface.PACKAGE:
+            return [
+                f"line {node.lineno}: import of '{node.module}.{alias.name}' is not allowed"
+                for alias in node.names
+                if node.module != numpy_surface.PACKAGE or alias.name not in numpy_surface.ALLOWED_NAMES
+            ]
     return []

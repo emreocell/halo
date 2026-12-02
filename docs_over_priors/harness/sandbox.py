@@ -88,6 +88,8 @@ def run_in_sandbox(
     """
     if not set(imports) <= OPT_IN_IMPORTS:
         raise ValueError(f"imports {imports!r} are not opt-in modules")
+    if numpy_surface.PACKAGE in imports:
+        require_container()
     nonce = secrets.token_hex(16)
     request = {
         "nonce": nonce,
@@ -107,6 +109,16 @@ def run_in_sandbox(
             workdir, payload, nonce, limits, len(calls), numpy_surface.PACKAGE in imports
         )
     return SandboxResult(status, detail[:MAX_DETAIL_CHARS], outcomes, time.monotonic() - started)
+
+
+def require_container() -> None:
+    """Refuse to run where the outer boundary is not a locked container; the child's own guards are not enough for numpy."""
+    if os.environ.get(numpy_surface.CONTAINER_MARKER) != "1":
+        raise RuntimeError(
+            "numpy items run only inside the locked sandbox container (no network, read-only root filesystem, no "
+            f"secrets, unprivileged user), because numpy can reach raw process memory. Score them there and set "
+            f"{numpy_surface.CONTAINER_MARKER}=1 in its environment; the Modal images and HF Jobs set it already."
+        )
 
 
 @cache

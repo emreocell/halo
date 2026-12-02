@@ -9,12 +9,13 @@ from docs_over_priors.harness import sandbox
 from docs_over_priors.harness.expectations import Case, Suite, suite_from_data, suite_to_data
 from docs_over_priors.harness.numpy_surface import (
     ALLOWED_NAMES,
-    ARRAY_INTERFACE_NAMES,
     BLOCKED_ATTRIBUTES,
+    CONTAINER_MARKER,
     FUNCTION_NAMES,
     WARM_UP_CALLS,
 )
 from docs_over_priors.harness.sandbox import run_in_sandbox
+from docs_over_priors.harness.scoring import score_code
 from docs_over_priors.harness.screening import ALLOWED_IMPORTS, OPT_IN_IMPORTS, find_violations
 
 NUMPY_IMPORTS = ALLOWED_IMPORTS | {"numpy"}
@@ -64,11 +65,55 @@ def test_submodules_of_numpy_are_refused(source):
     assert violations(source)
 
 
-@pytest.mark.parametrize("name", ARRAY_INTERFACE_NAMES)
-def test_array_interface_names_are_refused_as_names_attributes_and_strings(name):
-    assert violations(f"class Pointer:\n    {name} = {{}}\n")
+@pytest.mark.parametrize("name", ["__array_interface__", "__array_struct__", "__array__", "__array_ufunc__"])
+def test_array_protocol_names_are_refused_as_names_attributes_and_strings(name):
     assert violations(f"def solve(a):\n    return a.{name}\n")
-    assert violations(f"Pointer = type('Pointer', (), {{'{name}': {{}}}})\n")
+    assert violations(f"def solve(a):\n    {name} = 1\n")
+    assert violations(f"def solve(a):\n    return {{'{name}': 1}}\n")
+
+
+DYNAMIC_ROUTES = {
+    "type with three arguments": "def solve(a):\n    return type('X', (), {})\n",
+    "the name type": "def solve(a):\n    kind = type\n    return kind(a)\n",
+    "metaclass through type of a value": "def solve(a):\n    return type(int)('X', (), {})\n",
+    "class statement": "class Probe:\n    value = 1\n\n\ndef solve(a):\n    return Probe.value\n",
+    "class with a base": "class Probe(dict):\n    pass\n",
+    "import abc": "import abc\n",
+    "from abc import ABCMeta": "from abc import ABCMeta\n",
+    "import dataclasses": "import dataclasses\n",
+    "from dataclasses import make_dataclass": "from dataclasses import make_dataclass\n",
+    "import enum": "import enum\n",
+    "from enum import Enum": "from enum import Enum\n",
+    "setattr": "def solve(a):\n    setattr(a, 'x', 1)\n",
+    "getattr": "def solve(a):\n    return getattr(a, 'x')\n",
+    "delattr": "def solve(a):\n    delattr(a, 'x')\n",
+    "vars": "def solve(a):\n    return vars(a)\n",
+    "__dict__": "def solve(a):\n    return a.__dict__\n",
+}
+# Routes the default screen never refused: it keeps its behaviour for them.
+ALLOWED_WITHOUT_NUMPY = {
+    "type with three arguments",
+    "the name type",
+    "metaclass through type of a value",
+    "class statement",
+    "class with a base",
+    "import abc",
+    "from abc import ABCMeta",
+    "import dataclasses",
+    "from dataclasses import make_dataclass",
+    "import enum",
+    "from enum import Enum",
+}
+
+
+@pytest.mark.parametrize("route", sorted(DYNAMIC_ROUTES))
+def test_dynamic_attribute_routes_are_refused_for_numpy_items(route):
+    assert violations(DYNAMIC_ROUTES[route])
+
+
+@pytest.mark.parametrize("route", sorted(DYNAMIC_ROUTES))
+def test_stdlib_items_keep_the_screen_they_had(route):
+    assert bool(find_violations(DYNAMIC_ROUTES[route])) == (route not in ALLOWED_WITHOUT_NUMPY)
 
 
 def test_the_numpy_rules_leave_the_default_screen_alone():
@@ -105,6 +150,7 @@ def test_the_sandbox_refuses_unknown_opt_in_modules():
 
 
 def test_an_item_that_needs_numpy_fails_loudly_where_numpy_is_missing(monkeypatch):
+    monkeypatch.setenv(CONTAINER_MARKER, "1")
     monkeypatch.setattr(sandbox.importlib.util, "find_spec", lambda name: None)
     sandbox.numpy_directory.cache_clear()
     try:
@@ -112,3 +158,35 @@ def test_an_item_that_needs_numpy_fails_loudly_where_numpy_is_missing(monkeypatc
             run_in_sandbox("def solve():\n    return 1\n", "", [[]], imports=("numpy",))
     finally:
         sandbox.numpy_directory.cache_clear()
+
+
+NUMPY_SUITE = suite_to_data(Suite((Case(([1, 2],), [1, 3]),), imports=("numpy",)))
+STDLIB_SUITE = suite_to_data(Suite((Case(([1, 2],), [1, 3]),)))
+STDLIB_CODE = "import itertools\n\n\ndef solve(a):\n    return list(itertools.accumulate(a))\n"
+NUMPY_CODE = "import numpy as np\n\n\ndef solve(a):\n    return np.cumsum(a).tolist()\n"
+
+
+def test_numpy_items_are_refused_outside_a_locked_container(monkeypatch):
+    monkeypatch.delenv(CONTAINER_MARKER, raising=False)
+    with pytest.raises(RuntimeError, match=f"{CONTAINER_MARKER}=1"):
+        run_in_sandbox(NUMPY_CODE, "", [[[1, 2]]], imports=("numpy",))
+    with pytest.raises(RuntimeError, match="locked sandbox container"):
+        score_code(NUMPY_CODE, "", NUMPY_SUITE)
+    monkeypatch.setenv(CONTAINER_MARKER, "0")
+    with pytest.raises(RuntimeError, match=f"{CONTAINER_MARKER}=1"):
+        score_code(NUMPY_CODE, "", NUMPY_SUITE)
+
+
+def test_numpy_items_run_where_the_marker_says_so(monkeypatch):
+    pytest.importorskip("numpy")
+    monkeypatch.setenv(CONTAINER_MARKER, "1")
+    assert score_code(NUMPY_CODE, "", NUMPY_SUITE).passed
+
+
+@pytest.mark.parametrize("marker", [None, "1"])
+def test_standard_library_items_ignore_the_marker(monkeypatch, marker):
+    if marker is None:
+        monkeypatch.delenv(CONTAINER_MARKER, raising=False)
+    else:
+        monkeypatch.setenv(CONTAINER_MARKER, marker)
+    assert score_code(STDLIB_CODE, "", STDLIB_SUITE).passed

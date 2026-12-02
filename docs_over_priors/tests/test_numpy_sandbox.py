@@ -12,10 +12,17 @@ import pytest
 
 from docs_over_priors.harness import scoring
 from docs_over_priors.harness.expectations import Case, Suite, suite_to_data
-from docs_over_priors.harness.numpy_surface import ALLOWED_NAMES, BLOCKED_ATTRIBUTES, WARM_UP_CALLS
+from docs_over_priors.harness.numpy_surface import ALLOWED_NAMES, BLOCKED_ATTRIBUTES, CONTAINER_MARKER, WARM_UP_CALLS
 from docs_over_priors.harness.sandbox import RAN, SandboxLimits, run_in_sandbox
 
 np = pytest.importorskip("numpy")
+
+
+@pytest.fixture(autouse=True)
+def locked_container(monkeypatch):
+    """The payloads here are benign and run in tmp directories; the marker stands in for the container."""
+    monkeypatch.setenv(CONTAINER_MARKER, "1")
+
 
 FAST = SandboxLimits(timeout_seconds=15.0)
 IMPORTS = ("numpy",)

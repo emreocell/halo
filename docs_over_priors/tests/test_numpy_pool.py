@@ -22,10 +22,17 @@ from docs_over_priors.catalog.in_place import (
 from docs_over_priors.data_pipeline.jsonl import read_jsonl
 from docs_over_priors.harness import wire
 from docs_over_priors.harness.expectations import suite_from_data
-from docs_over_priors.harness.numpy_surface import ALLOWED_NAMES
+from docs_over_priors.harness.numpy_surface import ALLOWED_NAMES, CONTAINER_MARKER
 from docs_over_priors.pool import NUMPY_BY_NAME, NUMPY_LIBRARY, NUMPY_POOL, POOL, POOL_BY_NAME, pool_of
 
 np = pytest.importorskip("numpy")
+
+
+@pytest.fixture(autouse=True)
+def locked_container(monkeypatch):
+    """The payloads here are benign and run in tmp directories; the marker stands in for the container."""
+    monkeypatch.setenv(CONTAINER_MARKER, "1")
+
 
 DRAWS = 40
 GENERATED = [

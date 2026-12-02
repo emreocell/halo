@@ -12,6 +12,7 @@ from time import monotonic
 import yaml
 from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 
+from docs_over_priors.harness.numpy_surface import CONTAINER_MARKER
 from docs_over_priors.hf_jobs.bootstrap import PR_SET_DUMPABLE
 from docs_over_priors.hf_jobs.stages import BASE_MODEL, HALO_WORKSPACE
 
@@ -48,6 +49,7 @@ def stage_environment(root: Path) -> dict[str, str]:
         HF_HUB_DISABLE_TELEMETRY="1",
         PYTHONUNBUFFERED="1",
         PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True",
+        **{CONTAINER_MARKER: "1"},
         CUDA_DEVICE_MAX_CONNECTIONS="1",
     )
     return environment
