@@ -8,10 +8,16 @@ from pathlib import Path
 
 import pytest
 
+from docs_over_priors.build.cli import write_jsonl
+from docs_over_priors.build.generation import generate_dataset
 from docs_over_priors.build.splits import SEED_RANGES, SEEDS_PER_RUN, split_pairs
 from docs_over_priors.catalog.prompts import SYSTEM_MESSAGE
 from docs_over_priors.data_pipeline.cli import main as data_pipeline_main
+from docs_over_priors.data_pipeline.leakage import LeakageError, check_train_items
 from docs_over_priors.data_pipeline.records import read_jsonl
+from docs_over_priors.data_pipeline.reference_sft import reference_answer
+from docs_over_priors.data_pipeline.stage_inputs import scoring_rows
+from docs_over_priors.harness.scoring import score_response
 from docs_over_priors.modal import experiment as exp
 from docs_over_priors.modal import experiment_report as report
 
@@ -21,9 +27,10 @@ SLICE_NAMES = ("unseen_family_mutated", "seen_family_mutated", "mutated", "contr
 PARALLEL_WAIT_SECONDS = 20
 
 
-def eval_fixture(offset: float = 0.0, external: str | None = "ok") -> dict:
+def eval_fixture(offset: float = 0.0, external: str | None = "ok", presentation: str = "module") -> dict:
     """A result JSON shaped like `run_eval`'s: four slices and the CodeUpdateArena conditions."""
     result = {
+        "settings": {"presentation": presentation},
         "slices": {name: {"mean": 0.5 + offset, "std": 0.02} for name in SLICE_NAMES},
         "external": {},
     }
@@ -107,7 +114,8 @@ class FakeRunner:
             self.barrier.wait(timeout=PARALLEL_WAIT_SECONDS)
         elif "run_eval.py" in joined:
             target = Path(option(argv, "--out"))
-            target.write_text(json.dumps(eval_fixture(external=self.external)), encoding="utf-8")
+            result = eval_fixture(external=self.external, presentation=option(argv, "--presentation"))
+            target.write_text(json.dumps(result), encoding="utf-8")
         return 0
 
     def write_samples(self, target: Path) -> None:
@@ -318,6 +326,22 @@ class TestFullRun:
         datasets = [argv for argv in runner.calls if "datasets" in argv]
         assert len(datasets) == 1 and len(datasets[0][datasets[0].index("--eval-items") + 1 :]) >= 2
 
+    def test_module_presentation_is_the_default_everywhere(self, tmp_path):
+        runner = FakeRunner()
+        make_experiment(parse(tmp_path), runner)[0].run("all")
+        builds, evals = runner.commands("docs_over_priors.build"), runner.commands("run_eval.py")
+        assert builds and evals
+        assert {option(argv, "--presentation") for argv in builds + evals} == {"module"}
+
+    def test_each_presentation_option_reaches_its_own_stage(self, tmp_path):
+        runner = FakeRunner()
+        settings = parse(tmp_path, "--train-presentation", "in_place", "--eval-presentation", "mixed")
+        assert make_experiment(settings, runner)[0].run("all") == 0
+        builds = runner.commands("docs_over_priors.build")
+        assert {option(argv, "--presentation") for argv in builds if "train" in argv} == {"in_place"}
+        assert {option(argv, "--presentation") for argv in builds if "eval" in argv} == {"mixed"}
+        assert {option(argv, "--presentation") for argv in runner.commands("run_eval.py")} == {"mixed"}
+
     def test_datasets_are_uploaded_before_training(self, tmp_path):
         runner = FakeRunner()
         make_experiment(parse(tmp_path), runner)[0].run("all")
@@ -416,6 +440,26 @@ class TestResume:
         changed = replace(parse(tmp_path), items_per_level=5)
         with pytest.raises(exp.ExperimentError, match="items_per_level"):
             make_experiment(changed, FakeRunner())[0].run("data")
+
+    @pytest.mark.parametrize("option_name", ["train_presentation", "eval_presentation"])
+    def test_a_different_presentation_is_refused(self, tmp_path, option_name):
+        make_experiment(parse(tmp_path), FakeRunner())[0].run("data")
+        changed = replace(parse(tmp_path), **{option_name: "in_place"})
+        with pytest.raises(exp.ExperimentError, match=option_name):
+            make_experiment(changed, FakeRunner())[0].run("data")
+
+    def test_a_folder_from_before_the_presentation_options_continues_as_module(self, tmp_path):
+        make_experiment(parse(tmp_path), FakeRunner())[0].run("data")
+        saved = tmp_path / "unit" / "experiment.json"
+        payload = json.loads(saved.read_text(encoding="utf-8"))
+        for key in ("train_presentation", "eval_presentation"):
+            del payload["manifest"][key]
+        saved.write_text(json.dumps(payload), encoding="utf-8")
+        runner = FakeRunner()
+        assert make_experiment(parse(tmp_path), runner)[0].run("data") == 0
+        assert not runner.commands("docs_over_priors.build")
+        with pytest.raises(exp.ExperimentError, match="eval_presentation"):
+            make_experiment(parse(tmp_path, "--eval-presentation", "mixed"), FakeRunner())[0].run("data")
 
     def test_a_new_attempt_trains_under_a_fresh_name(self, tmp_path):
         make_experiment(parse(tmp_path), FakeRunner())[0].run("all")
@@ -536,6 +580,13 @@ class TestEvalVerification:
         assert any("did not run" in message for message in messages)
         assert not experiment.workspace.is_done("eval-base", "unit-base")
 
+    def test_a_result_scored_on_another_presentation_fails_the_step(self, tmp_path):
+        target = tmp_path / "eval_x.json"
+        target.write_text(json.dumps(eval_fixture(presentation="module")), encoding="utf-8")
+        exp.verify_eval_result(target, True)
+        with pytest.raises(exp.StepFailed, match="'module' items, not 'mixed'"):
+            exp.verify_eval_result(target, True, "mixed")
+
     def test_cua_zero_needs_no_external_result(self, tmp_path):
         settings = parse(tmp_path, "--cua-n", "0", methods=("base",))
         runner = FakeRunner(external=None)
@@ -562,6 +613,21 @@ class TestReport:
         table = report.format_table(("base", eval_fixture()), [("trained", eval_fixture(external="skipped"))])
         assert next(line for line in table.splitlines() if line.startswith("trained")).count("n/a") == 3
 
+    def test_presentation_columns_appear_only_when_a_result_has_them(self):
+        plain = report.format_table(("base", eval_fixture()), [("trained", eval_fixture(0.1))])
+        assert "in_place" not in plain and "primary unseen" not in plain
+        newer = eval_fixture(0.1, presentation="mixed")
+        newer["slices"] |= {
+            "primary_unseen_family_mutated": {"mean": 0.3, "std": 0.01},
+            "mutated_in_place": {"mean": 0.35, "std": 0.02},
+            "mutated_module": {"mean": None, "std": None},
+        }
+        table = report.format_table(("base", eval_fixture()), [("trained", newer)])
+        header, _, base_row, trained_row = table.splitlines()[:4]
+        assert "primary unseen mut" in header and "mut in_place" in header and "mut module" not in header
+        assert "30.0 +-1.0" in trained_row and "35.0 +-2.0" in trained_row
+        assert base_row.count("n/a") == 2
+
     def test_main_prints_one_row_per_file(self, tmp_path, capsys):
         base = self.write(tmp_path, "base.json", eval_fixture())
         first = self.write(tmp_path, "eval_ref.json", eval_fixture(0.2))
@@ -577,3 +643,94 @@ class TestReport:
 
     def test_label_drops_the_eval_prefix(self):
         assert report.label_for(Path("eval_rft400.json")) == "rft400"
+
+
+@pytest.fixture(scope="module")
+def in_place_rows():
+    """A few real in-place items of each split, built exactly as `docs_over_priors.build` builds them."""
+    train, _ = generate_dataset("train", 5, 0, 2, 2, False, "in_place")
+    held_out, _ = generate_dataset("eval", 3, 0, 2, 2, False, "in_place")
+    return train, held_out
+
+
+def judge_locally(items: list[dict], samples: dict[str, list[str]]) -> list[dict]:
+    """The rows `modal/score_batch.py` returns, from the same `score_response` call it makes in its containers."""
+    scored = []
+    for row in scoring_rows(items, samples):
+        for index, completion in enumerate(row["completions"]):
+            result = score_response(completion, row["shim_source"], row["tests"])
+            scored.append({"id": row["id"], "index": index, "passed": result.passed, "status": result.status})
+    return scored
+
+
+class TestInPlaceItemsThroughThePipeline:
+    def test_reference_solutions_pass_and_naive_ones_fail_in_the_scoring_path(self, in_place_rows):
+        train, _ = in_place_rows
+        samples = {
+            item["id"]: [reference_answer(item["reference_solution"]), reference_answer(item["naive_solution"])]
+            for item in train
+        }
+        outcomes = {(row["id"], row["index"]): row["passed"] for row in judge_locally(train, samples)}
+        assert len(outcomes) == 2 * len(train)
+        assert all(outcomes[item["id"], 0] and not outcomes[item["id"], 1] for item in train)
+
+    def test_solutions_define_the_named_function_and_never_solve(self, in_place_rows):
+        for item in in_place_rows[0]:
+            entry_point = item["meta"]["entry_point"]
+            assert item["meta"]["presentation"] == "in_place" and item["tests"]["entry_point"] == entry_point
+            for solution in (item["reference_solution"], item["naive_solution"]):
+                assert f"def {entry_point}(" in solution and "def solve(" not in solution
+                assert "lib_api" not in solution
+
+    def test_the_three_datasets_are_built_from_scored_samples(self, in_place_rows, tmp_path):
+        train, held_out = in_place_rows
+        samples = {
+            item["id"]: [reference_answer(item["reference_solution"]), reference_answer(item["naive_solution"])]
+            for item in train
+        }
+        write_jsonl(tmp_path / "items.jsonl", train)
+        write_jsonl(tmp_path / "eval.jsonl", held_out)
+        write_jsonl(tmp_path / "samples.jsonl", [{"id": i, "completions": texts} for i, texts in samples.items()])
+        write_jsonl(tmp_path / "scores.jsonl", judge_locally(train, samples))
+        argv = [
+            "datasets", "--items", str(tmp_path / "items.jsonl"), "--samples", str(tmp_path / "samples.jsonl"),
+            "--scores", str(tmp_path / "scores.jsonl"), "--out-dir", str(tmp_path / "out"),
+            "--eval-items", str(tmp_path / "eval.jsonl"),
+        ]  # fmt: skip
+        assert data_pipeline_main(argv) == 0
+        by_prompt = {item["prompt"][1]["content"]: item for item in train}
+
+        reference_rows = read_jsonl(tmp_path / "out" / "reference_sft.jsonl")
+        assert len(reference_rows) == len(train)
+        for row in reference_rows:
+            item = by_prompt[row["prompt"][1]["content"]]
+            answer = row["prompt"][-1]
+            assert answer["role"] == "assistant"
+            assert answer["content"] == reference_answer(item["reference_solution"])
+            assert answer["content"].rsplit("def ", 1)[-1].startswith(f"{item['meta']['entry_point']}(")
+
+        grpo_rows = read_jsonl(tmp_path / "out" / "offline_grpo.jsonl")
+        assert len(grpo_rows) == len(train)
+        for row in grpo_rows:
+            item = by_prompt[row["prompt"][1]["content"]]
+            assert row["rewards"] == [1.0, 0.0]
+            assert [turn[0]["content"] for turn in row["completions"]] == [
+                reference_answer(item["reference_solution"]),
+                reference_answer(item["naive_solution"]),
+            ]
+
+        rft_rows = read_jsonl(tmp_path / "out" / "rft_sft.jsonl")
+        assert len(rft_rows) == len(train)
+        assert all(
+            row["prompt"][-1]["content"]
+            == reference_answer(by_prompt[row["prompt"][1]["content"]]["reference_solution"])
+            for row in rft_rows
+        )
+        report_file = json.loads((tmp_path / "out" / "report.json").read_text(encoding="utf-8"))
+        assert report_file["leakage_checked_against_eval_items"] == len(held_out)
+
+    def test_in_place_eval_items_are_refused_as_training_data(self, in_place_rows):
+        train, held_out = in_place_rows
+        check_train_items(train, held_out)
+        with pytest.raises(LeakageError):
+            check_train_items(held_out)

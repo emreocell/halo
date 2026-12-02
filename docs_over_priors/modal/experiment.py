@@ -28,8 +28,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from docs_over_priors.build.cli import write_jsonl
+from docs_over_priors.build.generation import PRESENTATION_CHOICES
 from docs_over_priors.build.splits import SEED_RANGES, SEEDS_PER_RUN
 from docs_over_priors.catalog import LEVELS
+from docs_over_priors.catalog.in_place import MODULE
 from docs_over_priors.catalog.prompts import SYSTEM_MESSAGE
 from docs_over_priors.data_pipeline.cli import OFFLINE_GRPO_FILE, REFERENCE_SFT_FILE, REJECTION_SFT_FILE, REPORT_FILE
 from docs_over_priors.data_pipeline.leakage import check_train_items, prompt_fingerprint
@@ -52,6 +54,8 @@ FORBIDDEN_DIRECTORY = "_keys"
 STAGES = ("all", "data", "train", "eval")
 MESSAGE_ROLES = ("system", "user", "assistant")
 PIPELINE_REPORT = "dataset_report.json"
+# Results folders written before these options existed hold no value for them; they were module runs.
+MANIFEST_DEFAULTS = {"train_presentation": MODULE, "eval_presentation": MODULE}
 
 # Rough Modal prices and timings for the cost guard, fitted to the pilot runs (reference SFT 400 rows in 160 s, RFT
 # 512 rows in 220 s, offline GRPO 225 rows in 868 s, a three-seed eval with 150 CodeUpdateArena items in 606 s). The
@@ -117,6 +121,8 @@ class Settings:
     eval_difficulty: int
     max_per_prompt: int
     easy_max_per_prompt: int
+    train_presentation: str = MODULE
+    eval_presentation: str = MODULE
     attempt: int = 1
     train_timeout: int = 2400
     assume_yes: bool = False
@@ -161,6 +167,8 @@ class Settings:
             "eval_difficulty": self.eval_difficulty,
             "max_per_prompt": self.max_per_prompt,
             "easy_max_per_prompt": self.easy_max_per_prompt,
+            "train_presentation": self.train_presentation,
+            "eval_presentation": self.eval_presentation,
         }
 
 
@@ -254,6 +262,8 @@ def settings_from_args(args: argparse.Namespace) -> Settings:
         eval_difficulty=args.eval_difficulty,
         max_per_prompt=args.max_per_prompt,
         easy_max_per_prompt=args.easy_max_per_prompt,
+        train_presentation=args.train_presentation,
+        eval_presentation=args.eval_presentation,
         attempt=args.attempt,
         train_timeout=args.train_timeout,
         assume_yes=args.yes,
@@ -349,7 +359,7 @@ class Workspace:
         file = self.path("experiment.json")
         if file.is_file():
             saved = json.loads(file.read_text(encoding="utf-8"))["manifest"]
-            changed = sorted(key for key in manifest if saved.get(key) != manifest[key])
+            changed = sorted(key for key in manifest if saved.get(key, MANIFEST_DEFAULTS.get(key)) != manifest[key])
             if changed:
                 raise ExperimentError(
                     f"{self.directory.name} was started with different {', '.join(changed)}; "
@@ -422,11 +432,16 @@ def ask_confirmation(question: str) -> bool:
     return sys.stdin.readline().strip().lower() in ("y", "yes")
 
 
-def verify_eval_result(path: Path, expect_external: bool) -> None:
-    """The local result file must hold the slices, and CodeUpdateArena must have run when it was asked for."""
+def verify_eval_result(path: Path, expect_external: bool, presentation: str = MODULE) -> None:
+    """The local result file must hold the slices of the requested presentation, and CodeUpdateArena must have run
+    when it was asked for."""
     result = json.loads(path.read_text(encoding="utf-8"))
     if "slices" not in result:
         raise StepFailed(f"{path.name} holds no eval slices")
+    # A wrapper that drops the flag would silently grade the module items.
+    scored = result.get("settings", {}).get("presentation", MODULE)
+    if scored != presentation:
+        raise StepFailed(f"{path.name} was scored on {scored!r} items, not {presentation!r}")
     if expect_external:
         status = result.get("external", {}).get(EXTERNAL_EVAL, {}).get("status")
         if status != "ok":
@@ -577,7 +592,14 @@ class Experiment:
         settings, files = self.settings, []
         for index, level in enumerate(settings.levels):
             target = self.workspace.path("items", f"items_d{level}.jsonl")
-            argv = self._build_argv("train", settings.items_per_level, settings.seed_base + index, level, target)
+            argv = self._build_argv(
+                "train",
+                settings.items_per_level,
+                settings.seed_base + index,
+                level,
+                target,
+                settings.train_presentation,
+            )
             self.step(
                 f"items-d{level}", [target], lambda argv=argv, level=level: self.execute(f"items-d{level}", argv)
             )
@@ -588,7 +610,9 @@ class Experiment:
         settings, files = self.settings, []
         for seed in settings.eval_seeds:
             target = self.workspace.path("eval_items", f"eval_s{seed}.jsonl")
-            argv = self._build_argv("eval", settings.eval_n, seed, settings.eval_difficulty, target)
+            argv = self._build_argv(
+                "eval", settings.eval_n, seed, settings.eval_difficulty, target, settings.eval_presentation
+            )
             self.step(
                 f"eval-items-s{seed}", [target], lambda argv=argv, seed=seed: self.execute(f"eval-items-s{seed}", argv)
             )
@@ -596,10 +620,11 @@ class Experiment:
         return files
 
     @staticmethod
-    def _build_argv(split: str, count: int, seed: int, level: int, target: Path) -> list[str]:
+    def _build_argv(split: str, count: int, seed: int, level: int, target: Path, presentation: str) -> list[str]:
         return [
             sys.executable, "-m", "docs_over_priors.build",
-            "--split", split, "--n", str(count), "--seed", str(seed), "--difficulty", str(level), "--out", str(target),
+            "--split", split, "--n", str(count), "--seed", str(seed), "--difficulty", str(level),
+            "--presentation", presentation, "--out", str(target),
         ]  # fmt: skip
 
     def _sample_and_score(self, item_files: list[Path]) -> None:
@@ -770,12 +795,13 @@ class Experiment:
         settings = self.settings
         arguments = [
             "--stage", "eval", "--model", settings.model_path(method), "--seeds", " ".join(map(str, settings.eval_seeds)),
-            "--n", str(settings.eval_n), "--difficulty", str(settings.eval_difficulty), "--out", str(target),
+            "--n", str(settings.eval_n), "--difficulty", str(settings.eval_difficulty),
+            "--presentation", settings.eval_presentation, "--out", str(target),
         ]  # fmt: skip
         if settings.cua_n:
             arguments += ["--external", EXTERNAL_EVAL, "--cua-n", str(settings.cua_n)]
         self.execute(f"eval-{method}", self.modal_script("run_eval.py", *arguments))
-        verify_eval_result(target, expect_external=bool(settings.cua_n))
+        verify_eval_result(target, bool(settings.cua_n), settings.eval_presentation)
 
     def finish(self) -> None:
         """Print the step timings and the estimated GPU spend, and leave them in `summary.json`."""
@@ -829,6 +855,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--eval-seeds", type=int, nargs="+", default=[0, 1, 2])
     parser.add_argument("--eval-n", type=int, default=128, help="mutated eval items per seed")
     parser.add_argument("--eval-difficulty", type=int, choices=LEVELS, default=3)
+    parser.add_argument(
+        "--train-presentation",
+        choices=PRESENTATION_CHOICES,
+        default=MODULE,
+        help="item presentation of the training items: the fictional lib_api module, the real standard library "
+        "updated in place, or both",
+    )
+    parser.add_argument(
+        "--eval-presentation",
+        choices=PRESENTATION_CHOICES,
+        default=MODULE,
+        help="item presentation of the eval items; `mixed` reports both slices side by side",
+    )
     parser.add_argument("--max-per-prompt", type=int, default=2, help="passing completions kept per hard prompt")
     parser.add_argument(
         "--easy-max-per-prompt", type=int, default=1, help="the same cap for prompts every sample solved"

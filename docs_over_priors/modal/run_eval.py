@@ -10,6 +10,7 @@ result. The model comes from the public Hub, or from the merged SFT smoke model 
     modal run docs_over_priors/modal/run_eval.py --stage cua-references --cua-n 40   # CPU: CodeUpdateArena reference check
     modal run docs_over_priors/modal/run_eval.py --stage eval --n 16 --seeds "0"     # 1x H100
     modal run docs_over_priors/modal/run_eval.py --stage eval --model smoke-sft --out result.json
+    modal run docs_over_priors/modal/run_eval.py --stage eval --presentation mixed --out result.json
     modal run docs_over_priors/modal/run_eval.py --stage eval --external code_update_arena --completions-out base.jsonl
     modal volume get halo-dop-smoke eval_out/base.jsonl ./base.jsonl
 
@@ -35,6 +36,8 @@ GPU_POLL_SECONDS = 1.0
 STDOUT_TAIL_CHARS = 6000
 # The Mistral-format copy of the weights is not what transformers reads.
 SKIPPED_MODEL_FILES = ["consolidated*.safetensors"]
+# The package is only importable inside the container, so the local entrypoint repeats the eval's choices.
+PRESENTATIONS = ("module", "in_place", "mixed")
 
 REPO_ROOT = Path(__file__).resolve().parents[2] if modal.is_local() else Path(WORKSPACE)
 
@@ -191,6 +194,7 @@ def evaluate(model: str, arguments: list[str], submitted_at: float) -> dict:
 def main(
     stage: str,
     model: str = "base",
+    presentation: str = "module",
     seeds: str = "0 1 2",
     n: int = 128,
     difficulty: int = 3,
@@ -204,6 +208,8 @@ def main(
 ) -> None:
     """`out` is a local path (outside the repository) that receives the full result JSON of an eval stage."""
     target = resolve_model(model)
+    if presentation not in PRESENTATIONS:
+        raise SystemExit(f"--presentation must be one of {', '.join(PRESENTATIONS)}")
     if stage == "probe":
         result = probe.remote(target)
     elif stage == "download":
@@ -218,6 +224,8 @@ def main(
             str(n),
             "--difficulty",
             str(difficulty),
+            "--presentation",
+            presentation,
             "--max-new-tokens",
             str(max_new_tokens),
             "--temperature",

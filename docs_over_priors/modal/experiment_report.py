@@ -22,6 +22,12 @@ SLICE_COLUMNS = (
     ("mutated", "mutated"),
     ("control", "control"),
 )
+# Only results of newer evals carry these; a column appears when at least one result has a number for it.
+OPTIONAL_SLICE_COLUMNS = (
+    ("primary unseen mut", "primary_unseen_family_mutated"),
+    ("mut in_place", "mutated_in_place"),
+    ("mut module", "mutated_module"),
+)
 CUA_COLUMNS = (
     ("CUA doc UPass", "documented", "upass"),
     ("CUA doc pass", "documented", "pass"),
@@ -47,7 +53,7 @@ def load_result(path: Path) -> dict:
 def extract_metrics(result: dict) -> dict[str, Metric | None]:
     """Every table column of one result; None where the result has no such number (a skipped external eval)."""
     metrics: dict[str, Metric | None] = {}
-    for label, name in SLICE_COLUMNS:
+    for label, name in (*SLICE_COLUMNS, *OPTIONAL_SLICE_COLUMNS):
         stats = result["slices"].get(name)
         metrics[label] = None if not stats or stats["mean"] is None else Metric(stats["mean"], stats["std"])
     external = result.get("external", {}).get(EXTERNAL, {})
@@ -69,8 +75,9 @@ def format_cell(metric: Metric | None, reference: Metric | None) -> str:
     return text
 
 
-def column_names() -> list[str]:
-    return [label for label, _ in SLICE_COLUMNS] + [label for label, _, _ in CUA_COLUMNS]
+def column_names(all_metrics: Sequence[dict[str, Metric | None]]) -> list[str]:
+    optional = [label for label, _ in OPTIONAL_SLICE_COLUMNS if any(metrics[label] for metrics in all_metrics)]
+    return [label for label, _ in SLICE_COLUMNS] + optional + [label for label, _, _ in CUA_COLUMNS]
 
 
 def scorable_items(result: dict) -> str:
@@ -80,10 +87,10 @@ def scorable_items(result: dict) -> str:
 
 def format_table(baseline: tuple[str, dict], runs: Sequence[tuple[str, dict]]) -> str:
     """One row per model, the baseline first; cells show the change against the baseline in points."""
-    names = column_names()
     base_label, base_result = baseline
     base_metrics = extract_metrics(base_result)
     entries = [(base_label, base_metrics, base_result), *((label, extract_metrics(r), r) for label, r in runs)]
+    names = column_names([metrics for _, metrics, _ in entries])
     rows = [[label, *(format_cell(metrics[name], None if metrics is base_metrics else base_metrics[name]) for name in names)]
             for label, metrics, _ in entries]  # fmt: skip
     rows = [["model", *names], *rows]
