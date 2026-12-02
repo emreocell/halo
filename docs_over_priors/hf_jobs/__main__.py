@@ -4,6 +4,7 @@ import math
 import os
 import re
 import sys
+from functools import partial
 from pathlib import Path
 from time import monotonic, sleep
 from uuid import uuid4
@@ -12,6 +13,7 @@ from huggingface_hub import HfApi
 from huggingface_hub.errors import HfHubHTTPError, HFValidationError
 
 from docs_over_priors.hf_jobs.cli import Request, build_parser, build_request
+from docs_over_priors.hf_jobs.hub_retry import HubUnreachableError, retry_transient
 from docs_over_priors.hf_jobs.stages import HALO_IMAGE, TERMINAL_STAGES, VLLM_IMAGE, build_artifact_uri
 from docs_over_priors.hf_jobs.workspace import download_artifact, open_private_dataset, upload_request
 
@@ -25,31 +27,28 @@ def write_progress(message: str) -> None:
     sys.stdout.flush()
 
 
-def poll(api: HfApi, job_id: str, namespace: str):
+def poll(api: HfApi, job_id: str, namespace: str, stage: str):
     previous_stage = None
     while True:
-        try:
-            job = api.inspect_job(job_id=job_id, namespace=namespace)
-        except HfHubHTTPError as error:
-            if error.response is None or error.response.status_code not in {429, 500, 502, 503, 504}:
-                raise
-            sys.stderr.write("Hugging Face Jobs temporarily unavailable\n")
-        except OSError:
-            sys.stderr.write("Temporary connection failure while checking job status\n")
-        else:
-            stage = str(job.status.stage) if job.status is not None else "PENDING"
-            if stage != previous_stage:
-                write_progress(f"{job_id} {stage}")
-                previous_stage = stage
-            if stage in TERMINAL_STAGES:
-                return job
+        job = retry_transient(
+            partial(api.inspect_job, job_id=job_id, namespace=namespace),
+            action="checking job status",
+            stage=stage,
+            job_id=job_id,
+        )
+        job_stage = str(job.status.stage) if job.status is not None else "PENDING"
+        if job_stage != previous_stage:
+            write_progress(f"{job_id} {job_stage}")
+            previous_stage = job_stage
+        if job_stage in TERMINAL_STAGES:
+            return job
         sleep(10)
 
 
 def follow(api: HfApi, request: Request, job_id: str, price: float, *, cancel_on_exit: bool) -> int:
     started = monotonic()
     try:
-        job = poll(api, job_id, request.namespace)
+        job = poll(api, job_id, request.namespace, request.stage)
     except KeyboardInterrupt:
         if cancel_on_exit:
             api.cancel_job(job_id=job_id, namespace=request.namespace)
@@ -72,14 +71,20 @@ def follow(api: HfApi, request: Request, job_id: str, price: float, *, cancel_on
         sys.stderr.write(f"Job {job_id} ended with status {terminal_stage}. Inspect its logs in HF Jobs.\n")
         if request.stage != "eval":
             return 1
-    info = api.repo_info(request.repo_id, repo_type="dataset")
+    retry = partial(retry_transient, stage=request.stage, job_id=job_id)
+    info = retry(partial(api.repo_info, request.repo_id, repo_type="dataset"), action="checking the workspace dataset")
     if not info.private:
         raise ValueError("The workspace dataset must be private")
     output = f"{request.prefix}/outputs"
     for remote, local in request.downloads.items():
         path = f"{output}/{remote}"
-        if completed or api.file_exists(request.repo_id, path, revision=info.sha, repo_type="dataset"):
-            download_artifact(api, request.repo_id, path, local, info.sha)
+        if completed or retry(
+            partial(api.file_exists, request.repo_id, path, revision=info.sha, repo_type="dataset"),
+            action="checking for a partial artifact",
+        ):
+            retry(
+                partial(download_artifact, api, request.repo_id, path, local, info.sha), action="downloading artifacts"
+            )
             write_progress(str(local.resolve()))
     if request.stage in ("train", "merge"):
         leaf = "adapter" if request.stage == "train" else "model"
@@ -127,7 +132,12 @@ def submit(api: HfApi, request: Request) -> int:
 
 
 def reconnect(api: HfApi, args, account: str) -> int:
-    job = api.inspect_job(job_id=args.job_id, namespace=args.namespace or account)
+    job = retry_transient(
+        partial(api.inspect_job, job_id=args.job_id, namespace=args.namespace or account),
+        action="looking up the job",
+        stage=args.stage,
+        job_id=args.job_id,
+    )
     labels = job.labels or {}
     name = labels.get("name", "")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}-[0-9a-f]{12}", name):
@@ -159,7 +169,7 @@ def main() -> int:
     except HfHubHTTPError as error:
         status = error.response.status_code if error.response is not None else "unknown"
         sys.stderr.write(f"Hugging Face request failed (HTTP {status}). Check the workspace and Jobs permissions.\n")
-    except (ValueError, HFValidationError) as error:
+    except (ValueError, HFValidationError, HubUnreachableError) as error:
         sys.stderr.write(f"{error}\n")
     return 1
 
