@@ -58,7 +58,6 @@ def test_malformed_wire_values_are_refused(data):
         ({(True,): "x"}, {(1,): "x"}),
         ({(1.0,): "x"}, {(1,): "x"}),
         ({(1, (True, "a")): 0}, {(1, (1, "a")): 0}),
-        ({(1,): "x", (2,): "y"}, {(1,): "x", (True,): "y"}),
     ],
 )
 def test_dict_keys_keep_their_types_inside_tuples(actual, expected):

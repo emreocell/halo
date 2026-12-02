@@ -45,7 +45,8 @@ def make_rows(family_name: str, seed: int) -> list[dict]:
                 "tests": parts.tests,
                 "reference_solution": parts.reference_solution,
                 "naive_solution": parts.naive_solution,
-                "meta": parts.meta,
+                # Novelty is pinned here: this test is about slicing, while the generator decides it per step.
+                "meta": {**parts.meta, "family_seen": family_name == SEEN_FAMILY},
             }
         )
     return rows
