@@ -1,0 +1,90 @@
+"""Modal CPU scoring stage: judge sampled completions with the isolated evaluator inside a container.
+
+Completions are untrusted code, so they run here and never on the workstation. Each chunk of items goes to
+one container, which fans the completions out over its cores; every completion still gets its own contained
+subprocess from `docs_over_priors.harness`.
+
+Input rows: {"id", "shim_source", "tests", "completions": [str, ...]}. Output rows, one per completion:
+{"id", "index", "passed", "status"}.
+
+    python -m docs_over_priors.data_pipeline score-input --items items.jsonl --samples samples.jsonl --out in.jsonl
+    modal run docs_over_priors/modal/score_batch.py --input-path in.jsonl --output-path scores.jsonl
+"""
+
+import json
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import modal
+
+REPO_PACKAGE = Path(__file__).resolve().parents[1]
+REMOTE_ROOT = "/root"
+CPU_CORES = 8
+
+app = modal.App("halo-dop-score-batch")
+
+image = modal.Image.debian_slim(python_version="3.12").add_local_dir(
+    str(REPO_PACKAGE),
+    f"{REMOTE_ROOT}/docs_over_priors",
+    ignore=["**/__pycache__", "**/*.pyc", "**/tests"],
+)
+
+with image.imports():
+    from docs_over_priors.harness.scoring import score_response
+
+
+def score_completion(item_id: str, index: int, response: str, shim_source: str, tests: dict) -> dict:
+    result = score_response(response, shim_source, tests)
+    return {"id": item_id, "index": index, "passed": result.passed, "status": result.status}
+
+
+@app.function(image=image, cpu=CPU_CORES, memory=4096, timeout=1800)
+def score_chunk(rows: list[dict]) -> dict:
+    started = time.monotonic()
+    with ThreadPoolExecutor(max_workers=CPU_CORES) as pool:
+        futures = [
+            pool.submit(score_completion, row["id"], index, response, row["shim_source"], row["tests"])
+            for row in rows
+            for index, response in enumerate(row["completions"])
+        ]
+        results = [future.result() for future in futures]
+    return {"results": results, "seconds": round(time.monotonic() - started, 1)}
+
+
+def read_rows(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+@app.local_entrypoint()
+def main(input_path: str, output_path: str, chunk_items: int = 25) -> None:
+    source = Path(input_path)
+    if not source.is_file():
+        raise SystemExit("--input-path must point at the JSONL written by `data_pipeline score-input`")
+    rows = read_rows(source)
+    chunks = [rows[start : start + chunk_items] for start in range(0, len(rows), chunk_items)]
+    started = time.monotonic()
+    results: list[dict] = []
+    container_seconds = 0.0
+    for chunk_result in score_chunk.map(chunks):
+        results.extend(chunk_result["results"])
+        container_seconds += chunk_result["seconds"]
+    wall_seconds = time.monotonic() - started
+    results.sort(key=lambda entry: (entry["id"], entry["index"]))
+    sink = Path(output_path)
+    sink.parent.mkdir(parents=True, exist_ok=True)
+    with sink.open("w", encoding="utf-8", newline="\n") as handle:
+        for entry in results:
+            handle.write(json.dumps(entry) + "\n")
+    report = {
+        "items": len(rows),
+        "completions": len(results),
+        "passed": sum(entry["passed"] for entry in results),
+        "containers": len(chunks),
+        "cpu_cores_per_container": CPU_CORES,
+        "wall_seconds": round(wall_seconds, 1),
+        "container_seconds_total": round(container_seconds, 1),
+        "output": str(sink),
+    }
+    sys.stdout.write(json.dumps(report, indent=2) + "\n")

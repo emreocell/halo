@@ -86,6 +86,22 @@ def test_long_flat_expression_is_analyzed():
     assert find_violations(source) == []
 
 
-def test_pathologically_nested_source_is_refused_not_crashed():
-    with pytest.raises(ValueError):
-        find_violations("x = " + " + ".join(["1"] * 3000))
+@pytest.mark.parametrize("error", [RecursionError, MemoryError])
+def test_parser_exhaustion_is_refused_as_value_error(monkeypatch, error):
+    # The depth at which ast.parse gives up differs between Python builds (3.12.3 on Linux parses 3000 chained
+    # terms that 3.12.10 on Windows refuses), so the mapping itself is tested rather than a platform limit.
+    def exhausted(source):
+        raise error
+
+    monkeypatch.setattr("docs_over_priors.harness.screening.ast.parse", exhausted)
+    with pytest.raises(ValueError, match="nested too deeply"):
+        find_violations("x = 1")
+
+
+def test_deeply_chained_source_is_refused_or_analyzed_never_crashes():
+    result = None
+    try:
+        result = find_violations("x = " + " + ".join(["1"] * 3000))
+    except ValueError:
+        return
+    assert result == []
