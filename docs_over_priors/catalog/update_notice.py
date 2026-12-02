@@ -83,9 +83,7 @@ def _section(update: Update, style: str, rng: random.Random) -> str:
     current = f"{target.module}.{entry.view.name}"
     docstring = textwrap.indent(STYLES[style](function_doc(entry, [], True, target.module)), "    ")
     if not update.family:
-        return "\n".join(
-            [f"=== {original} ===", "Update description:", f"    {UNCHANGED}", "Docstring:", docstring]
-        )
+        return "\n".join([f"=== {original} ===", "Update description:", f"    {UNCHANGED}", "Docstring:", docstring])
     heading = original if current == original else f"{original} -> {current}"
     return "\n".join(
         [

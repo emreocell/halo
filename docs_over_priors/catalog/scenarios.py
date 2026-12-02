@@ -62,7 +62,9 @@ SCENARIOS: dict[str, tuple[Scenario, ...]] = {
         Scenario("An inventory planner multiplies pack sizes to get the units per pallet.", "units_per_pallet"),
     ),
     "remainder": (
-        Scenario("A signal tool measures how far a reading lies from the nearest multiple of a period.", "phase_offset"),
+        Scenario(
+            "A signal tool measures how far a reading lies from the nearest multiple of a period.", "phase_offset"
+        ),
         Scenario("A clock-alignment job needs the signed drift of a timestamp from the nearest tick.", "tick_drift"),
     ),
     "shorten": (

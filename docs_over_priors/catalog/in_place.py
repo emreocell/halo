@@ -84,5 +84,7 @@ def real_view(function: PoolFunction, view: ApiView) -> ApiView:
     keyword_only = IN_PLACE_TARGETS[function.name].keyword_only
     return ApiView(
         view.name,
-        tuple(dataclasses.replace(param, kw_only=True) if param.name in keyword_only else param for param in view.params),
+        tuple(
+            dataclasses.replace(param, kw_only=True) if param.name in keyword_only else param for param in view.params
+        ),
     )

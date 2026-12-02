@@ -145,9 +145,11 @@ def _in_place_item(
     doc_style = resolve_doc_style(seed)
     meta = {
         # Every section of an update notice states its change, the role the changelog band plays for `lib_api`.
-        **_meta(plan, family, function, difficulty, True, None, [], suites.differing),
+        **_meta(plan, family, function, difficulty, True, [], suites.differing),
         "doc_style": doc_style,
         "presentation": IN_PLACE,
+        # The in-place prompt has its own fixed format; the `lib_api` phrasings name `lib_api` and `solve`.
+        "task_phrasing": IN_PLACE,
         "entry_point": scenario.entry_point,
     }
 

@@ -176,9 +176,17 @@ def build_facades(allowed, patches):
     Allowed modules re-export modules such as `sys` (`typing.sys`, `statistics.sys`);
     a facade drops every module attribute outside the allowlist, and assignments a
     candidate makes to a facade never reach the real module. `patches` (see
-    `load_shim`) are applied on top of the copy.
+    `load_shim`) are applied on top of the copy, and every other public name of
+    an allowed module that is a released function a patch replaces (`bisect.bisect`,
+    `statistics.bisect_left`) is dropped, so no alias hands back the original.
     """
     cache = {}
+    released = {
+        id(getattr(sys.modules[module], attribute))
+        for module, (replaced, hidden) in patches.items()
+        for attribute in (*replaced, *hidden)
+        if hasattr(sys.modules[module], attribute)
+    }
 
     def facade(name):
         if name in cache:
@@ -188,7 +196,7 @@ def build_facades(allowed, patches):
         view = types.ModuleType(name, real.__doc__)
         cache[name] = view
         for attribute, value in vars(real).items():
-            if attribute.startswith("_") or attribute in HIDDEN_NAMES or attribute in hidden:
+            if attribute.startswith("_") or attribute in HIDDEN_NAMES or attribute in hidden or id(value) in released:
                 continue
             if isinstance(value, types.ModuleType):
                 target = value.__name__

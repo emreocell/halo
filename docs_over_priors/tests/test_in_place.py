@@ -2,11 +2,9 @@ import bisect
 import collections
 import copy
 import dataclasses
-import hashlib
 import heapq
 import importlib
 import inspect
-import json
 import math
 import random
 import re
@@ -17,8 +15,15 @@ import pytest
 
 from docs_over_priors.build.conflict_filter import check_conflict, check_control
 from docs_over_priors.build.generation import MIXED, attempt_presentation, family_quotas, generate_dataset
-from docs_over_priors.build.splits import split_families, split_functions, split_pairs
-from docs_over_priors.catalog import FAMILIES, generate_item
+from docs_over_priors.build.splits import (
+    FAMILY_ORDER,
+    SPLIT_FAMILIES,
+    attempt_seed,
+    split_families,
+    split_functions,
+    split_pairs,
+)
+from docs_over_priors.catalog import FAMILIES, generate, generate_item, plan, solutions
 from docs_over_priors.catalog.in_place import IN_PLACE, IN_PLACE_TARGETS, MODULE, real_view
 from docs_over_priors.catalog.mutation import ApiView
 from docs_over_priors.catalog.prompts import SYSTEM_MESSAGE
@@ -29,27 +34,10 @@ from docs_over_priors.eval.run_eval import SLICES, summarize
 from docs_over_priors.harness.expectations import Case, Suite, suite_from_data, suite_to_data
 from docs_over_priors.harness.sandbox import RAN, run_in_sandbox
 from docs_over_priors.harness.scoring import score_code
+from docs_over_priors.harness.screening import find_violations
 from docs_over_priors.pool import POOL_BY_NAME
 
 TEXT = "amber basin cedar delta ember fjord grove harbor island jungle kernel lagoon meadow nectar orchid pebble"
-# Module-presentation items, (family, function, seed, difficulty, split) -> sha256 of both twins. A deliberate
-# change to module items updates these digests.
-MODULE_GOLDEN = {
-    ("rename", "batched", 11, 1, "train"): "0f26e016f6ff10e0155189323304394e114e129255fac4cb6bcb2feda49f9942",
-    ("arg_order", "comb", 12, 2, "train"): "f8475b595fe319636d79b1507ebbe366ba075dabb98f0a9649359fd6fa6d69a0",
-    ("default_flip", "wrap", 13, 3, "train"): "9b5fcc97a1694da26b393243de5023a36b849343dbd7129e6219848d70f23259",
-    ("return_shape", "nlargest", 14, 4, "train"): "88b176094e51472d94fee86705335961c814c30dcffc17f7fe493a201df0b24d",
-    ("index_base", "bisect_left", 15, 3, "train"): "9a02550da936ad8bcd6a3a13cb68a776769eef9093777b2d95fe650c3ba364c6",
-    ("semantic_tweak", "shorten", 1_000_000_016, 3, "eval"): (
-        "c5ea481b9ff980c07feeebe4f905894145957c5b6cefdcd0eedbcadbecc82bff"
-    ),
-    ("new_required_arg", "findall", 1_000_000_017, 2, "eval"): (
-        "74f1170fad3f8efa51d5109f4a9641aa103a34571e069caf38f4ee40d3bd520b"
-    ),
-    ("deprecate_replace", "sub", 1_000_000_018, 4, "eval"): (
-        "f4122a07588b82f6fae07aa3a1f8075f23fce96953bcf23843a75b23d1ee28b1"
-    ),
-}
 GATE_CASES = (
     ("rename", "sub", 7000, "train"),
     ("arg_order", "shorten", 7000, "train"),
@@ -134,7 +122,9 @@ def test_arg_order_swaps_the_real_positional_parameters():
 def test_default_flip_changes_what_omitting_the_argument_means():
     shim, mutation = in_place_shim("default_flip", "wrap")
     assert mutation.details == {"param": "width", "old_default": "70", "new_default": "30"}
-    candidate = "import textwrap\n\n\ndef solve(text):\n    return [textwrap.wrap(text), textwrap.wrap(text, width=70)]\n"
+    candidate = (
+        "import textwrap\n\n\ndef solve(text):\n    return [textwrap.wrap(text), textwrap.wrap(text, width=70)]\n"
+    )
     assert observe(shim, candidate, (TEXT,)) == [[textwrap.wrap(TEXT, 30), textwrap.wrap(TEXT)]]
 
 
@@ -154,7 +144,9 @@ def test_index_base_numbers_real_positions_from_one():
     candidate = (
         "import bisect\n\n\ndef solve(a, x):\n    return [bisect.bisect_left(a, x), bisect.bisect_left(a, x, 3)]\n"
     )
-    assert observe(shim, candidate, (data, 4)) == [[bisect.bisect_left(data, 4) + 1, bisect.bisect_left(data, 4, 2) + 1]]
+    assert observe(shim, candidate, (data, 4)) == [
+        [bisect.bisect_left(data, 4) + 1, bisect.bisect_left(data, 4, 2) + 1]
+    ]
 
 
 def test_new_required_arg_makes_the_real_call_without_it_fail():
@@ -234,6 +226,43 @@ def test_standard_library_callers_of_a_patched_function_keep_their_released_beha
     assert observe(shim, candidate, (items, text)) == [expected]
 
 
+def patched_bisect_shim():
+    left, right = POOL_BY_NAME["bisect_left"], POOL_BY_NAME["bisect_right"]
+    shifted = [FAMILIES["index_base"].mutate(function, random.Random(0)) for function in (left, right)]
+    return render_in_place_shim(
+        [
+            ShimEntry(function, mutation.view, mutation.shim_body)
+            for function, mutation in zip((left, right), shifted, strict=True)
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    "route", ["bisect.bisect", "statistics.bisect_left", "statistics.bisect_right"], ids=lambda route: route
+)
+def test_no_facade_alias_hands_back_a_released_function_that_the_shim_replaced(route):
+    module = route.partition(".")[0]
+    candidate = f"import {module}\n\n\ndef solve(items, x):\n    return {route}(items, x)\n"
+    (outcome,) = observe(patched_bisect_shim(), candidate, ([1, 2, 2, 4], 2))
+    assert isinstance(outcome, str) and outcome.startswith("error: AttributeError")
+
+
+def test_a_patched_function_has_no_route_to_the_released_original():
+    shim = patched_bisect_shim()
+    # Unscreened on purpose: these are the runtime facts the AST screen's rejection of dunders relies on.
+    probe = (
+        "import bisect\n\n\ndef solve():\n    patched = bisect.bisect_left\n"
+        "    return [hasattr(patched, '__wrapped__'), patched.__closure__, "
+        "sorted(name for name in patched.__globals__ if name.startswith('_original'))]\n"
+    )
+    (outcome,) = observe(shim, probe, ())
+    assert outcome[:2] == [False, None]
+    # The original lives in the shim's globals; only the screen keeps candidates from reading `__globals__`.
+    for attribute in ("__globals__", "__closure__", "__wrapped__", "__dict__"):
+        source = f"import bisect\n\n\ndef solve():\n    return bisect.bisect_left.{attribute}\n"
+        assert find_violations(source), attribute
+
+
 def test_the_shim_declares_facade_patches_and_leaves_the_real_module_alone():
     shim, mutation = in_place_shim("rename", "comb")
     namespace: dict = {}
@@ -256,13 +285,73 @@ def test_named_entry_points_round_trip_and_default_suites_stay_unchanged():
     assert score_code("def count_team_pairings(n):\n    return n + 1\n", "", tests).passed
 
 
-@pytest.mark.parametrize(("family", "name", "seed", "difficulty", "split"), sorted(MODULE_GOLDEN))
-def test_module_items_are_byte_identical_to_their_pinned_digest(family, name, seed, difficulty, split):
-    item = generate_item(FAMILIES[family], POOL_BY_NAME[name], seed, difficulty, split_pairs(split))
-    both = json.dumps([dataclasses.asdict(item.mutated), dataclasses.asdict(item.control)], sort_keys=True)
-    assert hashlib.sha256(both.encode()).hexdigest() == MODULE_GOLDEN[(family, name, seed, difficulty, split)]
-    explicit = generate_item(FAMILIES[family], POOL_BY_NAME[name], seed, difficulty, split_pairs(split), MODULE)
-    assert explicit == item
+class ForbiddenTargets(dict):
+    """Stands in for `IN_PLACE_TARGETS` where module generation must not look at it."""
+
+    def __getitem__(self, key):
+        raise AssertionError(f"module generation read the in-place target of {key}")
+
+
+def forbid_in_place_code(monkeypatch):
+    """Make every in-place-only step of generation raise, so a module item cannot have run one."""
+
+    def tripwire(*_, **__):
+        raise AssertionError("module generation reached in-place code")
+
+    for module, names in (
+        (
+            generate,
+            (
+                "_in_place_item",
+                "_in_place_entry",
+                "in_place_pairs",
+                "is_in_place_function",
+                "real_view",
+                "render_in_place_shim",
+                "build_in_place_prompt",
+                "pick_scenario",
+                "render_notice",
+            ),
+        ),
+        (plan, ("_in_place_library_clause",)),
+    ):
+        for name in names:
+            monkeypatch.setattr(module, name, tripwire)
+    monkeypatch.setattr(plan, "IN_PLACE_TARGETS", ForbiddenTargets())
+    monkeypatch.setattr(solutions, "IN_PLACE_TARGETS", ForbiddenTargets())
+
+
+def module_items():
+    """Default-presentation items of every family of both splits, drawn from whatever the pool holds."""
+    items = {}
+    for split, families in SPLIT_FAMILIES.items():
+        for family in families:
+            for index in range(3):
+                seed = attempt_seed(split, 0, FAMILY_ORDER.index(family), index)
+                function = random.Random(f"select-{seed}").choice(split_functions(family, split))
+                difficulty = 1 + index
+                args = (FAMILIES[family], function, seed, difficulty, split_pairs(split))
+                try:
+                    items[(split, family, index)] = (args, generate_item(*args))
+                except ValueError:
+                    continue
+    assert {family for _, family, _ in items} == set(FAMILY_ORDER)
+    return items
+
+
+def test_module_items_never_reach_the_in_place_code(monkeypatch):
+    items = module_items()
+    forbid_in_place_code(monkeypatch)
+    for args, item in items.values():
+        assert generate_item(*args) == item
+        assert generate_item(*args, MODULE) == item
+        for side in (item.mutated, item.control):
+            assert "presentation" not in side.meta and "entry_point" not in side.meta
+            assert side.meta["task_phrasing"] != IN_PLACE
+            assert "entry_point" not in side.tests
+            assert FACADE_PATCHES not in side.shim_source and side.shim_source != UNPATCHED_SHIM
+            assert side.reference_solution.startswith("import lib_api\n\n\ndef solve(")
+            assert "lib_api" in side.prompt[1]["content"] and "lib_api." in side.doc
 
 
 @pytest.mark.parametrize(("family", "name", "seed", "split"), GATE_CASES)
@@ -280,7 +369,7 @@ def test_in_place_items_pass_every_conflict_gate(family, name, seed, split):
 def test_in_place_prompts_name_the_entry_point_but_no_function_to_call(family, name, seed, split):
     item = generate_item(FAMILIES[family], POOL_BY_NAME[name], seed, 3, split_pairs(split), IN_PLACE)
     meta, prompt = item.mutated.meta, item.mutated.prompt
-    assert meta["presentation"] == IN_PLACE and prompt[0]["content"] == SYSTEM_MESSAGE
+    assert meta["presentation"] == meta["task_phrasing"] == IN_PLACE and prompt[0]["content"] == SYSTEM_MESSAGE
     user = prompt[1]["content"]
     for section in ("Update description:", "Rationale:", "New signature:", "Docstring of the updated function:"):
         assert section in user
@@ -342,6 +431,7 @@ def test_eval_reports_each_presentation_in_its_own_slice():
         return {
             "control": control,
             "family_seen": True,
+            "primary_family_seen": True,
             "family": "rename",
             "presentation": presentation,
             "outcomes": [passed],
