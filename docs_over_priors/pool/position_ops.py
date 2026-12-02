@@ -34,6 +34,7 @@ def positions(items, x):
     return list(_itertools.compress(range(len(items)), (item == x for item in items)))
 """,
         case=_positions_case,
+        supports_list_mutations=True,
     ),
     PoolFunction(
         name="nth",

@@ -7,30 +7,6 @@ from dataclasses import dataclass
 from docs_over_priors.catalog.mutation import ApiView, Call, Mutation, MutationFamily, refs, required_names
 from docs_over_priors.pool import PoolFunction
 
-LIST_RETURNING = frozenset(
-    {
-        "accumulate",
-        "batched",
-        "combinations",
-        "findall",
-        "islice",
-        "most_common",
-        "nlargest",
-        "nsmallest",
-        "pairwise",
-        "permutations",
-        "positions",
-        "product",
-        "quantiles",
-        "rotate",
-        "run_lengths",
-        "split",
-        "unique_ordered",
-        "wrap",
-        "zip_longest",
-    }
-)
-
 
 @dataclass(frozen=True)
 class Shape:
@@ -86,7 +62,7 @@ SHAPES = (
 
 
 def is_eligible(function: PoolFunction) -> bool:
-    return function.name in LIST_RETURNING
+    return function.supports_list_mutations
 
 
 def mutate(function: PoolFunction, rng: random.Random) -> Mutation:

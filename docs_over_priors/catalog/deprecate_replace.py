@@ -6,6 +6,7 @@ first is keyword-only. Held out of the training split entirely.
 
 import dataclasses
 import random
+import re
 
 from docs_over_priors.catalog.mutation import ApiView, Call, Mutation, MutationFamily, refs, required_names
 from docs_over_priors.pool import PoolFunction
@@ -77,6 +78,10 @@ def renamed(function: PoolFunction) -> dict[str, str]:
     return mapping
 
 
+def _published_names(text: str, names: dict[str, str]) -> str:
+    return re.sub(r"`(\w+)`", lambda match: f"`{names.get(match[1], match[1])}`", text)
+
+
 def mutate(function: PoolFunction, rng: random.Random) -> Mutation:
     new_name = rng.choice(function.aliases)
     mapping = renamed(function)
@@ -87,6 +92,14 @@ def mutate(function: PoolFunction, rng: random.Random) -> Mutation:
     view = ApiView(new_name, params)
     first, *rest = function.required_params
     keyword_args = tuple(f"{mapping[param.name]}=<{param.name}>" for param in rest)
+    returns = (
+        "int; negative when the second date is before the first"
+        if function.name == "days_between"
+        else function.returns
+    )
+    param_text = {param.name: _published_names(param.description, mapping) for param in params}
+    if function.name == "linear_regression":
+        param_text[mapping["y"]] = "list of dependent values, as many as there are independent values"
     original_args = ", ".join(f"{param.name}={mapping[param.name]}" for param in function.params)
     return Mutation(
         view=view,
@@ -95,6 +108,9 @@ def mutate(function: PoolFunction, rng: random.Random) -> Mutation:
         naive_call=Call(function.name, refs(required_names(function))),
         details={"old_name": function.name, "new_name": new_name},
         shim_body=f"return _original_{function.name}({original_args})",
+        return_text=_published_names(returns, mapping),
+        param_text=param_text,
+        band_notes=(f"Replaces `{function.name}`, which was removed.",),
     )
 
 

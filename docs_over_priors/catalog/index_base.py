@@ -34,6 +34,7 @@ class IndexRule:
     note: str = ""
     task_note: str = ""
     changelog: str = ""
+    doc_summary: str | None = None
 
 
 RULES = {
@@ -67,6 +68,7 @@ RULES = {
         inputs={"n": 1},
         param_text={"n": "which Fibonacci number to return, counting from 1 (fibonacci(1) is 0, fibonacci(2) is 1)"},
         note="The sequence is numbered from 1.",
+        doc_summary="Return the n-th Fibonacci number.",
         changelog="`fibonacci` counts from 1: `fibonacci(1)` is the first number of the sequence, `0`.",
     ),
     "last_day_of_month": IndexRule(
@@ -161,6 +163,7 @@ def mutate(function: PoolFunction, rng: random.Random) -> Mutation:
         details={"numbering": "shifted"},
         shim_body=body,
         doc_notes=(rule.note,),
+        doc_summary=rule.doc_summary,
         return_text=rule.return_text,
         param_text=rule.param_text,
         task_note=rule.task_note,

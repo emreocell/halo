@@ -70,6 +70,7 @@ def batched(iterable, n):
     return [tuple(chunk) for chunk in _itertools.batched(iterable, n)]
 """,
         case=lambda rng: (int_list(rng, 5, 11), rng.randint(2, 4)),
+        supports_list_mutations=True,
     ),
     PoolFunction(
         name="islice",
@@ -98,6 +99,7 @@ def islice(iterable, start, stop, step=1):
     return list(_itertools.islice(iterable, start, stop, step))
 """,
         case=_islice_case,
+        supports_list_mutations=True,
     ),
     PoolFunction(
         name="accumulate",
@@ -124,6 +126,7 @@ def accumulate(iterable, initial=None):
     return list(_itertools.accumulate(iterable, initial=initial))
 """,
         case=lambda rng: (int_list(rng, 4, 9),),
+        supports_list_mutations=True,
     ),
     PoolFunction(
         name="combinations",
@@ -142,6 +145,7 @@ def combinations(iterable, r):
     return list(_itertools.combinations(iterable, r))
 """,
         case=lambda rng: (_letters(rng, rng.randint(4, 5)), rng.randint(2, 3)),
+        supports_list_mutations=True,
     ),
     PoolFunction(
         name="pairwise",
@@ -159,6 +163,7 @@ def pairwise(iterable):
     return list(_itertools.pairwise(iterable))
 """,
         case=lambda rng: (int_list(rng, 3, 8),),
+        supports_list_mutations=True,
     ),
     PoolFunction(
         name="zip_longest",
@@ -186,6 +191,7 @@ def zip_longest(first, second, fillvalue=None):
     return list(_itertools.zip_longest(first, second, fillvalue=fillvalue))
 """,
         case=_zip_case,
+        supports_list_mutations=True,
     ),
     PoolFunction(
         name="product",
@@ -204,6 +210,7 @@ def product(first, second):
     return list(_itertools.product(first, second))
 """,
         case=_product_case,
+        supports_list_mutations=True,
     ),
     PoolFunction(
         name="permutations",
@@ -231,6 +238,7 @@ def permutations(iterable, r=None):
     return list(_itertools.permutations(iterable, r))
 """,
         case=lambda rng: (_letters(rng, rng.randint(3, 4)),),
+        supports_list_mutations=True,
     ),
     PoolFunction(
         name="run_lengths",
@@ -249,6 +257,7 @@ def run_lengths(iterable):
     return [(key, len(list(group))) for key, group in _itertools.groupby(iterable)]
 """,
         case=lambda rng: (_runs(rng),),
+        supports_list_mutations=True,
     ),
     PoolFunction(
         name="reduce_gcd",
@@ -312,6 +321,7 @@ def most_common(items, n=None):
     return _collections.Counter(items).most_common(n)
 """,
         case=lambda rng: ([rng.choice("abcde") for _ in range(rng.randint(10, 18))],),
+        supports_list_mutations=True,
     ),
     PoolFunction(
         name="rotate",
@@ -340,6 +350,7 @@ def rotate(items, n=1):
     return list(ring)
 """,
         case=lambda rng: (distinct_ints(rng, rng.randint(4, 8)),),
+        supports_list_mutations=True,
     ),
     PoolFunction(
         name="unique_ordered",
@@ -357,6 +368,7 @@ def unique_ordered(items):
     return list(_collections.OrderedDict.fromkeys(items))
 """,
         case=lambda rng: ([rng.randint(0, 6) for _ in range(rng.randint(8, 14))],),
+        supports_list_mutations=True,
     ),
     PoolFunction(
         name="bisect_left",
@@ -439,6 +451,7 @@ def nlargest(n, iterable):
     return _heapq.nlargest(n, iterable)
 """,
         case=_top_n_case,
+        supports_list_mutations=True,
     ),
     PoolFunction(
         name="nsmallest",
@@ -456,5 +469,6 @@ def nsmallest(n, iterable):
     return _heapq.nsmallest(n, iterable)
 """,
         case=_top_n_case,
+        supports_list_mutations=True,
     ),
 )

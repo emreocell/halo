@@ -3,6 +3,7 @@ import random
 
 import pytest
 
+from docs_over_priors.catalog.families import FAMILIES
 from docs_over_priors.pool import POOL, POOL_BY_NAME
 
 STDLIB_AREAS = {
@@ -113,3 +114,29 @@ def test_ordering_rules_that_decide_results_are_documented():
 
 def test_pool_index_matches_pool():
     assert set(POOL_BY_NAME) == {function.name for function in POOL}
+
+
+def test_list_returning_mutations_keep_their_eligible_pool():
+    expected = {
+        "accumulate",
+        "batched",
+        "combinations",
+        "findall",
+        "islice",
+        "most_common",
+        "nlargest",
+        "nsmallest",
+        "pairwise",
+        "permutations",
+        "positions",
+        "product",
+        "quantiles",
+        "rotate",
+        "run_lengths",
+        "split",
+        "unique_ordered",
+        "wrap",
+        "zip_longest",
+    }
+    for family in ("return_shape", "new_required_arg"):
+        assert {function.name for function in POOL if FAMILIES[family].is_eligible(function)} == expected

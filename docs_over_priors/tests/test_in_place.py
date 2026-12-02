@@ -27,7 +27,6 @@ from docs_over_priors.catalog import FAMILIES, generate, generate_item, plan, so
 from docs_over_priors.catalog.in_place import IN_PLACE, IN_PLACE_TARGETS, MODULE, real_view
 from docs_over_priors.catalog.mutation import ApiView
 from docs_over_priors.catalog.prompts import SYSTEM_MESSAGE
-from docs_over_priors.catalog.scenarios import SCENARIOS
 from docs_over_priors.catalog.semantic_tweak import TWEAKS
 from docs_over_priors.catalog.shim import FACADE_PATCHES, UNPATCHED_SHIM, ShimEntry, render_in_place_shim
 from docs_over_priors.catalog.update_notice import RATIONALES
@@ -93,16 +92,35 @@ def test_every_target_signature_agrees_with_the_pool_parameters(name):
 
 
 def test_scenarios_and_rationales_cover_exactly_their_rosters():
-    assert set(SCENARIOS) == set(IN_PLACE_TARGETS)
+    assert tuple(IN_PLACE_TARGETS) == (
+        "bisect_left",
+        "bisect_right",
+        "comb",
+        "copysign",
+        "findall",
+        "fmod",
+        "indent",
+        "median_low",
+        "mode",
+        "nlargest",
+        "nsmallest",
+        "perm",
+        "prod",
+        "remainder",
+        "shorten",
+        "split",
+        "sub",
+        "wrap",
+    )
     assert set(RATIONALES) == set(FAMILIES)
     modules = {target.module for target in IN_PLACE_TARGETS.values()}
-    names = [scenario.entry_point for scenarios in SCENARIOS.values() for scenario in scenarios]
+    names = [scenario.entry_point for target in IN_PLACE_TARGETS.values() for scenario in target.scenarios]
     assert len(names) == len(set(names))
     assert all(name.isidentifier() and name not in modules and name != "solve" for name in names)
 
 
 def test_every_target_has_several_scenarios_and_the_tweak_roster_is_wide():
-    assert all(len(SCENARIOS[name]) >= 2 for name in IN_PLACE_TARGETS)
+    assert all(len(target.scenarios) >= 2 for target in IN_PLACE_TARGETS.values())
     assert len(set(TWEAKS) & set(IN_PLACE_TARGETS)) >= 4
 
 
