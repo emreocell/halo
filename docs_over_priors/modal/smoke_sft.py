@@ -19,11 +19,12 @@ import os
 import re
 import subprocess
 import sys
-import threading
 import time
 from pathlib import Path
 
 import modal
+
+from docs_over_priors.modal.gpu_memory import measure_gpu_memory
 
 HALO_IMAGE = "public.ecr.aws/whitecircle/halo:hopper-1.3.0"
 MODEL_ID = "mistralai/Ministral-3-8B-Instruct-2512-BF16"
@@ -62,6 +63,7 @@ image = (
             "HALO_IN_CONTAINER": "1",
         }
     )
+    .add_local_python_source("docs_over_priors.modal.inline_config", "docs_over_priors.modal.gpu_memory")
 )
 
 with image.imports():
@@ -71,35 +73,15 @@ with image.imports():
     import whitehalo as wh
     from safetensors import safe_open
 
+    from docs_over_priors.modal.inline_config import build_inline_config
     from halo.configs.parser import HaloArgumentParser
 
 volume = modal.Volume.from_name("halo-dop-smoke", create_if_missing=True, version=2)
 
 
-def make_directories() -> None:
+def prepare_directories() -> None:
     for subdir in ("hf", "hf/datasets", "tmp", "checkpoints", "merged", "data"):
         (VOLUME_ROOT / subdir).mkdir(parents=True, exist_ok=True)
-
-
-def config_entries(values: dict) -> tuple:
-    entries = []
-    for key, value in values.items():
-        if isinstance(value, dict):
-            value = wh.ConfigTable(entries=config_entries(value))
-        entries.append(wh.ConfigEntry(key=key, value=value))
-    return tuple(entries)
-
-
-def inline_config(values: dict):
-    """Split the keys InlineConfig types itself from the rest, which travel as entries."""
-    reserved = ("model_name_or_path", "output_dir", "dataset")
-    extra = {key: value for key, value in values.items() if key not in reserved}
-    return wh.InlineConfig(
-        model_name_or_path=values["model_name_or_path"],
-        output_dir=Path(values["output_dir"]),
-        dataset=tuple(values["dataset"]),
-        extra=config_entries(extra),
-    )
 
 
 def lora_entries() -> dict:
@@ -173,15 +155,6 @@ def grpo_values(max_steps: int) -> dict:
     }
 
 
-def sample_gpu_memory(stop: threading.Event, peaks: list[int]) -> None:
-    while not stop.is_set():
-        query = ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"]
-        out = subprocess.run(query, capture_output=True, text=True, check=False).stdout.split()
-        if out:
-            peaks.append(max(int(value) for value in out))
-        stop.wait(GPU_POLL_SECONDS)
-
-
 def summarize_log(output_dir: Path) -> list[str]:
     log = output_dir / "log" / "run.log"
     if not log.exists():
@@ -190,16 +163,11 @@ def summarize_log(output_dir: Path) -> list[str]:
 
 
 def run_training(launch, output_dir: Path) -> dict:
-    make_directories()
-    peaks: list[int] = []
-    stop = threading.Event()
-    sampler = threading.Thread(target=sample_gpu_memory, args=(stop, peaks), daemon=True)
-    sampler.start()
-    started = time.monotonic()
-    result = launch()
-    wall_seconds = time.monotonic() - started
-    stop.set()
-    sampler.join()
+    prepare_directories()
+    with measure_gpu_memory(GPU_POLL_SECONDS) as (peaks, _):
+        started = time.monotonic()
+        result = launch()
+        wall_seconds = time.monotonic() - started
     volume.commit()
     return {
         "returncode": result.returncode,
@@ -268,7 +236,7 @@ def check_configs() -> dict:
 )
 def train_sft(max_steps: int = 10, num_rows: int = 256) -> dict:
     os.chdir("/workspace")
-    cfg = inline_config(sft_values(max_steps, num_rows))
+    cfg = build_inline_config(sft_values(max_steps, num_rows))
     return run_training(lambda: wh.sft(cfg, nproc=1), SFT_OUTPUT)
 
 
@@ -281,7 +249,7 @@ def train_sft(max_steps: int = 10, num_rows: int = 256) -> dict:
 )
 def merge_adapter() -> dict:
     volume.reload()
-    make_directories()
+    prepare_directories()
     adapters = sorted(SFT_OUTPUT.rglob("adapter_model.safetensors"), key=lambda path: len(path.parts))
     if not adapters:
         raise FileNotFoundError(f"no adapter_model.safetensors under {SFT_OUTPUT}")
@@ -362,10 +330,10 @@ def build_offline_grpo_rows(num_prompts: int) -> list[dict]:
     timeout=30 * 60,
 )
 def train_offline_grpo(max_steps: int = 5, num_prompts: int = 64) -> dict:
-    make_directories()
+    prepare_directories()
     GRPO_DATA.write_text("\n".join(json.dumps(group) for group in build_offline_grpo_rows(num_prompts)) + "\n")
     os.chdir("/workspace")
-    cfg = inline_config(grpo_values(max_steps))
+    cfg = build_inline_config(grpo_values(max_steps))
     return run_training(lambda: wh.grpo(cfg, mode=wh.GrpoMode.OFFLINE, nproc=1), GRPO_OUTPUT)
 
 

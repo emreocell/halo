@@ -100,7 +100,9 @@ def test_audit_reports_wrong_reference_and_degenerate_suites():
     assert any(problem.startswith("wrong: reference failed:") for problem in problems)
     assert any(problem.startswith(f"echo: {TRIVIAL_PASSED}:") for problem in problems)
     assert any(problem.startswith(f"constant: {CONSTANT_EXPECTED}:") for problem in problems)
-    assert "middle: echo of argument 2 passes" in problems
+    assert [problem for problem in problems if problem.startswith("middle:")] == [
+        f"middle: {TRIVIAL_PASSED}: return argument 2"
+    ]
 
 
 def test_cli_exports_the_pipeline_chat_and_scoring_formats(tmp_path):

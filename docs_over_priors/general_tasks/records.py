@@ -1,7 +1,8 @@
 """Chat records for replay SFT and the held-out capability check."""
 
 from docs_over_priors.catalog.prompts import SYSTEM_MESSAGE
-from docs_over_priors.data_pipeline.reference_sft import build_reference_rows
+from docs_over_priors.data_pipeline.reference_sft import reference_answer
+from docs_over_priors.data_pipeline.sft_rows import build_sft_row
 from docs_over_priors.general_tasks.catalog import Task
 
 
@@ -16,13 +17,11 @@ def chat_prompt(task: Task) -> list[dict[str, str]]:
 
 def sft_records(tasks: list[Task]) -> list[dict]:
     """Build replay rows in the same format as the reference SFT pipeline."""
-    return build_reference_rows(
-        [
-            {"prompt": chat_prompt(task), "reference_solution": task.reference_solution}
-            for task in tasks
-            if task.split == "replay"
-        ]
-    )
+    return [
+        build_sft_row(chat_prompt(task), reference_answer(task.reference_solution))
+        for task in tasks
+        if task.split == "replay"
+    ]
 
 
 def eval_records(tasks: list[Task]) -> list[dict]:

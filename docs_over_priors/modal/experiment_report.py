@@ -24,7 +24,6 @@ SLICE_COLUMNS = (
     ("mutated", "mutated"),
     ("control", "control"),
 )
-# Only results of newer evals carry these; a column appears when at least one result has a number for it.
 OPTIONAL_SLICE_COLUMNS = (
     ("primary unseen mut", "primary_unseen_family_mutated"),
     ("mut in_place", "mutated_in_place"),
@@ -104,9 +103,14 @@ def format_table(baseline: tuple[str, dict], runs: Sequence[tuple[str, dict]]) -
     base_metrics = extract_metrics(base_result)
     entries = [(base_label, base_metrics, base_result), *((label, extract_metrics(r), r) for label, r in runs)]
     names = column_names([metrics for _, metrics, _ in entries])
-    rows = [[label, *(format_cell(metrics[name], None if metrics is base_metrics else base_metrics[name]) for name in names)]
-            for label, metrics, _ in entries]  # fmt: skip
-    rows = [["model", *names], *rows]
+    rows = [
+        ["model", *names],
+        [base_label, *(format_cell(base_metrics[name], None) for name in names)],
+        *(
+            [label, *(format_cell(metrics[name], base_metrics[name]) for name in names)]
+            for label, metrics, _ in entries[1:]
+        ),
+    ]
     widths = [max(len(row[column]) for row in rows) for column in range(len(names) + 1)]
     lines = ["  ".join(cell.ljust(widths[column]) for column, cell in enumerate(row)).rstrip() for row in rows]
     lines.insert(1, "  ".join("-" * width for width in widths))

@@ -19,16 +19,26 @@ result. The model comes from the public Hub, or from the merged SFT smoke model 
 `--model` takes `base`, `smoke-sft` or any Hub id or Volume path.
 """
 
+import importlib.util
 import json
 import re
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from pathlib import Path
 
 import modal
+
+from docs_over_priors.eval.code_update_arena import DEFAULT_ITEMS as DEFAULT_CUA_ITEMS
+from docs_over_priors.eval.settings import (
+    DEFAULT_BATCH_SIZE,
+    DEFAULT_ITEMS,
+    DEFAULT_MAX_NEW_TOKENS,
+    DEFAULT_SEEDS,
+    DEFAULT_TEMPERATURE,
+)
+from docs_over_priors.modal.gpu_memory import measure_gpu_memory
 
 HALO_IMAGE = "public.ecr.aws/whitecircle/halo:hopper-1.3.0"
 MODEL_ID = "mistralai/Ministral-3-8B-Instruct-2512-BF16"
@@ -39,7 +49,6 @@ GPU_POLL_SECONDS = 1.0
 STDOUT_TAIL_CHARS = 6000
 # The Mistral-format copy of the weights is not what transformers reads.
 SKIPPED_MODEL_FILES = ["consolidated*.safetensors"]
-# The package is only importable inside the container, so the local entrypoint repeats the eval's choices.
 PRESENTATIONS = ("module", "in_place", "mixed")
 EXTERNAL_EVALS = ("code_update_arena", "natural")
 
@@ -67,14 +76,12 @@ image = (
 )
 
 with image.imports():
-    import importlib.util
-
     import torch
     import transformers
     from huggingface_hub import snapshot_download
 
     from docs_over_priors.build.generation import generate_dataset
-    from docs_over_priors.eval.run_eval import render_prompts
+    from docs_over_priors.eval.hf_generation import render_prompts
 
 volume = modal.Volume.from_name("halo-dop-smoke", create_if_missing=True, version=2)
 
@@ -90,19 +97,6 @@ def external_arguments(external: str) -> list[str]:
     if unknown:
         raise SystemExit(f"--external must name {', '.join(EXTERNAL_EVALS)}, not {', '.join(unknown)}")
     return [argument for name in names for argument in ("--external", name)]
-
-
-def sample_gpu_memory(stop: threading.Event, peaks: list[int], errors: list[str]) -> None:
-    query = ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"]
-    while not stop.is_set():
-        try:
-            out = subprocess.run(query, capture_output=True, text=True, check=False, timeout=15).stdout.split()
-            if out:
-                peaks.append(max(int(value) for value in out))
-        except (OSError, subprocess.SubprocessError, ValueError) as error:
-            errors.append(f"{type(error).__name__}: {error}")
-            return
-        stop.wait(GPU_POLL_SECONDS)
 
 
 def run_module(module: str, arguments: list[str]) -> subprocess.CompletedProcess:
@@ -177,20 +171,12 @@ def evaluate(model: str, arguments: list[str], submitted_at: float) -> dict:
     entered = time.monotonic()
     queue_seconds = time.time() - submitted_at
     volume.reload()
-    peaks: list[int] = []
-    errors: list[str] = []
-    stop = threading.Event()
-    sampler = threading.Thread(target=sample_gpu_memory, args=(stop, peaks, errors), daemon=True)
     with tempfile.TemporaryDirectory(prefix="dop-eval-") as directory:
         out_path = Path(directory) / "result.json"
-        sampler.start()
-        started = time.monotonic()
-        try:
+        with measure_gpu_memory(GPU_POLL_SECONDS) as (peaks, errors):
+            started = time.monotonic()
             done = run_module("docs_over_priors.eval.run_eval", ["--model", model, "--out", str(out_path), *arguments])
-        finally:
             wall_seconds = time.monotonic() - started
-            stop.set()
-            sampler.join()
         result = json.loads(out_path.read_text(encoding="utf-8")) if out_path.is_file() else None
     volume.commit()
     return {
@@ -211,14 +197,14 @@ def main(
     stage: str,
     model: str = "base",
     presentation: str = "module",
-    seeds: str = "0 1 2",
-    n: int = 128,
+    seeds: str = " ".join(map(str, DEFAULT_SEEDS)),
+    n: int = DEFAULT_ITEMS,
     difficulty: int = 3,
-    max_new_tokens: int = 700,
-    temperature: float = 0.7,
-    batch_size: int = 32,
+    max_new_tokens: int = DEFAULT_MAX_NEW_TOKENS,
+    temperature: float = DEFAULT_TEMPERATURE,
+    batch_size: int = DEFAULT_BATCH_SIZE,
     external: str = "",
-    cua_n: int = 150,
+    cua_n: int = DEFAULT_CUA_ITEMS,
     cua_samples: int = 1,
     out: str = "",
     completions_out: str = "",

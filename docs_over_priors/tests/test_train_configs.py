@@ -1,24 +1,41 @@
-"""Offline YAML contracts for the Halo recipes, without importing Halo or allocating a GPU."""
+"""CPU recipe checks and optional Halo parser and WhiteHalo serialization tests."""
 
 import ast
 import re
+from importlib.util import find_spec
 from pathlib import Path
 
 import pytest
+
+HAS_HALO_PARSER = all(
+    find_spec(module) is not None
+    for module in ("resource", "peft", "ruamel", "torch", "transformers", "trl", "triton")
+)
+HAS_WHITEHALO = find_spec("whitehalo") is not None
+HAS_MODAL = find_spec("modal") is not None
+
+if HAS_HALO_PARSER:
+    from trl import SFTConfig
+
+    from halo.configs.grpo_offline import OfflineGRPOConfig, OfflineGRPOScriptArguments
+    from halo.configs.parallelism_arguments import ParallelismArguments
+    from halo.configs.parser import HaloArgumentParser
+    from halo.configs.script_arguments import ModelArguments
+    from halo.configs.sft import SFTScriptArguments
+
+if HAS_WHITEHALO:
+    from whitehalo.codec import encode_inline_config_yaml
+
+    from docs_over_priors.modal.inline_config import build_inline_config
+
+if HAS_MODAL:
+    from docs_over_priors.modal import smoke_sft
 
 yaml = pytest.importorskip("yaml", reason="PyYAML is not installed in every test environment")
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CONFIG_ROOT = REPO_ROOT / "docs_over_priors" / "configs"
 CONFIG_NAMES = ("sft_reference", "sft_rft", "grpo_offline")
-EXAMPLES = {
-    "sft_reference": ("examples/sft/ministral3/ministral3-14b-ultrachat-lora.yaml",),
-    "sft_rft": ("examples/sft/ministral3/ministral3-14b-ultrachat-lora.yaml",),
-    "grpo_offline": (
-        "examples/grpo/offline/ministral3/offline-grpo-ministral3-8b-gsm8k.yaml",
-        "examples/sft/ministral3/ministral3-14b-ultrachat-lora.yaml",
-    ),
-}
 REQUIRED_KEYS = frozenset(
     {
         "model_name_or_path",
@@ -39,41 +56,6 @@ REQUIRED_KEYS = frozenset(
         "gradient_checkpointing_kwargs",
     }
 )
-# Both training dataclasses inherit these transformers.TrainingArguments fields.
-# gradient_checkpointing is also exercised by smoke_sft.grpo_values.
-INHERITED_OVERRIDES = frozenset({"seed", "push_to_hub", "gradient_checkpointing"})
-
-
-def declared_fields(path: str) -> set[str]:
-    tree = ast.parse((REPO_ROOT / path).read_text(encoding="utf-8"))
-    return {
-        node.target.id
-        for cls in tree.body
-        if isinstance(cls, ast.ClassDef)
-        for node in cls.body
-        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
-    }
-
-
-def allowed_keys(config_name: str) -> set[str]:
-    allowed = set(INHERITED_OVERRIDES)
-    for example in EXAMPLES[config_name]:
-        allowed.update(yaml.safe_load((REPO_ROOT / example).read_text(encoding="utf-8")))
-    smoke = ast.parse((REPO_ROOT / "docs_over_priors/modal/smoke_sft.py").read_text(encoding="utf-8"))
-    functions = {"lora_entries", "grpo_values" if config_name == "grpo_offline" else "sft_values"}
-    for function in smoke.body:
-        if isinstance(function, ast.FunctionDef) and function.name in functions:
-            for node in ast.walk(function):
-                if isinstance(node, ast.Dict):
-                    allowed.update(
-                        key.value for key in node.keys if isinstance(key, ast.Constant) and isinstance(key.value, str)
-                    )
-    if config_name == "grpo_offline":
-        allowed.update(declared_fields("halo/configs/grpo_offline.py") - {"max_length"})
-        allowed.update(declared_fields("halo/configs/grpo.py"))
-    else:
-        allowed.update(declared_fields("halo/configs/sft.py"))
-    return allowed
 
 
 @pytest.fixture(params=CONFIG_NAMES)
@@ -83,15 +65,50 @@ def recipe(request):
     return request.param, values
 
 
-def test_keys_are_declared_and_launcher_inputs_are_present(recipe):
-    name, values = recipe
+def test_launcher_inputs_are_present(recipe):
+    _, values = recipe
     assert values.keys() >= REQUIRED_KEYS
-    unknown = values.keys() - allowed_keys(name)
-    assert not unknown, f"undeclared config keys: {unknown}"
     assert values["model_name_or_path"] == "mistralai/Ministral-3-8B-Instruct-2512-BF16"
     assert isinstance(values["dataset"], list) and len(values["dataset"]) == 1
     assert values["dataset"][0].startswith("/mnt/halo/data/")
     assert values["output_dir"].startswith("/mnt/halo/checkpoints/")
+
+
+@pytest.mark.skipif(not HAS_HALO_PARSER, reason="requires the Halo image's parser dependencies")
+def test_halo_parser_accepts_recipe_and_rejects_unknown_key(recipe):
+    name, values = recipe
+    types = (
+        (OfflineGRPOScriptArguments, OfflineGRPOConfig) if name == "grpo_offline" else (SFTScriptArguments, SFTConfig)
+    )
+    parser = HaloArgumentParser((*types, ModelArguments, ParallelismArguments))
+    cpu_values = {**values, "use_cpu": True}
+    data, training, model, _ = parser.parse_dict(cpu_values)
+    assert data.dataset == values["dataset"]
+    assert training.gradient_checkpointing_kwargs == {"use_reentrant": False}
+    assert model.model_name_or_path == values["model_name_or_path"]
+    with pytest.raises(ValueError, match="unknown_config_field"):
+        parser.parse_dict({**cpu_values, "unknown_config_field": True})
+
+
+def assert_inline_config_round_trip(values: dict) -> None:
+    config = build_inline_config(values)
+    resolved = yaml.safe_load(encode_inline_config_yaml(config, resolved_output_dir=config.output_dir))
+    reserved = ("model_name_or_path", "output_dir", "dataset")
+    assert tuple(resolved) == (*reserved, *(key for key in values if key not in reserved))
+    assert resolved == {**values, "output_dir": Path(values["output_dir"]).as_posix()}
+
+
+@pytest.mark.skipif(not HAS_WHITEHALO, reason="requires the WhiteHalo SDK")
+def test_recipe_inline_config_round_trip(recipe):
+    _, values = recipe
+    assert_inline_config_round_trip(values)
+
+
+@pytest.mark.skipif(not (HAS_MODAL and HAS_WHITEHALO), reason="requires the Modal and WhiteHalo SDKs")
+@pytest.mark.parametrize("method", ("sft", "grpo"))
+def test_smoke_inline_config_round_trip(method):
+    values = smoke_sft.sft_values(10, 256) if method == "sft" else smoke_sft.grpo_values(5)
+    assert_inline_config_round_trip(values)
 
 
 def test_runs_are_reproducible_and_do_not_upload(recipe):
