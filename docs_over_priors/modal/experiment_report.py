@@ -4,7 +4,7 @@
 
 Each cell is a mean over the eval seeds with its standard deviation (`72.4 +-1.2`) or, for CodeUpdateArena, a rate over
 the scorable items, followed by the change against the baseline in points. UPass counts a pass that also fails
-without the update.
+without the update. A result of the evaluation-only natural slice adds a `natural pass` column.
 """
 
 import argparse
@@ -16,6 +16,8 @@ from pathlib import Path
 
 POINTS = 100.0
 EXTERNAL = "code_update_arena"
+NATURAL = "natural"
+NATURAL_COLUMN = "natural pass"
 SLICE_COLUMNS = (
     ("unseen mut", "unseen_family_mutated"),
     ("seen mut", "seen_family_mutated"),
@@ -58,9 +60,14 @@ def extract_metrics(result: dict) -> dict[str, Metric | None]:
         metrics[label] = None if not stats or stats["mean"] is None else Metric(stats["mean"], stats["std"])
     external = result.get("external", {}).get(EXTERNAL, {})
     conditions = external.get("conditions") if external.get("status") == "ok" else None
+    # With several samples per item the pooled rate replaces the sample-0 one.
+    pooled = external.get("samples", {}).get("conditions") or conditions
     for label, condition, kind in CUA_COLUMNS:
-        rate = conditions[condition][kind]["rate"] if conditions else None
+        rate = pooled[condition][kind]["rate"] if pooled else None
         metrics[label] = None if rate is None else Metric(rate)
+    natural = result.get("external", {}).get(NATURAL, {})
+    summary = natural["pass"] if natural.get("status") == "ok" else None
+    metrics[NATURAL_COLUMN] = None if summary is None else Metric(summary["mean"], summary["std"])
     return metrics
 
 
@@ -77,12 +84,18 @@ def format_cell(metric: Metric | None, reference: Metric | None) -> str:
 
 def column_names(all_metrics: Sequence[dict[str, Metric | None]]) -> list[str]:
     optional = [label for label, _ in OPTIONAL_SLICE_COLUMNS if any(metrics[label] for metrics in all_metrics)]
-    return [label for label, _ in SLICE_COLUMNS] + optional + [label for label, _, _ in CUA_COLUMNS]
+    natural = [NATURAL_COLUMN] if any(metrics[NATURAL_COLUMN] for metrics in all_metrics) else []
+    return [label for label, _ in SLICE_COLUMNS] + optional + [label for label, _, _ in CUA_COLUMNS] + natural
 
 
 def scorable_items(result: dict) -> str:
     references = result.get("external", {}).get(EXTERNAL, {}).get("references")
     return "n/a" if not references else str(references["scorable"])
+
+
+def natural_items(result: dict) -> int | None:
+    natural = result.get("external", {}).get(NATURAL, {})
+    return natural["items"] if natural.get("status") == "ok" else None
 
 
 def format_table(baseline: tuple[str, dict], runs: Sequence[tuple[str, dict]]) -> str:
@@ -98,6 +111,9 @@ def format_table(baseline: tuple[str, dict], runs: Sequence[tuple[str, dict]]) -
     lines = ["  ".join(cell.ljust(widths[column]) for column, cell in enumerate(row)).rstrip() for row in rows]
     lines.insert(1, "  ".join("-" * width for width in widths))
     notes = [f"{label}: CodeUpdateArena scorable items {scorable_items(result)}" for label, _, result in entries]
+    notes += [
+        f"{label}: natural slice items {count}" for label, _, result in entries if (count := natural_items(result))
+    ]
     return "\n".join([*lines, "", "values are percent; (+x.x) is the change against the baseline in points", *notes])
 
 

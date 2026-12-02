@@ -1,0 +1,151 @@
+import json
+import math
+
+import pytest
+
+from docs_over_priors.eval import paired
+
+
+def synthetic(item: str, passed: bool, *, control: bool = False, presentation: str = "module", seed: int = 0) -> dict:
+    return {
+        "id": item,
+        "seed": seed,
+        "family": "rename",
+        "control": control,
+        "presentation": presentation,
+        "outcomes": [passed],
+    }
+
+
+def cua(item: str, upass: bool, *, sample: int | None = 0, condition: str = "documented", **changes) -> dict:
+    row = {
+        "benchmark": "code_update_arena",
+        "id": item,
+        "condition": condition,
+        "new_all": upass,
+        "upass": upass,
+        "stale_unrun": False,
+        **changes,
+    }
+    if sample is not None:
+        row["sample"] = sample
+    return row
+
+
+def test_exact_binomial_matches_hand_computed_mcnemar_values():
+    assert paired.exact_binomial_p(0, 0) == 1.0
+    assert paired.exact_binomial_p(5, 5) == 1.0
+    assert paired.exact_binomial_p(1, 9) == pytest.approx(2 * (1 + 10) / 1024)
+    assert paired.exact_binomial_p(9, 1) == paired.exact_binomial_p(1, 9)
+    assert paired.exact_binomial_p(0, 8) == pytest.approx(2 / 256)
+    # Hundreds of discordant items must not overflow the float conversion.
+    assert 0 < paired.exact_binomial_p(200, 330) < 1e-6
+
+
+def test_one_sample_per_item_gets_the_exact_mcnemar_test():
+    first = [cua(f"i{index}", index < 5) for index in range(20)]
+    second = [cua(f"i{index}", index in (0, 1, 2, 3, 4) or index >= 12) for index in range(20)]
+    entry = paired.compare_runs(first, second)["cua_documented_upass"]
+    assert (entry["n"], entry["test"]) == (20, "mcnemar_exact")
+    assert (entry["b_better"], entry["a_better"]) == (8, 0)
+    assert entry["p"] == pytest.approx(2 / 256)
+    assert entry["difference"] == pytest.approx(8 / 20)
+    assert (entry["mean_a"], entry["mean_b"]) == (0.25, 0.65)
+    assert entry["samples"] == {"a": 1, "b": 1}
+
+
+def test_a_run_compared_with_itself_shows_no_difference():
+    rows = [cua(f"i{index}", index % 2 == 0) for index in range(10)]
+    entry = paired.compare_runs(rows, rows)["cua_documented_upass"]
+    assert (entry["difference"], entry["p"], entry["b_better"], entry["a_better"]) == (0.0, 1.0, 0, 0)
+
+
+def test_several_samples_use_per_item_means_with_a_sign_and_a_permutation_test():
+    items = [f"i{index}" for index in range(30)]
+    first = [cua(item, sample % 3 == 0, sample=sample) for item in items for sample in range(3)]
+    second = [cua(item, sample % 3 != 2, sample=sample) for item in items for sample in range(3)]
+    entry = paired.compare_runs(first, second, resamples=5000)["cua_documented_upass"]
+    assert (entry["n"], entry["samples"], entry["test"]) == (30, {"a": 3, "b": 3}, "sign_and_permutation")
+    assert entry["mean_a"] == pytest.approx(1 / 3) and entry["mean_b"] == pytest.approx(2 / 3)
+    assert (entry["b_better"], entry["a_better"]) == (30, 0)
+    assert entry["sign_p"] == pytest.approx(2 / 2**30)
+    assert entry["p"] < 0.001
+    assert entry["permutation_resamples"] == 5000
+
+
+def test_the_permutation_test_is_unsurprised_by_a_balanced_difference_and_repeatable():
+    differences = [0.5, -0.4, 0.3, -0.3, 0.2]
+    assert paired.permutation_p(differences, 20000, 0) == paired.permutation_p(differences, 20000, 0)
+    assert paired.permutation_p(differences, 20000, 0) > 0.3
+    assert paired.permutation_p([0.0, 0.0], 100, 0) == 1.0
+    skewed = [0.5] * 12 + [-0.25]
+    assert paired.permutation_p(skewed, 20000, 0) < 0.01
+
+
+def test_upass_leaves_out_stale_unrun_samples_and_items_without_any_other():
+    first = [
+        cua("a", True, sample=0),
+        cua("a", False, sample=1, stale_unrun=True),
+        cua("b", False, stale_unrun=True),
+        cua("c", True),
+    ]
+    second = [cua("a", False, sample=0), cua("a", True, sample=1), cua("b", True), cua("c", False)]
+    report = paired.compare_runs(first, second, resamples=200)
+    upass = report["cua_documented_upass"]
+    assert upass["n"] == 2 and upass["unpaired"] == {"a": 0, "b": 1}
+    assert upass["mean_a"] == 1.0 and upass["mean_b"] == pytest.approx(0.25)
+    assert report["cua_documented_new_env_pass"]["n"] == 3
+
+
+def test_synthetic_slices_are_matched_on_seed_and_id_and_split_by_presentation():
+    first = [
+        synthetic("x", True),
+        synthetic("x-c", False, control=True),
+        synthetic("y", False, presentation="in_place"),
+        synthetic("x", False, seed=1),
+        synthetic("lonely", True),
+    ]
+    second = [
+        synthetic("x", True),
+        synthetic("x-c", True, control=True),
+        synthetic("y", True, presentation="in_place"),
+        synthetic("x", True, seed=1),
+    ]
+    report = paired.compare_runs(first, second)
+    assert {name: entry["n"] for name, entry in report.items()} == {
+        "mutated": 3,
+        "mutated_in_place": 1,
+        "mutated_module": 2,
+        "control": 1,
+        "control_module": 1,
+    }
+    assert report["mutated"]["unpaired"] == {"a": 1, "b": 0}
+    assert (report["mutated"]["b_better"], report["mutated"]["a_better"]) == (2, 0)
+    assert report["control"]["difference"] == 1.0
+
+
+def test_files_from_before_the_sample_index_count_as_one_sample_and_repeats_are_refused():
+    assert paired.compare_runs([cua("a", True, sample=None)], [cua("a", False, sample=None)])["cua_documented_upass"][
+        "samples"
+    ] == {"a": 1, "b": 1}
+    with pytest.raises(ValueError, match="repeats"):
+        paired.collect_metrics([cua("a", True), cua("a", False)])
+    with pytest.raises(ValueError, match="twice"):
+        paired.collect_metrics([synthetic("x", True), synthetic("x", False)])
+
+
+def test_the_cli_prints_the_table_or_json_and_refuses_files_with_nothing_in_common(tmp_path, capsys):
+    first, second = tmp_path / "a.jsonl", tmp_path / "b.jsonl"
+    first.write_text("".join(json.dumps(row) + "\n" for row in [cua("a", True), cua("b", False)]), encoding="utf-8")
+    second.write_text("".join(json.dumps(row) + "\n" for row in [cua("a", True), cua("b", True)]), encoding="utf-8")
+    assert paired.main(["--a", str(first), "--b", str(second)]) == 0
+    table = capsys.readouterr().out
+    assert "cua_documented_upass" in table and "mcnemar_exact" in table and "b - a" in table
+    assert paired.main(["--a", str(first), "--b", str(second), "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["cua_documented_upass"]["n"] == 2
+    assert math.isclose(report["cua_documented_upass"]["p"], 1.0)
+    other = tmp_path / "c.jsonl"
+    other.write_text(json.dumps(synthetic("x", True)) + "\n", encoding="utf-8")
+    with pytest.raises(SystemExit):
+        paired.main(["--a", str(first), "--b", str(other)])

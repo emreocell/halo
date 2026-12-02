@@ -1,0 +1,15 @@
+{
+"check_reference": [true,true,"","",false],
+"reference": ["scored",true,true,""],
+"habitual_api_use": ["failed",false,false,"test_nine: AssertionError: "],
+"wrong_without_update": ["failed",false,false,"test_nine: AssertionError: "],
+"right_even_without_update": ["scored",true,false,""],
+"infinite_loop": ["timeout",false,false,"no result within 2.0s"],
+"raises": ["failed",false,false,"test_nine: ValueError: boom"],
+"raises_at_import": ["failed",false,false,"ValueError: boom"],
+"banned_import": ["rejected",false,false,"import of 'os'"],
+"no_code_block": ["no_code",false,false,""],
+"run_program_reference_patched_True": ["ran","done",[["test_nine",true],["test_sixteen",true]],""],
+"run_program_reference_patched_False": ["ran","done",[["test_nine",false],["test_sixteen",false]],"test_nine: AssertionError: "],
+"run_program_result_over_the_cap": ["output_overflow","",[],"output_overflow"]
+}

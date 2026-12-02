@@ -2,7 +2,9 @@
 
 Pass --runs base=base.jsonl ref=ref.jsonl. For standalone score files, --generations
 base=gen_doc.jsonl supplies original answers and condition. Use --arena for signatures and test arity.
-The first run is the comparison baseline. Counts are separated by prompt condition.
+The first run is the comparison baseline. Counts are separated by prompt condition. Rows of one item and condition
+that carry a `sample` index are one item's samples: categories count every sample, and pass and UPass are compared
+as per-item fractions.
 """
 
 import argparse
@@ -33,12 +35,37 @@ TYPE_OR_SHAPE = re.compile(
 
 
 @dataclass(frozen=True)
-class Outcome:
-    package: str
-    update_type: str
+class Sample:
     category: str
     passed: bool
-    upass: bool
+    upass: bool | None
+
+
+@dataclass(frozen=True)
+class Outcome:
+    """One item under one condition: its samples in sample order (a single one for a run without `sample` rows)."""
+
+    package: str
+    update_type: str
+    samples: tuple[Sample, ...]
+
+    @property
+    def categories(self) -> Counter:
+        return Counter(sample.category for sample in self.samples)
+
+    @property
+    def category(self) -> str:
+        """The most common category, the first sample's on a tie."""
+        return self.categories.most_common(1)[0][0]
+
+    @property
+    def pass_fraction(self) -> float:
+        return sum(sample.passed for sample in self.samples) / len(self.samples)
+
+    @property
+    def upass_fraction(self) -> float | None:
+        decided = [sample.upass for sample in self.samples if sample.upass is not None]
+        return sum(decided) / len(decided) if decided else None
 
 
 def _calls_old_name(code: str, old: str, signature: str) -> bool:
@@ -196,7 +223,8 @@ def _legacy_row(row: dict, path: Path, gen: dict, update: dict) -> dict:
 
 def load_run(path: Path, generations: Path | None = None, arena: dict | None = None) -> dict:
     answers = _index(generations, "id") if generations is not None else {}
-    results = {}
+    collected: dict[tuple[str, str], dict[int, Sample]] = {}
+    labels: dict[tuple[str, str], tuple[str, str]] = {}
     for row in _records(path):
         if "family" in row and "outcomes" in row and "benchmark" not in row:
             continue  # Local synthetic scores share this file.
@@ -213,24 +241,30 @@ def load_run(path: Path, generations: Path | None = None, arena: dict | None = N
         ):
             raise ValueError(f"{path}: arena metadata mismatch for {item}")
         key = (row["condition"], item)
-        if key in results:
-            raise ValueError(f"{path}: duplicate condition and id {key!r}")
+        sample = row.get("sample", 0)
         if key[0] not in CONDITIONS.values() or not isinstance(item, str) or not item:
             raise ValueError(f"{path}: invalid condition or id {key!r}")
+        if type(sample) is not int or sample < 0:
+            raise ValueError(f"{path}: invalid sample index for {key!r}")
+        if sample in collected.get(key, {}):
+            raise ValueError(f"{path}: duplicate condition, id and sample {(*key, sample)!r}")
         fresh, stale = row["new_all"], row["old_all"]
         stale_unrun = row.get("stale_unrun") is True and fresh and stale is None
         if type(fresh) is not bool or not (type(stale) is bool or (stale is None and (not fresh or stale_unrun))):
             raise ValueError(f"{path}: invalid two-environment outcome for {key!r}")
         lines = (row["error"] or "").splitlines()
         row["error"] = lines[0] if lines else ""
-        results[key] = Outcome(
-            row["package"], row["update_type"], classify(row, arena_item), fresh, fresh and stale is False
-        )
+        upass = None if stale_unrun else fresh and stale is False
+        collected.setdefault(key, {})[sample] = Sample(classify(row, arena_item), fresh, upass)
+        labels[key] = (row["package"], row["update_type"])
     if answers:
         raise ValueError(f"{generations}: {len(answers)} unmatched generations")
-    if not results:
+    if not collected:
         raise ValueError(f"{path}: no scored CodeUpdateArena items")
-    return results
+    return {
+        key: Outcome(*labels[key], tuple(samples[index] for index in sorted(samples)))
+        for key, samples in collected.items()
+    }
 
 
 def summarize(run: dict) -> dict:
@@ -239,16 +273,18 @@ def summarize(run: dict) -> dict:
         group = summary.setdefault(
             condition,
             {
+                "items": 0,
                 "total": 0,
                 "categories": Counter(),
                 "by_package": defaultdict(Counter),
                 "by_update_type": defaultdict(Counter),
             },
         )
-        group["total"] += 1
-        group["categories"][item.category] += 1
-        group["by_package"][item.package][item.category] += 1
-        group["by_update_type"][item.update_type][item.category] += 1
+        group["items"] += 1
+        group["total"] += len(item.samples)
+        group["categories"] += item.categories
+        group["by_package"][item.package] += item.categories
+        group["by_update_type"][item.update_type] += item.categories
     return summary
 
 
@@ -275,18 +311,23 @@ def compare(baseline: dict, candidate: dict) -> dict:
         if (before.package, before.update_type) != (after.package, after.update_type):
             raise ValueError(f"metadata differs for paired item {key!r}")
         group["paired"] += 1
-        if before.category != after.category:
-            for counts in (
-                group["category_delta_by_package"][before.package],
-                group["category_delta_by_update_type"][before.update_type],
-            ):
-                counts[before.category] -= 1
-                counts[after.category] += 1
-        for metric, first, second in (("pass", before.passed, after.passed), ("upass", before.upass, after.upass)):
-            if first != second:
-                group[metric]["fixed" if second else "broken"].append(
-                    {"id": item_id, "before": before.category, "after": after.category}
-                )
+        delta = after.categories
+        delta.subtract(before.categories)
+        for counts in (
+            group["category_delta_by_package"][before.package],
+            group["category_delta_by_update_type"][before.update_type],
+        ):
+            counts.update({name: change for name, change in delta.items() if change})
+        sampled = len(before.samples) > 1 or len(after.samples) > 1
+        for metric, first, second in (
+            ("pass", before.pass_fraction, after.pass_fraction),
+            ("upass", before.upass_fraction, after.upass_fraction),
+        ):
+            if first is not None and second is not None and first != second:
+                entry = {"id": item_id, "before": before.category, "after": after.category}
+                if sampled:
+                    entry |= {"before_fraction": first, "after_fraction": second}
+                group[metric]["fixed" if second > first else "broken"].append(entry)
     return comparisons
 
 

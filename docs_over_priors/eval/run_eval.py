@@ -35,13 +35,14 @@ from docs_over_priors.catalog.prompts import SYSTEM_MESSAGE
 from docs_over_priors.eval import code_update_arena
 from docs_over_priors.eval.breakdown import Rate, pooled
 from docs_over_priors.harness.scoring import score_response
+from docs_over_priors.natural import evaluation as natural_evaluation
 
 DEFAULT_SEEDS = (0, 1, 2)
 DEFAULT_ITEMS = 128
 DEFAULT_MAX_NEW_TOKENS = 700
 DEFAULT_TEMPERATURE = 0.7
 DEFAULT_BATCH_SIZE = 32
-EXTERNAL_EVALS = {"code_update_arena": code_update_arena}
+EXTERNAL_EVALS = {"code_update_arena": code_update_arena, natural_evaluation.NAME: natural_evaluation}
 EXTERNAL_UNAVAILABLE_EXIT_CODE = 3
 # A completion is at most a few thousand characters; anything this long is a runaway the extractor never sees.
 MAX_RESPONSE_CHARS = 200_000
@@ -150,9 +151,10 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         choices=sorted(EXTERNAL_EVALS),
         action="append",
         default=[],
-        help="also run an evaluation-only external benchmark; needs network access for its data",
+        help="also run an evaluation-only benchmark (code_update_arena downloads its data; natural needs no network)",
     )
     code_update_arena.add_arguments(parser)
+    natural_evaluation.add_arguments(parser)
     args = parser.parse_args(argv)
     if len(set(args.seeds)) != len(args.seeds) or min(args.seeds) < 0:
         parser.error("--seeds must be distinct non-negative integers")
@@ -160,6 +162,10 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         parser.error(
             "--n, --workers, --batch-size and --max-new-tokens must be positive and --temperature non-negative"
         )
+    if args.cua_samples < 1:
+        parser.error("--cua-samples must be positive")
+    if args.cua_samples > 1 and args.temperature == 0:
+        parser.error("--cua-samples above 1 needs --temperature above 0: greedy decoding repeats one answer")
     return args
 
 

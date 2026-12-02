@@ -1,10 +1,16 @@
 """The experiment orchestrator and its report, driven by a fake command runner: no Modal, no network, no GPU."""
 
+import ast
 import json
+import re
+import runpy
 import sys
 import threading
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
+from subprocess import CompletedProcess
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -17,6 +23,7 @@ from docs_over_priors.data_pipeline.leakage import LeakageError, check_train_ite
 from docs_over_priors.data_pipeline.records import read_jsonl
 from docs_over_priors.data_pipeline.reference_sft import reference_answer
 from docs_over_priors.data_pipeline.stage_inputs import scoring_rows
+from docs_over_priors.eval.run_eval import EXTERNAL_EVALS
 from docs_over_priors.harness.scoring import score_response
 from docs_over_priors.modal import experiment as exp
 from docs_over_priors.modal import experiment_report as report
@@ -25,10 +32,14 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 KEYS = "keys-wrapper.ps1"
 SLICE_NAMES = ("unseen_family_mutated", "seen_family_mutated", "mutated", "control")
 PARALLEL_WAIT_SECONDS = 20
+RATE_LIMIT_TEXT = "App create rate limit exceeded. Please wait and retry."
 
 
-def eval_fixture(offset: float = 0.0, external: str | None = "ok", presentation: str = "module") -> dict:
-    """A result JSON shaped like `run_eval`'s: four slices and the CodeUpdateArena conditions."""
+def eval_fixture(
+    offset: float = 0.0, external: str | None = "ok", presentation: str = "module", natural: str | None = None
+) -> dict:
+    """A result JSON shaped like `run_eval`'s: four slices, the CodeUpdateArena conditions and, if asked, the natural
+    slice."""
     result = {
         "settings": {"presentation": presentation},
         "slices": {name: {"mean": 0.5 + offset, "std": 0.02} for name in SLICE_NAMES},
@@ -44,6 +55,15 @@ def eval_fixture(offset: float = 0.0, external: str | None = "ok", presentation:
             if external == "ok"
             else {"status": external, "reason": "no network"}
         )
+    if natural == "ok":
+        pooled = {"passed": 7, "total": 18, "rate": 7 / 18, "wilson95": [0.2, 0.6]}
+        result["external"][exp.NATURAL_EVAL] = {
+            "status": "ok",
+            "items": 18,
+            "pass": {"per_seed": [0.3 + offset, 0.4 + offset], "mean": 0.35 + offset, "std": 0.07, "pooled": pooled},
+        }
+    elif natural is not None:
+        result["external"][exp.NATURAL_EVAL] = {"status": natural, "reason": "broken"}
     return result
 
 
@@ -72,9 +92,18 @@ def option(argv: list[str], flag: str) -> str:
 class FakeRunner:
     """Stands in for every subprocess: item generation, Modal calls and, unmodified, the data pipeline."""
 
-    def __init__(self, fail_on: str | None = None, external: str | None = "ok", barrier_parties: int = 0):
+    def __init__(
+        self,
+        fail_on: str | None = None,
+        external: str | None = "ok",
+        barrier_parties: int = 0,
+        natural: str | None = "ok",
+        rate_limit: str | None = None,
+        rate_limit_times: int = 1,
+    ):
         self.calls: list[list[str]] = []
-        self.fail_on, self.external = fail_on, external
+        self.fail_on, self.external, self.natural = fail_on, external, natural
+        self.rate_limit, self.rate_limits_left = rate_limit, rate_limit_times
         self.lock = threading.Lock()
         self.barrier = threading.Barrier(barrier_parties) if barrier_parties else None
         self.prompts_file: Path | None = None
@@ -86,12 +115,24 @@ class FakeRunner:
         with self.lock:
             self.calls.append(argv)
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        log_path.write_text("fake log\n", encoding="utf-8")
+        with log_path.open("a", encoding="utf-8") as log:
+            log.write("fake log\n")
+            if self.rate_limited(" ".join(argv)):
+                log.write(f"Error: {RATE_LIMIT_TEXT}\n")
+                return 1
         if self.fail_on and self.fail_on in " ".join(argv):
             return 1
         if argv[0] == sys.executable:
             return self.local(argv)
         return self.modal(argv)
+
+    def rate_limited(self, command: str) -> bool:
+        """Refuse the first `rate_limit_times` launches whose command holds `rate_limit`, as Modal does."""
+        with self.lock:
+            if self.rate_limit and self.rate_limit in command and self.rate_limits_left > 0:
+                self.rate_limits_left -= 1
+                return True
+        return False
 
     def local(self, argv: list[str]) -> int:
         if argv[2] == "docs_over_priors.data_pipeline":
@@ -118,7 +159,12 @@ class FakeRunner:
             self.barrier.wait(timeout=PARALLEL_WAIT_SECONDS)
         elif "run_eval.py" in joined:
             target = Path(option(argv, "--out"))
-            result = eval_fixture(external=self.external, presentation=option(argv, "--presentation"))
+            requested = option(argv, "--external").split(",") if "--external" in argv else []
+            result = eval_fixture(
+                external=self.external,
+                presentation=option(argv, "--presentation"),
+                natural=self.natural if exp.NATURAL_EVAL in requested else None,
+            )
             target.write_text(json.dumps(result), encoding="utf-8")
         return 0
 
@@ -142,6 +188,44 @@ class FakeRunner:
         return [argv for argv in self.calls if needle in " ".join(argv)]
 
 
+# Every wait of every experiment in a test lands here instead of blocking it.
+experiment_sleeps: list[float] = []
+
+
+@pytest.fixture(autouse=True)
+def clear_sleeps():
+    experiment_sleeps.clear()
+
+
+@pytest.fixture
+def modal_eval(monkeypatch, tmp_path):
+    volume = SimpleNamespace(reload=lambda: None, commit=lambda: None)
+    image = SimpleNamespace(imports=nullcontext)
+    for method in ("entrypoint", "env", "add_local_dir"):
+        setattr(image, method, lambda *args, **kwargs: image)
+
+    def local_function(**kwargs):
+        def decorate(function):
+            function.remote = function
+            return function
+
+        return decorate
+
+    modal = ModuleType("modal")
+    modal.App = lambda name: SimpleNamespace(function=local_function, local_entrypoint=local_function)
+    modal.Image = SimpleNamespace(from_registry=lambda name: image)
+    modal.Volume = SimpleNamespace(from_name=lambda *args, **kwargs: volume)
+    modal.is_local = lambda: True
+    hub = ModuleType("huggingface_hub")
+    hub.snapshot_download = None
+    for module in (modal, hub, ModuleType("torch"), ModuleType("transformers")):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    main = runpy.run_path(str(REPO_ROOT / "docs_over_priors/modal/run_eval.py"))["main"]
+    namespace = main.__globals__
+    monkeypatch.setitem(namespace, "VOLUME_MOUNT", tmp_path.as_posix())
+    return namespace
+
+
 def parse(tmp_path: Path, *extra: str, methods: tuple[str, ...] = ("ref", "rft", "grpo")) -> exp.Settings:
     argv = [
         "--name", "unit", "--items-per-level", "4", "--levels", "2", "3", "--seed-base", "7", "--k", "4",
@@ -153,7 +237,8 @@ def parse(tmp_path: Path, *extra: str, methods: tuple[str, ...] = ("ref", "rft",
 
 def make_experiment(settings: exp.Settings, runner: FakeRunner, confirm=lambda question: False):
     messages: list[str] = []
-    return exp.Experiment(settings, runner, confirm=confirm, out=messages.append), messages
+    experiment = exp.Experiment(settings, runner, confirm=confirm, out=messages.append, sleep=experiment_sleeps.append)
+    return experiment, messages
 
 
 def write_replay(path: Path, count: int, system: str = SYSTEM_MESSAGE) -> Path:
@@ -487,6 +572,16 @@ class TestResume:
         with pytest.raises(exp.ExperimentError, match="eval_presentation"):
             make_experiment(parse(tmp_path, "--eval-presentation", "mixed"), FakeRunner())[0].run("data")
 
+    def test_a_folder_from_before_the_natural_slice_continues_without_it(self, tmp_path):
+        make_experiment(parse(tmp_path), FakeRunner())[0].run("data")
+        saved = tmp_path / "unit" / "experiment.json"
+        payload = json.loads(saved.read_text(encoding="utf-8"))
+        del payload["manifest"]["external_natural"]
+        saved.write_text(json.dumps(payload), encoding="utf-8")
+        assert make_experiment(parse(tmp_path), FakeRunner())[0].run("data") == 0
+        with pytest.raises(exp.ExperimentError, match="external_natural"):
+            make_experiment(parse(tmp_path, "--external-natural"), FakeRunner())[0].run("data")
+
     def test_a_new_attempt_trains_under_a_fresh_name(self, tmp_path):
         make_experiment(parse(tmp_path), FakeRunner())[0].run("all")
         runner = FakeRunner()
@@ -521,6 +616,69 @@ class TestStageSelection:
         for stage in ("data", "train", "eval"):
             assert make_experiment(settings, runner)[0].run(stage) == 0
         assert len(runner.commands("run_eval.py")) == 3 and len(runner.commands("--stage train")) == 3
+
+
+class TestRateLimit:
+    def test_a_rate_limited_launch_is_retried_without_rerunning_finished_steps(self, tmp_path):
+        settings = parse(tmp_path)
+        runner = FakeRunner(rate_limit="--config-name sft_rft")
+        experiment, messages = make_experiment(settings, runner)
+        assert experiment.run("all") == 0, messages
+        assert len(runner.commands("--config-name sft_rft")) == 2
+        assert len(runner.commands("--stage train")) == 4
+        assert len(runner.commands("sample_vllm.py")) == len(runner.commands("score_batch.py")) == 1
+        assert len(runner.commands("--stage merge")) == len(runner.commands("run_eval.py")) == 3
+        assert exp.RATE_LIMIT_BACKOFF_SECONDS in experiment_sleeps
+        assert any("retry train-rft" in message for message in messages)
+        assert (settings.results_dir / "eval_rft.json").is_file()
+
+    def test_the_retries_are_bounded_and_wait_longer_each_time(self, tmp_path):
+        runner = FakeRunner(rate_limit="--stage train", rate_limit_times=99)
+        experiment, messages = make_experiment(parse(tmp_path, methods=("ref",)), runner)
+        assert experiment.run("all") == 1
+        assert len(runner.commands("--stage train")) == exp.RATE_LIMIT_RETRIES + 1
+        backoffs = [wait for wait in experiment_sleeps if wait >= exp.RATE_LIMIT_BACKOFF_SECONDS]
+        assert backoffs == [exp.RATE_LIMIT_BACKOFF_SECONDS * 2**attempt for attempt in range(exp.RATE_LIMIT_RETRIES)]
+        assert any("FAILED ref" in message for message in messages)
+        assert not runner.commands("--stage merge")
+
+    def test_another_failure_is_not_retried(self, tmp_path):
+        runner = FakeRunner(fail_on="--stage merge")
+        experiment, _ = make_experiment(parse(tmp_path, methods=("ref",)), runner)
+        assert experiment.run("all") == 1
+        assert len(runner.commands("--stage merge")) == 1
+        assert not [wait for wait in experiment_sleeps if wait >= exp.RATE_LIMIT_BACKOFF_SECONDS]
+
+    def test_a_rate_limit_message_left_by_an_earlier_run_does_not_trigger_a_retry(self, tmp_path):
+        settings = parse(tmp_path, methods=("ref",))
+        log = settings.results_dir / "logs" / "train-ref.log"
+        log.parent.mkdir(parents=True)
+        log.write_text(f"Error: {RATE_LIMIT_TEXT}\n", encoding="utf-8")
+        runner = FakeRunner(fail_on="--stage train")
+        assert make_experiment(settings, runner)[0].run("all") == 1
+        assert len(runner.commands("--stage train")) == 1
+
+    def test_app_launches_are_spaced_and_other_commands_are_not(self, tmp_path):
+        runner = FakeRunner()
+        assert make_experiment(parse(tmp_path), runner)[0].run("all") == 0
+        apps = (
+            len(runner.commands("sample_vllm.py"))
+            + len(runner.commands("score_batch.py"))
+            + len(runner.commands("--stage train"))
+            + len(runner.commands("--stage merge"))
+            + len(runner.commands("run_eval.py"))
+        )
+        assert len(experiment_sleeps) == apps - 1
+        assert all(0 < wait <= exp.APP_LAUNCH_GAP_SECONDS for wait in experiment_sleeps)
+
+    def test_launches_from_several_threads_take_separate_slots(self, tmp_path):
+        experiment, _ = make_experiment(parse(tmp_path), FakeRunner())
+        threads = [threading.Thread(target=experiment._wait_for_launch_slot) for _ in range(3)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert len(experiment_sleeps) == 2
 
 
 class TestReplayInRun:
@@ -598,7 +756,166 @@ class TestCostGuard:
         )
 
 
+class TestCuaSamples:
+    def test_the_sample_count_is_part_of_the_manifest_and_defaults_for_old_folders(self, tmp_path):
+        make_experiment(parse(tmp_path), FakeRunner())[0].run("data")
+        saved = tmp_path / "unit" / "experiment.json"
+        payload = json.loads(saved.read_text(encoding="utf-8"))
+        del payload["manifest"]["cua_samples"]
+        saved.write_text(json.dumps(payload), encoding="utf-8")
+        assert make_experiment(parse(tmp_path), FakeRunner())[0].run("data") == 0
+        with pytest.raises(exp.ExperimentError, match="cua_samples"):
+            make_experiment(parse(tmp_path, "--cua-samples", "4"), FakeRunner())[0].run("data")
+
+    def test_the_samples_reach_the_eval_only_when_there_are_several(self, tmp_path):
+        runner = FakeRunner(external="ok")
+        make_experiment(parse(tmp_path, methods=("base",)), runner)[0].run("eval")
+        assert "--cua-samples" not in runner.commands("run_eval.py")[0]
+
+    def test_a_sample_count_above_one_is_forwarded_and_checked_in_the_result(self, tmp_path):
+        settings = parse(tmp_path, "--cua-samples", "4", methods=("base",))
+        runner = FakeRunner(external="ok")
+        experiment, messages = make_experiment(settings, runner)
+        assert experiment.run("eval") == 1  # the fixture result holds no `samples` block, as if the flag were dropped
+        assert option(runner.commands("run_eval.py")[0], "--cua-samples") == "4"
+        assert any("1 CodeUpdateArena samples per item, not 4" in message for message in messages)
+
+    def test_the_result_check_accepts_the_requested_sample_count(self, tmp_path):
+        target = tmp_path / "eval_x.json"
+        result = eval_fixture()
+        result["external"][exp.EXTERNAL_EVAL]["samples"] = {"per_item": 4}
+        target.write_text(json.dumps(result), encoding="utf-8")
+        exp.verify_eval_result(target, True, expect_samples=4)
+        with pytest.raises(exp.StepFailed, match="not 5"):
+            exp.verify_eval_result(target, True, expect_samples=5)
+
+    def test_the_eval_estimate_grows_with_the_samples(self, tmp_path):
+        def eval_seconds(*extra: str) -> float:
+            experiment, _ = make_experiment(parse(tmp_path, *extra, methods=("base",)), FakeRunner())
+            return experiment.estimate(False, False, True)[0].gpu_seconds
+
+        assert eval_seconds("--cua-samples", "5") == pytest.approx(
+            eval_seconds() + exp.EVAL_SECONDS_PER_CUA_ITEM * 20 * 4
+        )
+
+    def test_fewer_than_one_sample_is_refused(self, tmp_path):
+        with pytest.raises(exp.ExperimentError, match="--cua-samples"):
+            parse(tmp_path, "--cua-samples", "0")
+
+
 class TestEvalVerification:
+    @pytest.mark.parametrize("resume", [False, True])
+    def test_failed_modal_eval_preserves_diagnostics_but_does_not_complete_the_step(
+        self, tmp_path, modal_eval, monkeypatch, capsys, resume
+    ):
+        result = eval_fixture()
+        settings = parse(tmp_path, methods=("base",))
+        if resume:
+            assert make_experiment(settings, FakeRunner())[0].run("eval") == 0
+            (settings.results_dir / "eval_base.json").unlink()
+
+        def remote_eval(model, arguments, submitted_at):
+            assert option(arguments, "--completions-out").startswith(f"{tmp_path.as_posix()}/eval_out/")
+            return {
+                "returncode": 7,
+                "stdout": "partial scores",
+                "stderr_tail": "external eval failed",
+                "result": result,
+            }
+
+        monkeypatch.setattr(modal_eval["evaluate"], "remote", remote_eval)
+        runner = FakeRunner()
+        run_other_commands = runner.modal
+
+        def run_modal(argv):
+            if not any(arg.endswith("run_eval.py") for arg in argv):
+                return run_other_commands(argv)
+            try:
+                modal_eval["main"](
+                    stage="eval", out=option(argv, "--out"), completions_out=option(argv, "--completions-out")
+                )
+            except SystemExit as error:
+                return error.code
+            return 0
+
+        monkeypatch.setattr(runner, "modal", run_modal)
+        experiment, messages = make_experiment(settings, runner)
+
+        assert experiment.run("eval") == 1
+        assert any("eval-base exited with code 7" in message for message in messages)
+        assert json.loads(capsys.readouterr().out) == {
+            "returncode": 7,
+            "stdout": "partial scores",
+            "stderr_tail": "external eval failed",
+        }
+        assert json.loads(experiment.workspace.path("eval_base.json").read_text(encoding="utf-8")) == result
+        assert not experiment.workspace.is_done("eval-base", settings.output_name("base"))
+        assert not any("compare with:" in message for message in messages)
+        assert not runner.fetched
+
+    def test_failed_modal_cua_references_print_diagnostics_and_exit_nonzero(self, modal_eval, monkeypatch, capsys):
+        result = {"returncode": 4, "stdout": "reference summary", "stderr": "reference check failed"}
+        monkeypatch.setattr(modal_eval["cua_references"], "remote", lambda count: result)
+
+        with pytest.raises(SystemExit) as raised:
+            modal_eval["main"](stage="cua-references")
+
+        assert raised.value.code == 4
+        assert json.loads(capsys.readouterr().out) == result
+
+    def test_failed_modal_worker_cannot_read_another_invocations_result(self, modal_eval, monkeypatch):
+        paths = []
+
+        def run_module(module, arguments):
+            path = Path(option(arguments, "--out"))
+            paths.append(path)
+            if len(paths) == 1:
+                path.write_text('{"slices": {}}', encoding="utf-8")
+                return CompletedProcess(arguments, 0, "", "")
+            return CompletedProcess(arguments, 7, "", "worker failed before writing")
+
+        monkeypatch.setitem(modal_eval, "time", SimpleNamespace(time=lambda: 10, monotonic=lambda: 0))
+        monkeypatch.setitem(modal_eval, "run_module", run_module)
+        monkeypatch.setitem(modal_eval, "sample_gpu_memory", lambda stop, peaks, errors: None)
+
+        first = modal_eval["evaluate"]("base", [], 0)
+        second = modal_eval["evaluate"]("base", [], 0)
+
+        assert first["result"] == {"slices": {}}
+        assert second["returncode"] == 7
+        assert second["result"] is None
+        assert paths[0] != paths[1]
+
+    @pytest.mark.parametrize(
+        ("scorable", "missing_condition", "message"),
+        [(0, None, "scorable"), (143, "documented", "documented"), (143, "undocumented", "undocumented")],
+    )
+    def test_incomplete_cua_result_fails_the_eval_step(
+        self, tmp_path, monkeypatch, scorable, missing_condition, message
+    ):
+        result = eval_fixture()
+        cua = result["external"][exp.EXTERNAL_EVAL]
+        cua["references"]["scorable"] = scorable
+        if missing_condition:
+            del cua["conditions"][missing_condition]
+        runner = FakeRunner()
+        run_modal = runner.modal
+
+        def write_eval_result(argv):
+            if any(arg.endswith("run_eval.py") for arg in argv):
+                Path(option(argv, "--out")).write_text(json.dumps(result), encoding="utf-8")
+                return 0
+            return run_modal(argv)
+
+        monkeypatch.setattr(runner, "modal", write_eval_result)
+        settings = parse(tmp_path, methods=("base",))
+        experiment, messages = make_experiment(settings, runner)
+
+        assert experiment.run("eval") == 1
+        assert any(message in line and "FAILED base" in line for line in messages)
+        assert not experiment.workspace.is_done("eval-base", settings.output_name("base"))
+        assert not runner.fetched
+
     def test_a_skipped_external_eval_fails_the_step(self, tmp_path):
         settings = parse(tmp_path, methods=("base",))
         experiment, messages = make_experiment(settings, FakeRunner(external="skipped"))
@@ -613,6 +930,64 @@ class TestEvalVerification:
         with pytest.raises(exp.StepFailed, match="'module' items, not 'mixed'"):
             exp.verify_eval_result(target, True, "mixed")
 
+    def test_every_eval_stage_asks_for_the_natural_slice_beside_codeupdatearena(self, tmp_path):
+        runner = FakeRunner()
+        assert make_experiment(parse(tmp_path, "--external-natural"), runner)[0].run("all") == 0
+        evals = runner.commands("run_eval.py")
+        assert len(evals) == 3
+        for argv in evals:
+            assert option(argv, "--external") == "code_update_arena,natural" and option(argv, "--cua-n") == "20"
+            result = json.loads(Path(option(argv, "--out")).read_text(encoding="utf-8"))
+            assert result["external"]["natural"]["status"] == "ok"
+
+    def test_the_natural_slice_alone_needs_no_cua_items(self, tmp_path):
+        settings = parse(tmp_path, "--cua-n", "0", "--external-natural", methods=("base",))
+        runner = FakeRunner(external=None)
+        assert make_experiment(settings, runner)[0].run("eval") == 0
+        argv = runner.commands("run_eval.py")[0]
+        assert option(argv, "--external") == "natural" and "--cua-n" not in argv
+
+    def test_the_natural_slice_is_off_by_default(self, tmp_path):
+        runner = FakeRunner()
+        make_experiment(parse(tmp_path, methods=("base",)), runner)[0].run("eval")
+        assert option(runner.commands("run_eval.py")[0], "--external") == "code_update_arena"
+
+    def test_a_broken_natural_slice_fails_the_step(self, tmp_path):
+        settings = parse(tmp_path, "--external-natural", methods=("base",))
+        experiment, messages = make_experiment(settings, FakeRunner(natural="skipped"))
+        assert experiment.run("eval") == 1
+        assert any("natural did not run" in message for message in messages)
+        assert not experiment.workspace.is_done("eval-base", "unit-base")
+
+    def test_the_natural_slice_makes_the_eval_estimate_larger(self, tmp_path):
+        def eval_seconds(*extra: str) -> float:
+            experiment, _ = make_experiment(parse(tmp_path, *extra, methods=("base",)), FakeRunner())
+            return experiment.estimate(False, False, True)[0].gpu_seconds
+
+        assert eval_seconds("--external-natural") == eval_seconds() + exp.EVAL_SECONDS_NATURAL
+
+    def test_the_modal_wrapper_splits_a_comma_or_space_list_into_one_flag_each(self):
+        # The wrapper imports modal, which the test environment lacks, so only its two pure definitions are run.
+        tree = ast.parse((REPO_ROOT / "docs_over_priors/modal/run_eval.py").read_text(encoding="utf-8"))
+        wanted = {"EXTERNAL_EVALS", "external_arguments"}
+        nodes = [
+            node
+            for node in tree.body
+            if (isinstance(node, ast.FunctionDef) and node.name in wanted)
+            or (isinstance(node, ast.Assign) and getattr(node.targets[0], "id", None) in wanted)
+        ]
+        namespace = {"re": re}
+        exec(compile(ast.Module(nodes, []), "run_eval.py", "exec"), namespace)
+        split = namespace["external_arguments"]
+        both = ["--external", "code_update_arena", "--external", "natural"]
+        assert split("code_update_arena,natural") == both
+        assert split("code_update_arena natural") == both
+        assert split(" natural,natural ") == ["--external", "natural"]
+        assert split("") == []
+        with pytest.raises(SystemExit, match="bogus"):
+            split("natural,bogus")
+        assert set(namespace["EXTERNAL_EVALS"]) == set(EXTERNAL_EVALS)
+
     def test_cua_zero_needs_no_external_result(self, tmp_path):
         settings = parse(tmp_path, "--cua-n", "0", methods=("base",))
         runner = FakeRunner(external=None)
@@ -621,6 +996,17 @@ class TestEvalVerification:
 
 
 class TestReport:
+    def test_pooled_cua_rates_replace_the_sample_zero_ones_when_there_are_several_samples(self):
+        result = eval_fixture()
+        pooled = {"upass": {"rate": 0.31}, "pass": {"rate": 0.45}}
+        result["external"][exp.EXTERNAL_EVAL]["samples"] = {
+            "per_item": 5,
+            "conditions": {"documented": pooled, "undocumented": {"upass": {"rate": 0.05}, "pass": {"rate": 0.2}}},
+        }
+        metrics = report.extract_metrics(result)
+        assert (metrics["CUA doc UPass"].value, metrics["CUA doc pass"].value) == (0.31, 0.45)
+        assert report.extract_metrics(eval_fixture())["CUA doc UPass"].value == 0.4
+
     def write(self, tmp_path: Path, name: str, result: dict) -> Path:
         path = tmp_path / name
         path.write_text(json.dumps(result), encoding="utf-8")
@@ -653,6 +1039,26 @@ class TestReport:
         assert "primary unseen mut" in header and "mut in_place" in header and "mut module" not in header
         assert "30.0 +-1.0" in trained_row and "35.0 +-2.0" in trained_row
         assert base_row.count("n/a") == 2
+
+    def test_the_natural_column_appears_only_when_a_result_has_it(self):
+        plain = report.format_table(("base", eval_fixture()), [("trained", eval_fixture(0.1))])
+        assert "natural" not in plain
+        table = report.format_table(
+            ("base", eval_fixture(natural="ok")),
+            [("trained", eval_fixture(0.1, natural="ok")), ("old", eval_fixture())],
+        )
+        header, _, base_row, trained_row, old_row = table.splitlines()[:5]
+        assert header.endswith("natural pass")
+        assert trained_row.endswith("45.0 +-7.0 (+10.0)") and base_row.endswith("35.0 +-7.0")
+        assert old_row.endswith("n/a")
+        assert "trained: natural slice items 18" in table and "old: natural slice items" not in table
+
+    def test_a_failed_natural_slice_shows_na(self):
+        table = report.format_table(
+            ("base", eval_fixture(natural="ok")), [("trained", eval_fixture(natural="skipped"))]
+        )
+        assert next(line for line in table.splitlines() if line.startswith("trained")).endswith("n/a")
+        assert "trained: natural slice items" not in table
 
     def test_main_prints_one_row_per_file(self, tmp_path, capsys):
         base = self.write(tmp_path, "base.json", eval_fixture())

@@ -47,6 +47,7 @@ SAMPLING_VOLUME = "halo-dop-sampling"
 TRAINING_VOLUME = "halo-dop-smoke"
 VOLUME_MOUNT = "/mnt/halo"
 EXTERNAL_EVAL = "code_update_arena"
+NATURAL_EVAL = "natural"
 MAX_NAME_LENGTH = 40
 NAME_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 MAX_EXTRA_SFT_BYTES = 200 * 1024 * 1024
@@ -54,8 +55,14 @@ FORBIDDEN_DIRECTORY = "_keys"
 STAGES = ("all", "data", "train", "eval")
 MESSAGE_ROLES = ("system", "user", "assistant")
 PIPELINE_REPORT = "dataset_report.json"
-# Results folders written before these options existed hold no value for them; they were module runs.
-MANIFEST_DEFAULTS = {"train_presentation": MODULE, "eval_presentation": MODULE}
+# Results folders written before these options existed hold no value for them; they were module runs without
+# the natural slice.
+MANIFEST_DEFAULTS = {
+    "train_presentation": MODULE,
+    "eval_presentation": MODULE,
+    "external_natural": False,
+    "cua_samples": 1,
+}
 
 # Rough Modal prices and timings for the cost guard, fitted to the pilot runs (reference SFT 400 rows in 160 s, RFT
 # 512 rows in 220 s, offline GRPO 225 rows in 868 s, a three-seed eval with 150 CodeUpdateArena items in 606 s). The
@@ -69,8 +76,15 @@ TRAIN_SECONDS_PER_ROW = {"sft": 0.45, "grpo": 4.0}
 EVAL_FIXED_SECONDS = 150.0
 EVAL_SECONDS_PER_SEED_AT_128 = 55.0
 EVAL_SECONDS_PER_CUA_ITEM = 2.2
+# Rebuilding and gating the natural slice in the sandbox, plus generating about 20 rows per seed.
+EVAL_SECONDS_NATURAL = 60.0
 ROWS_PER_PROMPT_ESTIMATE = {"ref": 1.0, "rft": 1.3, "grpo": 0.56}
 ROWS_PER_OPTIMIZER_STEP = 16
+# Modal refuses a burst of app creations; three methods launching together lost one to it.
+RATE_LIMIT_MESSAGE = "App create rate limit exceeded"
+APP_LAUNCH_GAP_SECONDS = 10.0
+RATE_LIMIT_RETRIES = 4
+RATE_LIMIT_BACKOFF_SECONDS = 30.0
 
 
 class ExperimentError(ValueError):
@@ -123,6 +137,8 @@ class Settings:
     easy_max_per_prompt: int
     train_presentation: str = MODULE
     eval_presentation: str = MODULE
+    external_natural: bool = False
+    cua_samples: int = 1
     attempt: int = 1
     train_timeout: int = 2400
     assume_yes: bool = False
@@ -173,6 +189,8 @@ class Settings:
             "easy_max_per_prompt": self.easy_max_per_prompt,
             "train_presentation": self.train_presentation,
             "eval_presentation": self.eval_presentation,
+            "external_natural": self.external_natural,
+            "cua_samples": self.cua_samples,
         }
 
 
@@ -230,6 +248,7 @@ def settings_from_args(args: argparse.Namespace) -> Settings:
         (args.k < 2, "--k must be at least 2"),
         (args.max_steps < 0, "--max-steps must be 0 (one epoch) or positive"),
         (args.cua_n < 0, "--cua-n must be 0 (skip) or positive"),
+        (args.cua_samples < 1, "--cua-samples must be at least 1"),
         (args.eval_n < 1 or not args.eval_seeds, "--eval-n and --eval-seeds must be given"),
         (
             len(set(args.eval_seeds)) != len(args.eval_seeds) or min(args.eval_seeds) < 0,
@@ -268,6 +287,8 @@ def settings_from_args(args: argparse.Namespace) -> Settings:
         easy_max_per_prompt=args.easy_max_per_prompt,
         train_presentation=args.train_presentation,
         eval_presentation=args.eval_presentation,
+        external_natural=args.external_natural,
+        cua_samples=args.cua_samples,
         attempt=args.attempt,
         train_timeout=args.train_timeout,
         assume_yes=args.yes,
@@ -378,6 +399,9 @@ class Workspace:
         marker = self._marker(step)
         return marker.is_file() and json.loads(marker.read_text(encoding="utf-8")).get("token", "") == token
 
+    def clear_marker(self, step: str) -> None:
+        self._marker(step).unlink(missing_ok=True)
+
     def mark_done(self, step: str, seconds: float, token: str = "") -> None:
         marker = self._marker(step)
         marker.parent.mkdir(parents=True, exist_ok=True)
@@ -436,9 +460,15 @@ def ask_confirmation(question: str) -> bool:
     return sys.stdin.readline().strip().lower() in ("y", "yes")
 
 
-def verify_eval_result(path: Path, expect_external: bool, presentation: str = MODULE) -> None:
-    """The local result file must hold the slices of the requested presentation, and CodeUpdateArena must have run
-    when it was asked for."""
+def verify_eval_result(
+    path: Path,
+    expect_external: bool,
+    presentation: str = MODULE,
+    expect_natural: bool = False,
+    expect_samples: int = 1,
+) -> None:
+    """The local result file must hold the slices of the requested presentation, and CodeUpdateArena (with the
+    requested samples per item) and the natural slice must have run when they were asked for."""
     result = json.loads(path.read_text(encoding="utf-8"))
     if "slices" not in result:
         raise StepFailed(f"{path.name} holds no eval slices")
@@ -446,10 +476,30 @@ def verify_eval_result(path: Path, expect_external: bool, presentation: str = MO
     scored = result.get("settings", {}).get("presentation", MODULE)
     if scored != presentation:
         raise StepFailed(f"{path.name} was scored on {scored!r} items, not {presentation!r}")
-    if expect_external:
-        status = result.get("external", {}).get(EXTERNAL_EVAL, {}).get("status")
-        if status != "ok":
-            raise StepFailed(f"{EXTERNAL_EVAL} did not run (status {status!r}) in {path.name}")
+    for name, expected in ((EXTERNAL_EVAL, expect_external), (NATURAL_EVAL, expect_natural)):
+        status = result.get("external", {}).get(name, {}).get("status")
+        if expected and status != "ok":
+            raise StepFailed(f"{name} did not run (status {status!r}) in {path.name}")
+    if not expect_external:
+        return
+    cua = result["external"][EXTERNAL_EVAL]
+    scorable = cua.get("references", {}).get("scorable")
+    if type(scorable) is not int or scorable <= 0:
+        raise StepFailed(f"CodeUpdateArena requires a positive scorable count in {path.name}, got {scorable!r}")
+    conditions = cua.get("conditions", {})
+    if not isinstance(conditions, dict):
+        raise StepFailed(f"CodeUpdateArena has invalid conditions in {path.name}")
+    for condition in ("documented", "undocumented"):
+        record = conditions.get(condition)
+        if not isinstance(record, dict) or not record:
+            raise StepFailed(f"CodeUpdateArena has no {condition} condition record in {path.name}")
+    if expect_samples > 1:
+        # A wrapper that drops the flag would silently run one sample per item.
+        scored_samples = cua.get("samples", {}).get("per_item", 1)
+        if scored_samples != expect_samples:
+            raise StepFailed(
+                f"{path.name} holds {scored_samples} CodeUpdateArena samples per item, not {expect_samples}"
+            )
 
 
 class Experiment:
@@ -461,11 +511,14 @@ class Experiment:
         runner: Runner = run_subprocess,
         confirm: Callable[[str], bool] = ask_confirmation,
         out: Callable[[str], None] = write_flushed,
+        sleep: Callable[[float], None] = time.sleep,
     ):
         self.settings = settings
         self.workspace = Workspace(settings.results_dir)
-        self._runner, self._confirm, self._out = runner, confirm, out
+        self._runner, self._confirm, self._out, self._sleep = runner, confirm, out, sleep
         self._lock = threading.Lock()
+        self._launch_lock = threading.Lock()
+        self._next_launch = 0.0
 
     def run(self, stages: str) -> int:
         """Run the selected stages and return the exit code: 0, or 1 when a method failed."""
@@ -514,7 +567,8 @@ class Experiment:
                 seconds = (
                     EVAL_FIXED_SECONDS
                     + per_seed * len(settings.eval_seeds)
-                    + EVAL_SECONDS_PER_CUA_ITEM * settings.cua_n
+                    + EVAL_SECONDS_PER_CUA_ITEM * settings.cua_n * settings.cua_samples
+                    + (EVAL_SECONDS_NATURAL if settings.external_natural else 0.0)
                 )
                 lines.append(CostLine(f"eval-{method}", seconds))
         return lines
@@ -547,6 +601,7 @@ class Experiment:
         if self.workspace.is_done(name, token) and all(path.is_file() for path in outputs):
             self.say(f"skip  {name} (finished earlier)")
             return
+        self.workspace.clear_marker(name)
         self.say(f"start {name}")
         started = time.monotonic()
         action()
@@ -557,10 +612,37 @@ class Experiment:
         self.workspace.mark_done(name, seconds, token)
         self.say(f"done  {name} in {seconds:.0f}s")
 
-    def execute(self, name: str, argv: Sequence[str]) -> None:
-        code = self._runner(argv, self.workspace.log_path(name))
-        if code:
-            raise StepFailed(f"{name} exited with code {code}; see {self.workspace.log_path(name)}")
+    def execute(self, name: str, argv: Sequence[str], *, creates_app: bool = False) -> None:
+        """Run one command; a Modal app-creation rate limit is retried with a growing wait, any other failure raises.
+
+        `creates_app` spaces this launch from the other threads' launches, which is what avoids the rate limit.
+        """
+        log = self.workspace.log_path(name)
+        for attempt in range(RATE_LIMIT_RETRIES + 1):
+            if creates_app:
+                self._wait_for_launch_slot()
+            # The log is appended across attempts and runs, so only what this attempt wrote can show its failure.
+            offset = log.stat().st_size if log.is_file() else 0
+            code = self._runner(argv, log)
+            if not code:
+                return
+            if attempt == RATE_LIMIT_RETRIES or not self._hit_rate_limit(log, offset):
+                raise StepFailed(f"{name} exited with code {code}; see {log}")
+            wait = RATE_LIMIT_BACKOFF_SECONDS * 2**attempt
+            self.say(f"retry {name} in {wait:.0f}s (Modal app create rate limit, retry {attempt + 1})")
+            self._sleep(wait)
+
+    def _wait_for_launch_slot(self) -> None:
+        """Hold the launches at least `APP_LAUNCH_GAP_SECONDS` apart, whichever thread makes them."""
+        with self._launch_lock:
+            delay = self._next_launch - time.monotonic()
+            if delay > 0:
+                self._sleep(delay)
+            self._next_launch = time.monotonic() + APP_LAUNCH_GAP_SECONDS
+
+    @staticmethod
+    def _hit_rate_limit(log: Path, offset: int) -> bool:
+        return RATE_LIMIT_MESSAGE in log.read_bytes()[offset:].decode("utf-8", errors="replace")
 
     def modal_argv(self, *arguments: str) -> list[str]:
         """A Modal command through the key wrapper, the only way a Modal credential reaches a process."""
@@ -661,6 +743,7 @@ class Experiment:
                     "--seed",
                     str(settings.seed_base),
                 ),
+                creates_app=True,
             ),
         )
         self.step(
@@ -694,6 +777,7 @@ class Experiment:
             lambda: self.execute(
                 "score",
                 self.modal_script("score_batch.py", "--input-path", str(score_input), "--output-path", str(scores)),
+                creates_app=True,
             ),
         )
 
@@ -767,12 +851,19 @@ class Experiment:
         token = settings.output_name(method)
         if spec.config and run_train:
             self.require_done("upload", self._upload_token(), "run --stages data first")
-            self.step(f"train-{method}", [], lambda: self.execute(f"train-{method}", self._train_argv(method)), token)
+            self.step(
+                f"train-{method}",
+                [],
+                lambda: self.execute(f"train-{method}", self._train_argv(method), creates_app=True),
+                token,
+            )
             self.step(
                 f"merge-{method}",
                 [],
                 lambda: self.execute(
-                    f"merge-{method}", self.modal_script("train_halo.py", "--stage", "merge", "--output-name", token)
+                    f"merge-{method}",
+                    self.modal_script("train_halo.py", "--stage", "merge", "--output-name", token),
+                    creates_app=True,
                 ),
                 token,
             )
@@ -806,10 +897,23 @@ class Experiment:
             "--presentation", settings.eval_presentation, "--out", str(target),
             "--completions-out", settings.completions_file(method),
         ]  # fmt: skip
+        external = [EXTERNAL_EVAL] if settings.cua_n else []
+        if settings.external_natural:
+            external.append(NATURAL_EVAL)
+        if external:
+            arguments += ["--external", ",".join(external)]
         if settings.cua_n:
-            arguments += ["--external", EXTERNAL_EVAL, "--cua-n", str(settings.cua_n)]
-        self.execute(f"eval-{method}", self.modal_script("run_eval.py", *arguments))
-        verify_eval_result(target, bool(settings.cua_n), settings.eval_presentation)
+            arguments += ["--cua-n", str(settings.cua_n)]
+        if settings.cua_n and settings.cua_samples > 1:
+            arguments += ["--cua-samples", str(settings.cua_samples)]
+        self.execute(f"eval-{method}", self.modal_script("run_eval.py", *arguments), creates_app=True)
+        verify_eval_result(
+            target,
+            bool(settings.cua_n),
+            settings.eval_presentation,
+            settings.external_natural,
+            settings.cua_samples,
+        )
 
     def _fetch_completions(self, method: str, target: Path) -> None:
         remote = f"eval_out/{self.settings.completions_file(method)}"
@@ -826,7 +930,11 @@ class Experiment:
         spend = sum(CostLine(name, seconds).usd for name, seconds in gpu_steps.items())
         summary = {"step_seconds": timings, "gpu_step_seconds": gpu_steps, "approx_gpu_usd": round(spend, 2)}
         self.workspace.path("summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-        results = sorted(self.workspace.directory.glob("eval_*.json"))
+        results = []
+        for method in sorted(METHODS):
+            result = self.workspace.path(f"eval_{method}.json")
+            if result.is_file() and self.workspace.is_done(f"eval-{method}", self.settings.output_name(method)):
+                results.append(result)
         self.say(f"steps finished: {len(timings)}, GPU time billed about {spend:.2f} USD at list price")
         if results:
             self.say(
@@ -862,6 +970,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--max-steps", type=int, default=0, help="optimizer steps per training run; 0 is one epoch")
     parser.add_argument("--cua-n", type=int, default=150, help="CodeUpdateArena items; 0 skips the external eval")
+    parser.add_argument(
+        "--cua-samples",
+        type=int,
+        default=1,
+        help="CodeUpdateArena completions per item and condition; the eval time grows with it",
+    )
+    parser.add_argument(
+        "--external-natural",
+        action="store_true",
+        help="also score the evaluation-only natural slice (real Python 3.13/3.14 changes) in every eval stage",
+    )
     parser.add_argument("--stages", choices=STAGES, default="all")
     parser.add_argument("--results-root", type=Path, default=DEFAULT_RESULTS_ROOT)
     parser.add_argument(

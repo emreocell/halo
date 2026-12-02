@@ -12,6 +12,8 @@ result. The model comes from the public Hub, or from the merged SFT smoke model 
     modal run docs_over_priors/modal/run_eval.py --stage eval --model smoke-sft --out result.json
     modal run docs_over_priors/modal/run_eval.py --stage eval --presentation mixed --out result.json
     modal run docs_over_priors/modal/run_eval.py --stage eval --external code_update_arena --completions-out base.jsonl
+    modal run docs_over_priors/modal/run_eval.py --stage eval --external code_update_arena --cua-samples 5
+    modal run docs_over_priors/modal/run_eval.py --stage eval --external code_update_arena,natural
     modal volume get halo-dop-smoke eval_out/base.jsonl ./base.jsonl
 
 `--model` takes `base`, `smoke-sft` or any Hub id or Volume path.
@@ -21,6 +23,7 @@ import json
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -38,6 +41,7 @@ STDOUT_TAIL_CHARS = 6000
 SKIPPED_MODEL_FILES = ["consolidated*.safetensors"]
 # The package is only importable inside the container, so the local entrypoint repeats the eval's choices.
 PRESENTATIONS = ("module", "in_place", "mixed")
+EXTERNAL_EVALS = ("code_update_arena", "natural")
 
 REPO_ROOT = Path(__file__).resolve().parents[2] if modal.is_local() else Path(WORKSPACE)
 
@@ -77,6 +81,15 @@ volume = modal.Volume.from_name("halo-dop-smoke", create_if_missing=True, versio
 
 def resolve_model(name: str) -> str:
     return MODELS.get(name, name)
+
+
+def external_arguments(external: str) -> list[str]:
+    """One `--external` flag per benchmark of a comma- or space-separated list; an unknown name is refused."""
+    names = list(dict.fromkeys(name for name in re.split(r"[,\s]+", external) if name))
+    unknown = [name for name in names if name not in EXTERNAL_EVALS]
+    if unknown:
+        raise SystemExit(f"--external must name {', '.join(EXTERNAL_EVALS)}, not {', '.join(unknown)}")
+    return [argument for name in names for argument in ("--external", name)]
 
 
 def sample_gpu_memory(stop: threading.Event, peaks: list[int], errors: list[str]) -> None:
@@ -158,24 +171,27 @@ def cua_references(count: int) -> dict:
     }
 
 
-@app.function(image=image, gpu="H100", cpu=8, memory=65536, volumes={VOLUME_MOUNT: volume}, timeout=45 * 60)
+# Several CodeUpdateArena samples per item make the run several times longer; the billing follows the time used.
+@app.function(image=image, gpu="H100", cpu=8, memory=65536, volumes={VOLUME_MOUNT: volume}, timeout=4 * 3600)
 def evaluate(model: str, arguments: list[str], submitted_at: float) -> dict:
     entered = time.monotonic()
     queue_seconds = time.time() - submitted_at
     volume.reload()
-    out_path = f"{VOLUME_MOUNT}/eval/result-{int(time.time())}.json"
-    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     peaks: list[int] = []
     errors: list[str] = []
     stop = threading.Event()
     sampler = threading.Thread(target=sample_gpu_memory, args=(stop, peaks, errors), daemon=True)
-    sampler.start()
-    started = time.monotonic()
-    done = run_module("docs_over_priors.eval.run_eval", ["--model", model, "--out", out_path, *arguments])
-    wall_seconds = time.monotonic() - started
-    stop.set()
-    sampler.join()
-    result = json.loads(Path(out_path).read_text(encoding="utf-8")) if Path(out_path).is_file() else None
+    with tempfile.TemporaryDirectory(prefix="dop-eval-") as directory:
+        out_path = Path(directory) / "result.json"
+        sampler.start()
+        started = time.monotonic()
+        try:
+            done = run_module("docs_over_priors.eval.run_eval", ["--model", model, "--out", str(out_path), *arguments])
+        finally:
+            wall_seconds = time.monotonic() - started
+            stop.set()
+            sampler.join()
+        result = json.loads(out_path.read_text(encoding="utf-8")) if out_path.is_file() else None
     volume.commit()
     return {
         "returncode": done.returncode,
@@ -203,10 +219,13 @@ def main(
     batch_size: int = 32,
     external: str = "",
     cua_n: int = 150,
+    cua_samples: int = 1,
     out: str = "",
     completions_out: str = "",
 ) -> None:
-    """`out` is a local path (outside the repository) that receives the full result JSON of an eval stage."""
+    """`out` is a local path (outside the repository) that receives the full result JSON of an eval stage.
+
+    `external` lists the evaluation-only benchmarks to add, separated by commas or spaces."""
     target = resolve_model(model)
     if presentation not in PRESENTATIONS:
         raise SystemExit(f"--presentation must be one of {', '.join(PRESENTATIONS)}")
@@ -234,9 +253,10 @@ def main(
             str(batch_size),
             "--cua-n",
             str(cua_n),
+            "--cua-samples",
+            str(cua_samples),
         ]
-        for name in external.split():
-            arguments += ["--external", name]
+        arguments += external_arguments(external)
         if completions_out:
             if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*", completions_out):
                 raise ValueError("--completions-out requires a filename under eval_out")
@@ -249,3 +269,5 @@ def main(
     else:
         raise SystemExit("stage must be probe, download, cua-references or eval")
     sys.stdout.write(json.dumps(result, indent=2) + "\n")
+    if stage in ("eval", "cua-references") and result["returncode"]:
+        raise SystemExit(result["returncode"])

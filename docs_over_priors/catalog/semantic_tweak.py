@@ -63,6 +63,35 @@ def _keep_last(original: Callable) -> Callable:
     return mutated
 
 
+def _ascending(original: Callable) -> Callable:
+    def mutated(n, iterable):
+        return original(n, iterable)[::-1]
+
+    return mutated
+
+
+def _last_among_ties(original: Callable) -> Callable:
+    def mutated(data):
+        return original(list(data)[::-1])
+
+    return mutated
+
+
+def _without_largest(original: Callable) -> Callable:
+    def mutated(data):
+        return original(sorted(data)[:-1])
+
+    return mutated
+
+
+def _divisor_signed(original: Callable) -> Callable:
+    def mutated(x, y):
+        remainder = original(x, y)
+        return remainder + y if remainder and (remainder < 0) != (y < 0) else remainder
+
+    return mutated
+
+
 TWEAKS = {
     "shorten": Tweak(
         shim_body="return _original_shorten(text, width + len(placeholder), placeholder)",
@@ -130,6 +159,44 @@ TWEAKS = {
         changelog="`unique_ordered` keeps the last occurrence of every element rather than the first.",
         doc_note="When an element occurs several times, its last occurrence is kept, so the result follows the "
         "order of the last appearances.",
+    ),
+    "nlargest": Tweak(
+        shim_body="return _original_nlargest(n, iterable)[::-1]",
+        behaviour=_ascending,
+        reference_args=("<n>", "<iterable>"),
+        reference_after=("<result> = <result>[::-1]",),
+        changelog="`nlargest` now returns the selected elements in ascending order instead of descending.",
+        doc_note="The result is sorted ascending: the `n`-th largest element comes first and the largest comes last.",
+    ),
+    "mode": Tweak(
+        shim_body="return _original_mode(list(data)[::-1])",
+        behaviour=_last_among_ties,
+        reference_args=("<data>[::-1]",),
+        reference_after=(),
+        changelog="`mode` now breaks ties in favour of the value whose last occurrence is latest, not the one met "
+        "first.",
+        doc_note="When several values are equally common, the one that occurs last in `data` is returned.",
+    ),
+    "median_low": Tweak(
+        shim_body="return _original_median_low(sorted(data)[:-1])",
+        behaviour=_without_largest,
+        reference_args=("[*<data>, max(<data>)]",),
+        reference_after=(),
+        changelog="`median_low` now sets the largest value aside before it takes the lower median.",
+        doc_note="The median is taken over the data without its largest element, so `data` needs at least two values.",
+    ),
+    "fmod": Tweak(
+        shim_body="remainder = _original_fmod(x, y)\n"
+        "if remainder and (remainder < 0) != (y < 0):\n"
+        "    remainder += y\n"
+        "return remainder",
+        behaviour=_divisor_signed,
+        reference_args=("abs(<x>)", "abs(<y>)"),
+        reference_after=("<result> = -<result> if <x> < 0 else <result>",),
+        changelog="`fmod` now rounds the quotient down instead of toward zero, so the remainder takes the sign of "
+        "`y`.",
+        doc_note="The remainder is zero or has the sign of `y` and its magnitude is below `abs(y)`; the sign of `x` "
+        "no longer matters.",
     ),
 }
 

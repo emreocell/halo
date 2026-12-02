@@ -38,7 +38,8 @@ class InPlaceTarget:
 
 # Pool functions whose source is a bare call of the real callable, with the same parameter names, order and
 # defaults. Left out: wrappers that convert the result (an iterator turned into a list, rounding, a field of a
-# named tuple), compositions of several calls, and `capwords`, whose real first parameter is called `s`.
+# named tuple), compositions of several calls, and functions whose real parameters are named differently
+# (`capwords` takes `s`, `ldexp` takes `x` and `i`).
 IN_PLACE_TARGETS: dict[str, InPlaceTarget] = {
     "bisect_left": InPlaceTarget(
         "bisect", "bisect_left", "finds the insertion index that keeps a sorted list sorted, before equal elements"
@@ -47,7 +48,9 @@ IN_PLACE_TARGETS: dict[str, InPlaceTarget] = {
         "bisect", "bisect_right", "finds the insertion index that keeps a sorted list sorted, after equal elements"
     ),
     "comb": InPlaceTarget("math", "comb", "counts the ways to choose items without order or repetition"),
+    "copysign": InPlaceTarget("math", "copysign", "gives one number the sign of another"),
     "findall": InPlaceTarget("re", "findall", "lists the non-overlapping matches of a regular expression"),
+    "fmod": InPlaceTarget("math", "fmod", "computes the C-style floating-point remainder of a division"),
     "indent": InPlaceTarget("textwrap", "indent", "adds a prefix to the start of lines"),
     "median_low": InPlaceTarget("statistics", "median_low", "takes the lower median of numeric data"),
     "mode": InPlaceTarget("statistics", "mode", "takes the most common value of discrete data"),

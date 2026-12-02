@@ -1,0 +1,8 @@
+{
+"reference": ["passed",""],
+"naive": ["failed","case 0: expected (0.03125, 'willow-id'), got (0.0625, 'willow-id')"],
+"unmutated_api_answer": ["failed","case 0: expected (0.03125, 'willow-id'), got (0.03125, 'willow_id')"],
+"raises": ["error","case 0: ValueError: boom"],
+"output_overflow": ["output_overflow","result exceeded 1048576 bytes"],
+"infinite_loop": ["timeout","no result within 1.5s"]
+}
