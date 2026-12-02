@@ -28,6 +28,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 KEYS = "keys-wrapper.ps1"
 SLICE_NAMES = ("unseen_family_mutated", "seen_family_mutated", "mutated", "control")
 PARALLEL_WAIT_SECONDS = 20
+RATE_LIMIT_TEXT = "App create rate limit exceeded. Please wait and retry."
 
 
 def eval_fixture(
@@ -93,9 +94,12 @@ class FakeRunner:
         external: str | None = "ok",
         barrier_parties: int = 0,
         natural: str | None = "ok",
+        rate_limit: str | None = None,
+        rate_limit_times: int = 1,
     ):
         self.calls: list[list[str]] = []
         self.fail_on, self.external, self.natural = fail_on, external, natural
+        self.rate_limit, self.rate_limits_left = rate_limit, rate_limit_times
         self.lock = threading.Lock()
         self.barrier = threading.Barrier(barrier_parties) if barrier_parties else None
         self.prompts_file: Path | None = None
@@ -107,12 +111,24 @@ class FakeRunner:
         with self.lock:
             self.calls.append(argv)
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        log_path.write_text("fake log\n", encoding="utf-8")
+        with log_path.open("a", encoding="utf-8") as log:
+            log.write("fake log\n")
+            if self.rate_limited(" ".join(argv)):
+                log.write(f"Error: {RATE_LIMIT_TEXT}\n")
+                return 1
         if self.fail_on and self.fail_on in " ".join(argv):
             return 1
         if argv[0] == sys.executable:
             return self.local(argv)
         return self.modal(argv)
+
+    def rate_limited(self, command: str) -> bool:
+        """Refuse the first `rate_limit_times` launches whose command holds `rate_limit`, as Modal does."""
+        with self.lock:
+            if self.rate_limit and self.rate_limit in command and self.rate_limits_left > 0:
+                self.rate_limits_left -= 1
+                return True
+        return False
 
     def local(self, argv: list[str]) -> int:
         if argv[2] == "docs_over_priors.data_pipeline":
@@ -168,6 +184,15 @@ class FakeRunner:
         return [argv for argv in self.calls if needle in " ".join(argv)]
 
 
+# Every wait of every experiment in a test lands here instead of blocking it.
+experiment_sleeps: list[float] = []
+
+
+@pytest.fixture(autouse=True)
+def clear_sleeps():
+    experiment_sleeps.clear()
+
+
 def parse(tmp_path: Path, *extra: str, methods: tuple[str, ...] = ("ref", "rft", "grpo")) -> exp.Settings:
     argv = [
         "--name", "unit", "--items-per-level", "4", "--levels", "2", "3", "--seed-base", "7", "--k", "4",
@@ -179,7 +204,8 @@ def parse(tmp_path: Path, *extra: str, methods: tuple[str, ...] = ("ref", "rft",
 
 def make_experiment(settings: exp.Settings, runner: FakeRunner, confirm=lambda question: False):
     messages: list[str] = []
-    return exp.Experiment(settings, runner, confirm=confirm, out=messages.append), messages
+    experiment = exp.Experiment(settings, runner, confirm=confirm, out=messages.append, sleep=experiment_sleeps.append)
+    return experiment, messages
 
 
 def write_replay(path: Path, count: int, system: str = SYSTEM_MESSAGE) -> Path:
@@ -559,6 +585,69 @@ class TestStageSelection:
         assert len(runner.commands("run_eval.py")) == 3 and len(runner.commands("--stage train")) == 3
 
 
+class TestRateLimit:
+    def test_a_rate_limited_launch_is_retried_without_rerunning_finished_steps(self, tmp_path):
+        settings = parse(tmp_path)
+        runner = FakeRunner(rate_limit="--config-name sft_rft")
+        experiment, messages = make_experiment(settings, runner)
+        assert experiment.run("all") == 0, messages
+        assert len(runner.commands("--config-name sft_rft")) == 2
+        assert len(runner.commands("--stage train")) == 4
+        assert len(runner.commands("sample_vllm.py")) == len(runner.commands("score_batch.py")) == 1
+        assert len(runner.commands("--stage merge")) == len(runner.commands("run_eval.py")) == 3
+        assert exp.RATE_LIMIT_BACKOFF_SECONDS in experiment_sleeps
+        assert any("retry train-rft" in message for message in messages)
+        assert (settings.results_dir / "eval_rft.json").is_file()
+
+    def test_the_retries_are_bounded_and_wait_longer_each_time(self, tmp_path):
+        runner = FakeRunner(rate_limit="--stage train", rate_limit_times=99)
+        experiment, messages = make_experiment(parse(tmp_path, methods=("ref",)), runner)
+        assert experiment.run("all") == 1
+        assert len(runner.commands("--stage train")) == exp.RATE_LIMIT_RETRIES + 1
+        backoffs = [wait for wait in experiment_sleeps if wait >= exp.RATE_LIMIT_BACKOFF_SECONDS]
+        assert backoffs == [exp.RATE_LIMIT_BACKOFF_SECONDS * 2**attempt for attempt in range(exp.RATE_LIMIT_RETRIES)]
+        assert any("FAILED ref" in message for message in messages)
+        assert not runner.commands("--stage merge")
+
+    def test_another_failure_is_not_retried(self, tmp_path):
+        runner = FakeRunner(fail_on="--stage merge")
+        experiment, _ = make_experiment(parse(tmp_path, methods=("ref",)), runner)
+        assert experiment.run("all") == 1
+        assert len(runner.commands("--stage merge")) == 1
+        assert not [wait for wait in experiment_sleeps if wait >= exp.RATE_LIMIT_BACKOFF_SECONDS]
+
+    def test_a_rate_limit_message_left_by_an_earlier_run_does_not_trigger_a_retry(self, tmp_path):
+        settings = parse(tmp_path, methods=("ref",))
+        log = settings.results_dir / "logs" / "train-ref.log"
+        log.parent.mkdir(parents=True)
+        log.write_text(f"Error: {RATE_LIMIT_TEXT}\n", encoding="utf-8")
+        runner = FakeRunner(fail_on="--stage train")
+        assert make_experiment(settings, runner)[0].run("all") == 1
+        assert len(runner.commands("--stage train")) == 1
+
+    def test_app_launches_are_spaced_and_other_commands_are_not(self, tmp_path):
+        runner = FakeRunner()
+        assert make_experiment(parse(tmp_path), runner)[0].run("all") == 0
+        apps = (
+            len(runner.commands("sample_vllm.py"))
+            + len(runner.commands("score_batch.py"))
+            + len(runner.commands("--stage train"))
+            + len(runner.commands("--stage merge"))
+            + len(runner.commands("run_eval.py"))
+        )
+        assert len(experiment_sleeps) == apps - 1
+        assert all(0 < wait <= exp.APP_LAUNCH_GAP_SECONDS for wait in experiment_sleeps)
+
+    def test_launches_from_several_threads_take_separate_slots(self, tmp_path):
+        experiment, _ = make_experiment(parse(tmp_path), FakeRunner())
+        threads = [threading.Thread(target=experiment._wait_for_launch_slot) for _ in range(3)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert len(experiment_sleeps) == 2
+
+
 class TestReplayInRun:
     def test_replay_rows_are_mixed_into_supervised_datasets_only(self, tmp_path):
         replay = write_replay(tmp_path / "replay.jsonl", 40)
@@ -632,6 +721,53 @@ class TestCostGuard:
         assert (
             capped.estimate(False, True, False)[0].gpu_seconds < uncapped.estimate(False, True, False)[0].gpu_seconds
         )
+
+
+class TestCuaSamples:
+    def test_the_sample_count_is_part_of_the_manifest_and_defaults_for_old_folders(self, tmp_path):
+        make_experiment(parse(tmp_path), FakeRunner())[0].run("data")
+        saved = tmp_path / "unit" / "experiment.json"
+        payload = json.loads(saved.read_text(encoding="utf-8"))
+        del payload["manifest"]["cua_samples"]
+        saved.write_text(json.dumps(payload), encoding="utf-8")
+        assert make_experiment(parse(tmp_path), FakeRunner())[0].run("data") == 0
+        with pytest.raises(exp.ExperimentError, match="cua_samples"):
+            make_experiment(parse(tmp_path, "--cua-samples", "4"), FakeRunner())[0].run("data")
+
+    def test_the_samples_reach_the_eval_only_when_there_are_several(self, tmp_path):
+        runner = FakeRunner(external="ok")
+        make_experiment(parse(tmp_path, methods=("base",)), runner)[0].run("eval")
+        assert "--cua-samples" not in runner.commands("run_eval.py")[0]
+
+    def test_a_sample_count_above_one_is_forwarded_and_checked_in_the_result(self, tmp_path):
+        settings = parse(tmp_path, "--cua-samples", "4", methods=("base",))
+        runner = FakeRunner(external="ok")
+        experiment, messages = make_experiment(settings, runner)
+        assert experiment.run("eval") == 1  # the fixture result holds no `samples` block, as if the flag were dropped
+        assert option(runner.commands("run_eval.py")[0], "--cua-samples") == "4"
+        assert any("1 CodeUpdateArena samples per item, not 4" in message for message in messages)
+
+    def test_the_result_check_accepts_the_requested_sample_count(self, tmp_path):
+        target = tmp_path / "eval_x.json"
+        result = eval_fixture()
+        result["external"][exp.EXTERNAL_EVAL]["samples"] = {"per_item": 4}
+        target.write_text(json.dumps(result), encoding="utf-8")
+        exp.verify_eval_result(target, True, expect_samples=4)
+        with pytest.raises(exp.StepFailed, match="not 5"):
+            exp.verify_eval_result(target, True, expect_samples=5)
+
+    def test_the_eval_estimate_grows_with_the_samples(self, tmp_path):
+        def eval_seconds(*extra: str) -> float:
+            experiment, _ = make_experiment(parse(tmp_path, *extra, methods=("base",)), FakeRunner())
+            return experiment.estimate(False, False, True)[0].gpu_seconds
+
+        assert eval_seconds("--cua-samples", "5") == pytest.approx(
+            eval_seconds() + exp.EVAL_SECONDS_PER_CUA_ITEM * 20 * 4
+        )
+
+    def test_fewer_than_one_sample_is_refused(self, tmp_path):
+        with pytest.raises(exp.ExperimentError, match="--cua-samples"):
+            parse(tmp_path, "--cua-samples", "0")
 
 
 class TestEvalVerification:
@@ -715,6 +851,17 @@ class TestEvalVerification:
 
 
 class TestReport:
+    def test_pooled_cua_rates_replace_the_sample_zero_ones_when_there_are_several_samples(self):
+        result = eval_fixture()
+        pooled = {"upass": {"rate": 0.31}, "pass": {"rate": 0.45}}
+        result["external"][exp.EXTERNAL_EVAL]["samples"] = {
+            "per_item": 5,
+            "conditions": {"documented": pooled, "undocumented": {"upass": {"rate": 0.05}, "pass": {"rate": 0.2}}},
+        }
+        metrics = report.extract_metrics(result)
+        assert (metrics["CUA doc UPass"].value, metrics["CUA doc pass"].value) == (0.31, 0.45)
+        assert report.extract_metrics(eval_fixture())["CUA doc UPass"].value == 0.4
+
     def write(self, tmp_path: Path, name: str, result: dict) -> Path:
         path = tmp_path / name
         path.write_text(json.dumps(result), encoding="utf-8")

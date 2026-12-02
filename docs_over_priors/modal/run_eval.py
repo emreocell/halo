@@ -12,6 +12,7 @@ result. The model comes from the public Hub, or from the merged SFT smoke model 
     modal run docs_over_priors/modal/run_eval.py --stage eval --model smoke-sft --out result.json
     modal run docs_over_priors/modal/run_eval.py --stage eval --presentation mixed --out result.json
     modal run docs_over_priors/modal/run_eval.py --stage eval --external code_update_arena --completions-out base.jsonl
+    modal run docs_over_priors/modal/run_eval.py --stage eval --external code_update_arena --cua-samples 5
     modal run docs_over_priors/modal/run_eval.py --stage eval --external code_update_arena,natural
     modal volume get halo-dop-smoke eval_out/base.jsonl ./base.jsonl
 
@@ -169,7 +170,8 @@ def cua_references(count: int) -> dict:
     }
 
 
-@app.function(image=image, gpu="H100", cpu=8, memory=65536, volumes={VOLUME_MOUNT: volume}, timeout=45 * 60)
+# Several CodeUpdateArena samples per item make the run several times longer; the billing follows the time used.
+@app.function(image=image, gpu="H100", cpu=8, memory=65536, volumes={VOLUME_MOUNT: volume}, timeout=4 * 3600)
 def evaluate(model: str, arguments: list[str], submitted_at: float) -> dict:
     entered = time.monotonic()
     queue_seconds = time.time() - submitted_at
@@ -214,6 +216,7 @@ def main(
     batch_size: int = 32,
     external: str = "",
     cua_n: int = 150,
+    cua_samples: int = 1,
     out: str = "",
     completions_out: str = "",
 ) -> None:
@@ -247,6 +250,8 @@ def main(
             str(batch_size),
             "--cua-n",
             str(cua_n),
+            "--cua-samples",
+            str(cua_samples),
         ]
         arguments += external_arguments(external)
         if completions_out:

@@ -162,6 +162,10 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         parser.error(
             "--n, --workers, --batch-size and --max-new-tokens must be positive and --temperature non-negative"
         )
+    if args.cua_samples < 1:
+        parser.error("--cua-samples must be positive")
+    if args.cua_samples > 1 and args.temperature == 0:
+        parser.error("--cua-samples above 1 needs --temperature above 0: greedy decoding repeats one answer")
     return args
 
 

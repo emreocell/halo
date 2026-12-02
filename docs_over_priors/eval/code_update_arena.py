@@ -28,6 +28,7 @@ import random
 import re
 import secrets
 import socket
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -143,6 +144,7 @@ class Options:
     cache_dir: Path
     count: int
     max_new_tokens: int
+    samples: int = 1
 
 
 @dataclass(frozen=True)
@@ -208,11 +210,17 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     )
     group.add_argument("--cua-cache-dir", type=Path, default=None, help="where the downloaded data is kept")
     group.add_argument("--cua-max-new-tokens", type=int, default=DEFAULT_MAX_NEW_TOKENS)
+    group.add_argument(
+        "--cua-samples",
+        type=int,
+        default=1,
+        help="completions per item and condition, sampled with seeds 0, 1, ...; needs --temperature above 0 when > 1",
+    )
 
 
 def options_from_args(args: argparse.Namespace) -> Options:
     cache_dir = args.cua_cache_dir or Path(tempfile.gettempdir()) / "docs_over_priors_external"
-    return Options(args.cua_data, cache_dir, args.cua_n, args.cua_max_new_tokens)
+    return Options(args.cua_data, cache_dir, args.cua_n, args.cua_max_new_tokens, args.cua_samples)
 
 
 def load_rows(options: Options) -> tuple[list[dict], str]:
@@ -756,6 +764,56 @@ def summarize_condition(scores: dict[str, CandidateScore]) -> dict:
     }
 
 
+def _pooled_rate(passed: int, total: int) -> dict:
+    """No Wilson interval: the samples of one item are not independent, so that interval would be too narrow."""
+    return {"passed": passed, "total": total, "rate": passed / total if total else None}
+
+
+def _item_mean(fractions: list[float]) -> dict:
+    """Mean of per-item fractions with a normal 95% interval whose standard error comes from the items."""
+    items = len(fractions)
+    if not items:
+        return {"items": 0, "mean": None, "stderr": None, "ci95": None}
+    mean = statistics.fmean(fractions)
+    if items == 1:
+        return {"items": 1, "mean": mean, "stderr": None, "ci95": None}
+    stderr = statistics.stdev(fractions) / math.sqrt(items)
+    return {
+        "items": items,
+        "mean": mean,
+        "stderr": stderr,
+        "ci95": [max(0.0, mean - WILSON_Z * stderr), min(1.0, mean + WILSON_Z * stderr)],
+    }
+
+
+def summarize_samples(samples: dict[str, list[CandidateScore]]) -> dict:
+    """One condition over all its samples per item: pooled rates, per-item fractions and their item-level interval.
+
+    UPass leaves out the samples whose stale run timed out or crashed, as in the single-sample summary.
+    """
+    flat = [score for scores in samples.values() for score in scores]
+    decided = [score for score in flat if score.status != STALE_UNRUN]
+    per_item = {}
+    for key, scores in samples.items():
+        decided_here = [score for score in scores if score.status != STALE_UNRUN]
+        per_item[key] = {
+            "pass": sum(score.passed for score in scores) / len(scores),
+            "upass": sum(score.upass for score in decided_here) / len(decided_here) if decided_here else None,
+        }
+    upass_fractions = [entry["upass"] for entry in per_item.values() if entry["upass"] is not None]
+    return {
+        "pass": _pooled_rate(sum(score.passed for score in flat), len(flat)),
+        "upass": _pooled_rate(sum(score.upass for score in decided), len(decided)),
+        "stale_unrun": len(flat) - len(decided),
+        "item_mean": {
+            "pass": _item_mean([entry["pass"] for entry in per_item.values()]),
+            "upass": _item_mean(upass_fractions),
+        },
+        "per_item": per_item,
+        "statuses": dict(sorted(Counter(score.status for score in flat).items())),
+    }
+
+
 def summarize_packages(
     scorable: list[dict], checks: dict[str, ReferenceCheck], scores: dict[str, dict[str, CandidateScore]]
 ) -> dict:
@@ -829,9 +887,12 @@ def run(
 ) -> dict:
     """Score the documented and the undocumented condition on the items whose reference solution passes.
 
-    `generate(prompts, seed, max_new_tokens)` returns one answer text per prompt. Raises ExternalEvalUnavailable when
-    the data cannot be obtained.
+    `generate(prompts, seed, max_new_tokens)` returns one answer text per prompt and is called once per condition and
+    sample. The `pass` and `upass` blocks describe sample 0; with more samples a `samples` block pools all of them.
+    Raises ExternalEvalUnavailable when the data cannot be obtained.
     """
+    if options.samples < 1:
+        raise ValueError("samples must be at least 1")
     rows, digest = load_rows(options)
     sampled = select_rows(rows, options.count)
     modules = probe_modules()
@@ -847,41 +908,59 @@ def run(
     if not scorable:
         return result
     scores: dict[str, dict[str, CandidateScore]] = {}
+    sampled_scores: dict[str, dict[str, list[CandidateScore]]] = {}
+    ids = [row["prog_syn_id"] for row in scorable]
     for condition, documented in (("documented", True), ("undocumented", False)):
         prompts = [build_messages(row, documented) for row in scorable]
-        texts = generate(prompts, SAMPLE_SEED, options.max_new_tokens)
-        if len(texts) != len(scorable):
-            raise ValueError(f"{len(texts)} answers for {len(scorable)} prompts")
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            judged = list(executor.map(lambda pair: score_candidate(*pair), zip(scorable, texts, strict=True)))
-        scores[condition] = {row["prog_syn_id"]: score for row, score in zip(scorable, judged, strict=True)}
-        if record is not None:
-            for row, text, score in zip(scorable, texts, judged, strict=True):
-                update = row["update"]
-                record(
-                    {
-                        "benchmark": "code_update_arena",
-                        "id": row["prog_syn_id"],
-                        "package": update["package"],
-                        "update_type": update["update_type"],
-                        "api_path": update["api_path"],
-                        "signature": update["signature"],
-                        "condition": condition,
-                        "status": score.status,
-                        "error": next(iter(score.detail.splitlines()), ""),
-                        "text": text,
-                        "code": extract_solution(text),
-                        "new_all": score.passed,
-                        "old_all": None if score.status == STALE_UNRUN or not score.passed else not score.upass,
-                        "stale_unrun": score.status == STALE_UNRUN,
-                        "upass": score.upass,
-                        "reference_upass": checks[row["prog_syn_id"]].stale_fails,
-                    }
-                )
+        by_sample = []
+        for sample in range(options.samples):
+            # The seed is what makes samples differ; sample 0 keeps the seed of a single-sample run.
+            texts = generate(prompts, SAMPLE_SEED + sample, options.max_new_tokens)
+            if len(texts) != len(scorable):
+                raise ValueError(f"{len(texts)} answers for {len(scorable)} prompts")
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                judged = list(executor.map(lambda pair: score_candidate(*pair), zip(scorable, texts, strict=True)))
+            by_sample.append(judged)
+            if record is not None:
+                for row, answer, score in zip(scorable, texts, judged, strict=True):
+                    record(_completion_row(row, condition, sample, answer, score, checks[row["prog_syn_id"]]))
+        scores[condition] = {key: by_sample[0][index] for index, key in enumerate(ids)}
+        sampled_scores[condition] = {key: [judged[index] for judged in by_sample] for index, key in enumerate(ids)}
     result["conditions"] = {name: summarize_condition(condition_scores) for name, condition_scores in scores.items()}
     result["paired"] = summarize_pairs(scores)
     result["by_package"] = summarize_packages(scorable, checks, scores)
+    if options.samples > 1:
+        result["samples"] = {
+            "per_item": options.samples,
+            "seeds": [SAMPLE_SEED + sample for sample in range(options.samples)],
+            "conditions": {name: summarize_samples(by_item) for name, by_item in sampled_scores.items()},
+        }
     return result
+
+
+def _completion_row(
+    row: dict, condition: str, sample: int, text: str, score: CandidateScore, check: ReferenceCheck
+) -> dict:
+    update = row["update"]
+    return {
+        "benchmark": "code_update_arena",
+        "id": row["prog_syn_id"],
+        "package": update["package"],
+        "update_type": update["update_type"],
+        "api_path": update["api_path"],
+        "signature": update["signature"],
+        "condition": condition,
+        "sample": sample,
+        "status": score.status,
+        "error": next(iter(score.detail.splitlines()), ""),
+        "text": text,
+        "code": extract_solution(text),
+        "new_all": score.passed,
+        "old_all": None if score.status == STALE_UNRUN or not score.passed else not score.upass,
+        "stale_unrun": score.status == STALE_UNRUN,
+        "upass": score.upass,
+        "reference_upass": check.stale_fails,
+    }
 
 
 def format_summary(result: dict) -> str:
@@ -900,7 +979,22 @@ def format_summary(result: dict) -> str:
         if condition["stale_unrun"]:
             line += f"  ({condition['stale_unrun']} stale-run timeouts or crashes excluded from the UPass total)"
         lines.append(line)
+    samples = result.get("samples")
+    if samples:
+        lines.append(f"  pooled over {samples['per_item']} samples per item (interval from the items):")
+        for name, condition in samples["conditions"].items():
+            lines.append(
+                f"  {name:<13} {_describe_pooled('pass', condition, 'pass')}  {_describe_pooled('UPass', condition, 'upass')}"
+            )
     return "\n".join(lines)
+
+
+def _describe_pooled(label: str, condition: dict, kind: str) -> str:
+    rate, interval = condition[kind], condition["item_mean"][kind]["ci95"]
+    if rate["rate"] is None:
+        return f"{label} n/a"
+    text = f"{label} {rate['passed']}/{rate['total']} = {rate['rate']:.1%}"
+    return f"{text} [{interval[0]:.0%}-{interval[1]:.0%}]" if interval else text
 
 
 def _describe(label: str, rate: dict) -> str:

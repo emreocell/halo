@@ -380,9 +380,20 @@ def test_argument_validation_rejects_repeated_seeds_and_bad_sizes():
         with pytest.raises(SystemExit):
             run_eval.parse_args(argv)
     args = run_eval.parse_args(["--model", "m"])
-    assert args.seeds == [0, 1, 2]
+    assert args.seeds == [0, 1, 2] and args.cua_samples == 1
     assert args.difficulty == 3
     assert args.temperature == run_eval.DEFAULT_TEMPERATURE
+
+
+def test_several_cua_samples_need_sampling_and_a_positive_count():
+    for argv in (
+        ["--model", "m", "--cua-samples", "0"],
+        ["--model", "m", "--cua-samples", "3", "--temperature", "0"],
+    ):
+        with pytest.raises(SystemExit):
+            run_eval.parse_args(argv)
+    assert run_eval.parse_args(["--model", "m", "--cua-samples", "3"]).cua_samples == 3
+    assert run_eval.parse_args(["--model", "m", "--cua-samples", "1", "--temperature", "0"]).cua_samples == 1
 
 
 def test_default_output_path_is_outside_the_repository_and_named_after_the_model_and_its_settings():
@@ -603,7 +614,9 @@ def test_screen_still_refuses_reads_and_calls_of_the_builtin():
     assert cua.screen_candidate("def f(x):\n    return eval(x)\n") == "use of 'eval'"
     assert cua.screen_candidate("def f(xs):\n    return list(map(eval, xs))\n") == "use of 'eval'"
     # A parameter shadows only its own function; defaults and decorators run in the enclosing scope.
-    assert cua.screen_candidate("def f(input):\n    return input\n\ndef g():\n    return input()\n") == "use of 'input'"
+    assert (
+        cua.screen_candidate("def f(input):\n    return input\n\ndef g():\n    return input()\n") == "use of 'input'"
+    )
     assert cua.screen_candidate("def f(input=eval('1')):\n    return input\n") == "use of 'eval'"
     assert cua.screen_candidate("def f(x):\n    global input\n    return input(x)\n") == "use of 'input'"
     assert cua.screen_candidate("def f(x):\n    return [x for x in input('')]\n") == "use of 'input'"
@@ -620,7 +633,9 @@ def test_probe_modules_reports_unknown_versions_when_the_probe_fails(monkeypatch
     assert cua.probe_modules() == dict.fromkeys(cua.PROBE_MODULES)
     for stdout in ("not json\n", "[1, 2]\n", ""):
         monkeypatch.setattr(
-            cua.subprocess, "run", lambda *args, stdout=stdout, **kwargs: subprocess.CompletedProcess([], 0, stdout, "")
+            cua.subprocess,
+            "run",
+            lambda *args, stdout=stdout, **kwargs: subprocess.CompletedProcess([], 0, stdout, ""),
         )
         assert cua.probe_modules() == dict.fromkeys(cua.PROBE_MODULES)
     monkeypatch.setattr(
@@ -674,6 +689,86 @@ def test_run_scores_both_conditions_and_reports_what_it_skipped(tmp_path, monkey
     assert len(result["dataset"]["sha256"]) == 64
     json.dumps(result, allow_nan=False)
     assert "UPass 2/2" in cua.format_summary(result)
+
+
+def write_arena(tmp_path, count=2):
+    rows = [cua_row(f"[math.sqrt]:[update-0]:[prog_syn-{index}]") for index in range(count)]
+    data = tmp_path / "arena.jsonl"
+    data.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+    return data
+
+
+def test_run_draws_each_sample_with_its_own_seed_and_pools_them(tmp_path, monkeypatch):
+    monkeypatch.setattr(cua, "probe_modules", lambda python=None: {})
+    calls = []
+
+    def generate(prompts, seed, max_new_tokens):
+        calls.append(("twice the root" in prompts[0][1]["content"], seed))
+        # The documented answer is right on the even seeds only, so the samples of one item differ.
+        right = calls[-1][0] and seed % 2 == 0
+        return [fenced(GOOD_SOLUTION if right else HABIT_SOLUTION)] * len(prompts)
+
+    records = []
+    options = cua.Options(write_arena(tmp_path), tmp_path, 0, 256, samples=3)
+    result = cua.run(options, generate, 2, record=records.append)
+    assert calls == [(True, 0), (True, 1), (True, 2), (False, 0), (False, 1), (False, 2)]
+    documented = result["samples"]["conditions"]["documented"]
+    assert result["samples"]["per_item"] == 3 and result["samples"]["seeds"] == [0, 1, 2]
+    assert (documented["pass"]["passed"], documented["pass"]["total"]) == (4, 6)
+    assert (documented["upass"]["passed"], documented["upass"]["total"]) == (4, 6)
+    assert documented["per_item"]["[math.sqrt]:[update-0]:[prog_syn-0]"] == {"pass": 2 / 3, "upass": 2 / 3}
+    assert documented["item_mean"]["pass"]["mean"] == pytest.approx(2 / 3)
+    assert result["samples"]["conditions"]["undocumented"]["upass"]["passed"] == 0
+    # The single-sample blocks keep describing sample 0.
+    assert result["conditions"]["documented"]["upass"]["passed"] == 2
+    assert result["paired"]["upass"]["documented_only"] == 2
+    assert len(records) == 12
+    first = [r for r in records if r["id"].endswith("prog_syn-0]") and r["condition"] == "documented"]
+    assert [r["sample"] for r in first] == [0, 1, 2]
+    assert [r["upass"] for r in first] == [True, False, True]
+    json.dumps(result, allow_nan=False)
+    assert "pooled over 3 samples per item" in cua.format_summary(result)
+
+
+def test_one_sample_keeps_the_result_shape_and_marks_rows_as_sample_zero(tmp_path, monkeypatch):
+    monkeypatch.setattr(cua, "probe_modules", lambda python=None: {})
+    records = []
+    result = cua.run(
+        cua.Options(write_arena(tmp_path, 1), tmp_path, 0, 256),
+        lambda prompts, seed, max_new_tokens: [fenced(GOOD_SOLUTION)] * len(prompts),
+        1,
+        record=records.append,
+    )
+    assert "samples" not in result and set(result) == {
+        "status",
+        "dataset",
+        "libraries",
+        "references",
+        "conditions",
+        "paired",
+        "by_package",
+    }
+    assert [r["sample"] for r in records] == [0, 0]
+    with pytest.raises(ValueError, match="at least 1"):
+        cua.run(cua.Options(write_arena(tmp_path, 1), tmp_path, 0, 256, samples=0), lambda *args: [], 1)
+
+
+def test_sample_summary_leaves_stale_unrun_samples_out_of_upass_only():
+    scored = cua.CandidateScore("scored", True, True)
+    unrun = cua.CandidateScore(cua.STALE_UNRUN, True, False)
+    failed = cua.CandidateScore("failed", False, False)
+    summary = cua.summarize_samples({"a": [scored, unrun], "b": [unrun, unrun], "c": [failed, scored]})
+    assert (summary["pass"]["passed"], summary["pass"]["total"]) == (5, 6)
+    assert (summary["upass"]["passed"], summary["upass"]["total"], summary["stale_unrun"]) == (2, 3, 3)
+    assert summary["per_item"] == {
+        "a": {"pass": 1.0, "upass": 1.0},
+        "b": {"pass": 1.0, "upass": None},
+        "c": {"pass": 0.5, "upass": 0.5},
+    }
+    assert summary["item_mean"]["upass"]["items"] == 2 and summary["item_mean"]["pass"]["items"] == 3
+    assert summary["pass"]["rate"] == pytest.approx(5 / 6)
+    empty = cua.summarize_samples({"a": [unrun]})
+    assert empty["upass"]["rate"] is None and empty["item_mean"]["upass"]["mean"] is None
 
 
 def test_run_reports_stale_unrun_items_and_keeps_them_out_of_the_upass_total(tmp_path, monkeypatch):

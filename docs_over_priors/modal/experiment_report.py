@@ -60,8 +60,10 @@ def extract_metrics(result: dict) -> dict[str, Metric | None]:
         metrics[label] = None if not stats or stats["mean"] is None else Metric(stats["mean"], stats["std"])
     external = result.get("external", {}).get(EXTERNAL, {})
     conditions = external.get("conditions") if external.get("status") == "ok" else None
+    # With several samples per item the pooled rate replaces the sample-0 one.
+    pooled = external.get("samples", {}).get("conditions") or conditions
     for label, condition, kind in CUA_COLUMNS:
-        rate = conditions[condition][kind]["rate"] if conditions else None
+        rate = pooled[condition][kind]["rate"] if pooled else None
         metrics[label] = None if rate is None else Metric(rate)
     natural = result.get("external", {}).get(NATURAL, {})
     summary = natural["pass"] if natural.get("status") == "ok" else None
