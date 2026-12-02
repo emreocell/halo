@@ -31,6 +31,10 @@ def is_eligible(function: PoolFunction) -> bool:
     return bool(function.default_params)
 
 
+def is_library_eligible(function: PoolFunction) -> bool:
+    return not any(param.flip_erases_input for param in function.default_params)
+
+
 def _with_default(name: str, value: object) -> Behaviour:
     return lambda original: lambda *args: original(*args, **{name: value})
 
@@ -53,4 +57,6 @@ def mutate(function: PoolFunction, rng: random.Random) -> Mutation:
     )
 
 
-DEFAULT_FLIP = MutationFamily("default_flip", is_eligible, mutate, changes_behaviour=True)
+DEFAULT_FLIP = MutationFamily(
+    "default_flip", is_eligible, mutate, changes_behaviour=True, is_library_eligible=is_library_eligible
+)

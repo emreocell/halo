@@ -20,6 +20,8 @@ class Param:
     `default_behavior` states, as a requirement on the result, what the original
     default produces; it keeps the task unambiguous when a mutation changes that
     default. `kw_only` marks a parameter that must be passed by keyword.
+    `flip_erases_input` marks a flipped default that makes the result independent
+    of the other arguments (a product accumulated from 0).
     """
 
     name: str
@@ -28,6 +30,7 @@ class Param:
     flipped_default: object = MISSING
     default_behavior: str = ""
     kw_only: bool = False
+    flip_erases_input: bool = False
 
     @property
     def has_default(self) -> bool:

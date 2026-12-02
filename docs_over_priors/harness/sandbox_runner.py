@@ -8,8 +8,9 @@ network, the result channel) and are defence in depth, not a security boundary.
 
 Protocol: one JSON request line on stdin; one `<nonce> <json>` result line on a
 duplicate of the original stdout descriptor, after which the process exits at once.
-The nonce lives only in `main`'s frame, which the audit hook keeps candidate code
-from walking to, so a candidate that writes its own line there and exits is caught.
+The nonce keeps stray output from passing for the report. It is not a secret the
+candidate cannot reach (rebinding this module's `report` hands it over), so the parent
+does not treat it as proof of anything.
 """
 
 import builtins

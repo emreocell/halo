@@ -63,9 +63,16 @@ def matches(actual: object, expected: object) -> bool:
     if kind in (list, tuple):
         return len(actual) == len(expected) and all(matches(a, e) for a, e in zip(actual, expected, strict=True))
     if kind is dict:
-        # Keyed by (type, key) so that 1, 1.0 and True stay different keys.
-        typed = {(type(key), key): value for key, value in actual.items()}
-        return len(typed) == len(expected) and all(
-            (type(key), key) in typed and matches(typed[(type(key), key)], value) for key, value in expected.items()
+        typed = {_typed_key(key): value for key, value in actual.items()}
+        wanted = {_typed_key(key): value for key, value in expected.items()}
+        return len(actual) == len(expected) and all(
+            key in typed and matches(typed[key], value) for key, value in wanted.items()
         )
     return actual == expected
+
+
+def _typed_key(key: object) -> tuple:
+    """The key with its type tagged at every level, so 1, 1.0 and True stay different keys, inside tuples too."""
+    if type(key) is tuple:
+        return (tuple, tuple(_typed_key(item) for item in key))
+    return (type(key), key)

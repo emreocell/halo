@@ -65,10 +65,39 @@ def test_clean_solution_has_no_violations():
         "error.__traceback__.tb_frame",
         "f.__globals__",
         "x.__dict__",
+        "match f:\n    case object(__globals__=g):\n        pass",
+        "match f:\n    case object(modules=m):\n        pass",
+        "match f:\n    case object(f_back=b):\n        pass",
+        "match f:\n    case object(_private=p):\n        pass",
+        "match f:\n    case [object(__class__=c)]:\n        pass",
+        "match f:\n    case Reader(g):\n        pass",
+        "match f:\n    case int(x) | Reader(x):\n        pass",
+        "match f:\n    case _ as __import__:\n        pass",
+        "match f:\n    case [first, *exec]:\n        pass",
+        "match f:\n    case {'a': a, **vars}:\n        pass",
     ],
 )
 def test_forbidden_constructs_are_reported(source):
     assert find_violations(source)
+
+
+MATCHING = """
+def solve(shape):
+    match shape:
+        case Point(x=0, y=height) | Point(x=height, y=0):
+            return height
+        case int() | float():
+            return shape
+        case [first, *rest] if rest:
+            return first
+        case {"size": size, **others}:
+            return size, others
+    return None
+"""
+
+
+def test_structural_pattern_matching_without_banned_names_is_allowed():
+    assert find_violations(MATCHING) == []
 
 
 def test_syntax_errors_propagate():

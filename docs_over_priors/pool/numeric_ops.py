@@ -185,6 +185,7 @@ def perm(n, k=None):
                 default=1,
                 flipped_default=0,
                 default_behavior="The product is accumulated starting from 1.",
+                flip_erases_input=True,
             ),
         ),
         task="Return the product of the numbers in `iterable`.",

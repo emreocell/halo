@@ -52,6 +52,24 @@ def test_malformed_wire_values_are_refused(data):
         wire.decode(data)
 
 
+@pytest.mark.parametrize(
+    ("actual", "expected"),
+    [
+        ({(True,): "x"}, {(1,): "x"}),
+        ({(1.0,): "x"}, {(1,): "x"}),
+        ({(1, (True, "a")): 0}, {(1, (1, "a")): 0}),
+        ({(1,): "x", (2,): "y"}, {(1,): "x", (True,): "y"}),
+    ],
+)
+def test_dict_keys_keep_their_types_inside_tuples(actual, expected):
+    assert not matches(actual, expected)
+    assert not matches(expected, actual)
+
+
+def test_equal_tuple_keys_still_match():
+    assert matches({(1, (True, "a")): [1.0], None: 2}, {(1, (True, "a")): [1.0], None: 2})
+
+
 def test_matching_is_strict_about_types_and_tolerant_about_float_rounding():
     assert matches(0.1 + 0.2, 0.3)
     assert not matches(1, 1.0)

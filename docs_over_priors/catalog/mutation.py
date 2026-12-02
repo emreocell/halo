@@ -91,13 +91,18 @@ class Mutation:
 
 @dataclass(frozen=True)
 class MutationFamily:
-    """`seen_in_training` is False for families held out of the training split entirely."""
+    """`seen_in_training` is False for families held out of the training split entirely.
+
+    `is_library_eligible` narrows `is_eligible` for the item's last step: a
+    mutation that wipes out its input there leaves the whole item with one answer.
+    """
 
     name: str
     is_eligible: Callable[[PoolFunction], bool]
     mutate: Callable[[PoolFunction, random.Random], Mutation]
     seen_in_training: bool = True
     changes_behaviour: bool = False
+    is_library_eligible: Callable[[PoolFunction], bool] = lambda function: True
 
 
 def original_view(function: PoolFunction) -> ApiView:

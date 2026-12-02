@@ -8,7 +8,13 @@ from pathlib import Path
 import pytest
 
 from docs_over_priors.build.cli import format_report
-from docs_over_priors.build.conflict_filter import NAIVE_PASSED, ORIGINAL_PASSED, REFERENCE_FAILED, check_conflict
+from docs_over_priors.build.conflict_filter import (
+    NAIVE_PASSED,
+    ORIGINAL_PASSED,
+    REFERENCE_FAILED,
+    check_conflict,
+    check_degenerate,
+)
 from docs_over_priors.build.generation import family_quotas, generate_dataset
 from docs_over_priors.build.splits import SEED_RANGES, SPLIT_FAMILIES, split_pairs
 from docs_over_priors.catalog import FAMILIES, generate_item
@@ -82,6 +88,11 @@ def test_accepted_rows_are_conflict_sensitive(train_rows):
         assert not naive.passed
         assert row["meta"]["naive_failure"] == naive.status
         assert row["meta"]["original_failure"]
+
+
+def test_accepted_rows_are_not_degenerate(train_rows):
+    for row in train_rows:
+        assert check_degenerate(row["tests"]) is None, row["id"]
 
 
 def test_families_are_balanced(train_rows):

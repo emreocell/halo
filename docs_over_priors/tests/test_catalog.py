@@ -9,7 +9,8 @@ import pytest
 from docs_over_priors.build.conflict_filter import ACCEPTED, REFERENCE_FAILED, check_conflict, check_control
 from docs_over_priors.catalog import FAMILIES, LEVELS, generate_item
 from docs_over_priors.catalog.hidden_tests import CASES_PER_ITEM
-from docs_over_priors.catalog.plan import LIBRARY, PARALLEL, PIPELINE, build_plan
+from docs_over_priors.catalog.plan import DOMAIN, LIBRARY, PARALLEL, PIPELINE, Pick, assemble, build_plan
+from docs_over_priors.catalog.stages import STAGE_BY_FUNCTION
 from docs_over_priors.harness.expectations import suite_from_data
 from docs_over_priors.pool import POOL, POOL_BY_NAME
 
@@ -30,6 +31,19 @@ def first_item(pair: tuple[str, str], difficulty: int = 2):
         except ValueError:
             continue
     raise AssertionError(f"no seed of {SEEDS} generates {pair}")
+
+
+def generated_items(family, function, difficulty: int, count: int) -> list:
+    """The first `count` seeds that generate; a rare draw lacks enough valid cases and is skipped."""
+    found = []
+    for seed in range(count * 3):
+        try:
+            found.append(generate_item(family, function, seed, difficulty))
+        except ValueError:
+            continue
+        if len(found) == count:
+            return found
+    raise AssertionError(f"only {len(found)} of {count} items generated")
 
 
 def task_of(parts) -> str:
@@ -219,9 +233,28 @@ def test_distractors_are_documented_and_present_in_the_shim():
 def test_higher_levels_mean_longer_docs_and_no_changelog_band():
     lengths = {}
     for level in LEVELS:
-        items = [generate_item(FAMILIES["default_flip"], POOL_BY_NAME["wrap"], seed, level) for seed in range(12)]
+        items = generated_items(FAMILIES["default_flip"], POOL_BY_NAME["wrap"], level, count=12)
         lengths[level] = statistics.median(item.mutated.meta["doc_chars"] for item in items)
         bands = {item.mutated.meta["band"] for item in items}
         assert bands == ({True} if level == 1 else {False} if level >= 3 else {True, False})
     assert lengths[1] < lengths[2] <= lengths[4]
     assert lengths[1] >= 1800
+
+
+def test_family_novelty_counts_every_step_not_only_the_primary_family(monkeypatch):
+    picks = [
+        Pick(FAMILIES["rename"], POOL_BY_NAME["rotate"], STAGE_BY_FUNCTION["rotate"], DOMAIN),
+        Pick(FAMILIES["semantic_tweak"], POOL_BY_NAME["pairwise"], STAGE_BY_FUNCTION["pairwise"], LIBRARY),
+    ]
+    plan = assemble(picks, [pick.family.mutate(pick.function, random.Random(0)) for pick in picks])
+    monkeypatch.setattr("docs_over_priors.catalog.generate.build_plan", lambda *args, **kwargs: plan)
+    meta = generate_item(FAMILIES["rename"], POOL_BY_NAME["rotate"], 1).mutated.meta
+    assert [step["family"] for step in meta["steps"]] == ["rename", "semantic_tweak"]
+    assert meta["primary_family_seen"] is True
+    assert meta["family_seen"] is False
+
+
+def test_family_novelty_matches_the_steps_of_every_generated_item(items):
+    for item in items.values():
+        meta = item.mutated.meta
+        assert meta["family_seen"] == all(FAMILIES[step["family"]].seen_in_training for step in meta["steps"])
