@@ -8,13 +8,16 @@ audit hook and facades are Python-level too. Reward integrity does not rest on i
 word for anything), and host isolation at scale comes from the container the large
 runs execute in.
 
-Besides names and attributes in code, the screen reads the other places an AST
+Besides names and attributes in code, the screen reads the field names inside
+`str.format` / `str.format_map` strings (`"{0.fmean.__globals__}".format(statistics)`
+walks attributes at run time with no Attribute node), and reads the other places an AST
 carries an attribute or variable name as a plain string: keyword class patterns
 (`case object(__globals__=g)`) and the names a pattern binds (`as x`, `*x`,
 `**x`). Mapping-pattern keys are values, looked up like any subscript, not attributes.
 """
 
 import ast
+import string
 
 MAX_SOURCE_CHARS = 20_000
 
@@ -106,6 +109,10 @@ BANNED_ATTRIBUTES = frozenset(
 
 ALLOWED_DUNDERS = frozenset({"__init__", "__name__"})
 
+FORMAT_METHODS = frozenset({"format", "format_map"})
+# str.format itself refuses a spec nested deeper than this ("Max string recursion exceeded").
+MAX_FORMAT_NESTING = 2
+
 
 def find_violations(source: str) -> list[str]:
     """Return a human-readable violation for every banned construct in `source`.
@@ -121,8 +128,14 @@ def find_violations(source: str) -> list[str]:
         raise ValueError("source is nested too deeply to analyze") from error
     violations: list[str] = []
     # ast.walk is iterative, so the walk itself cannot exhaust the stack on a tree the parser accepted.
-    for node in ast.walk(tree):
+    nodes = list(ast.walk(tree))
+    # A format string can reach the call through a variable, so once the module formats at all
+    # every string constant is read as a possible format string.
+    formats = any(isinstance(node, ast.Attribute) and node.attr in FORMAT_METHODS for node in nodes)
+    for node in nodes:
         violations.extend(_check_node(node))
+        if formats and isinstance(node, ast.Constant) and isinstance(node.value, str):
+            violations.extend(_check_format_string(node.value, node))
     return violations
 
 
@@ -142,6 +155,28 @@ def _check_node(node: ast.AST) -> list[str]:
     if isinstance(node, ast.MatchMapping) and node.rest:
         return _check_name(node.rest, node)
     return []
+
+
+def _check_format_string(text: str, node: ast.AST) -> list[str]:
+    """Format fields that traverse attributes (`{0.attr}`) or name a dunder are refused; `{0}`, `{name}`, `{0[1]}` pass."""
+    found: list[str] = []
+    pending = [(text, 0)]
+    while pending:
+        current, depth = pending.pop()
+        try:
+            parts = list(string.Formatter().parse(current))
+        except ValueError:
+            continue  # unbalanced braces: str.format raises on it too
+        for _literal, field, spec, _conversion in parts:
+            if field is not None and ("." in field or "__" in field):
+                found.append(f"line {node.lineno}: format field '{field}' is not allowed")
+            if spec and "{" in spec and depth < MAX_FORMAT_NESTING:
+                pending.append((spec, depth + 1))
+            elif spec and "{" in spec:
+                found.append(
+                    f"line {node.lineno}: format specs nested deeper than {MAX_FORMAT_NESTING} are not allowed"
+                )
+    return found
 
 
 def _check_module(name: str, node: ast.AST) -> str:

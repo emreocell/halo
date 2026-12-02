@@ -1,32 +1,50 @@
 """Degenerate-solution gate: solutions that ignore the task must not earn the reward.
 
-A fixed battery of trivial candidates (constants, the first or last argument) runs
-in the sandbox as one `solve` that returns every candidate's answer, and the
-parent judges each answer against the stored expectations. A constant that equals
-every expected value is caught without running anything.
+A fixed battery of trivial candidates (constants, any positional argument, and
+sorted/reversed/len/list/tuple of one) runs in the sandbox as one `solve` that
+returns every candidate's answer, and the parent judges each answer against the
+stored expectations. A constant that equals every expected value is caught without
+running anything.
 """
 
 from docs_over_priors.harness.expectations import Suite, matches
 from docs_over_priors.harness.sandbox import DEFAULT_LIMITS, RAN, SandboxLimits, run_in_sandbox
 
-TRIVIAL_LABELS = (
-    "return 0",
-    "return 1",
-    "return None",
-    "return []",
-    "return ()",
-    "return {}",
-    "return ''",
-    "return True",
-    "return False",
-    "return the first argument",
-    "return the last argument",
-)
+# One answer per label, so a candidate that cannot apply to a case (a `len` of an int) is simply absent for it.
 BATTERY_SOURCE = """
+TRANSFORMS = {
+    "sorted": sorted,
+    "reversed": lambda value: list(reversed(value)),
+    "len": len,
+    "list": list,
+    "tuple": tuple,
+}
+
+
 def solve(*args):
-    first = args[0] if args else None
-    last = args[-1] if args else None
-    return [0, 1, None, [], (), {}, "", True, False, first, last]
+    answers = {
+        "return 0": 0,
+        "return 1": 1,
+        "return None": None,
+        "return []": [],
+        "return ()": (),
+        "return {}": {},
+        "return ''": "",
+        "return True": True,
+        "return False": False,
+    }
+    if args:
+        answers["return the first argument"] = args[0]
+        answers["return the last argument"] = args[-1]
+    for index, value in enumerate(args):
+        position = "the first argument" if index == 0 else f"argument {index + 1}"
+        answers.setdefault(f"return {position}", value)
+        for name, transform in TRANSFORMS.items():
+            try:
+                answers[f"return {name}({position})"] = transform(value)
+            except (TypeError, ValueError):
+                pass
+    return answers
 """
 NO_SHIM = ""
 
@@ -49,7 +67,8 @@ def find_trivial_passer(suite: Suite, limits: SandboxLimits = DEFAULT_LIMITS) ->
     if result.status != RAN or not all(outcome.ok for outcome in result.outcomes):
         raise RuntimeError(f"the degenerate-solution battery did not run: {result.status}: {result.detail}")
     answers = [(outcome.value, case.expected) for outcome, case in zip(result.outcomes, suite.cases, strict=True)]
-    for index, label in enumerate(TRIVIAL_LABELS):
-        if all(matches(values[index], expected) for values, expected in answers):
+    labels = dict.fromkeys(label for values, _ in answers for label in values)
+    for label in labels:
+        if all(label in values and matches(values[label], expected) for values, expected in answers):
             return label
     return ""
