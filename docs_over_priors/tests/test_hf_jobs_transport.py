@@ -1,6 +1,7 @@
 """Regression checks for the Jobs SDK and private dataset boundary."""
 
 import json
+import sys
 from importlib import import_module
 from pathlib import Path
 from subprocess import CalledProcessError
@@ -116,6 +117,61 @@ def test_stage_child_does_not_inherit_workspace_credential(tmp_path: Path, monke
     assert "HF_TOKEN" not in env
     assert env["PYTHONPATH"].endswith("/opt/vllm_patches")
     assert env["HF_HUB_DISABLE_IMPLICIT_TOKEN"] == "1"
+
+
+def test_sample_preflights_merged_model_before_upload_or_compute(tmp_path: Path, monkeypatch):
+    source = tmp_path / "prompts.jsonl"
+    source.touch()
+    repo = "owner/halo-dop-work"
+    path = "runs/merge-123456789abc/outputs/model"
+    args = launcher.build_parser().parse_args(
+        ["sample", "--input-path", str(source), "--model", f"hf://datasets/{repo}/{path}"]
+    )
+    request = launcher.build_request(args, "owner", "a1b2c3d4e5f6")
+    api = Mock()
+    api.list_jobs_hardware.return_value = [SimpleNamespace(name="l40sx1", unit_label="minute", unit_cost_usd=0.03)]
+    api.repo_info.return_value = SimpleNamespace(private=True)
+    api.file_exists.return_value = False
+    upload = Mock()
+    monkeypatch.setattr(launcher, "upload_request", upload)
+
+    with pytest.raises(ValueError, match="Missing workspace artifact"):
+        launcher.submit(api, request)
+    api.file_exists.assert_called_once_with(repo, f"{path}/config.json", repo_type="dataset")
+    upload.assert_not_called()
+    api.run_job.assert_not_called()
+
+
+def test_sample_downloads_the_pinned_model_before_starting_an_isolated_child(tmp_path: Path, monkeypatch):
+    repo, prefix, revision = "owner/data", "runs/sample-123456789abc", "revision"
+    model = "runs/merge-123456789abc/outputs/model"
+    model_path = tmp_path / "input" / model
+    prompts, output = tmp_path / "prompts.jsonl", tmp_path / "outputs"
+    fetch_input = Mock(return_value=prompts)
+    fetch_directory = Mock(return_value=model_path)
+    run = Mock()
+    monkeypatch.setenv("HF_TOKEN", "test-fixture")
+    monkeypatch.setattr(worker, "fetch_input", fetch_input)
+    monkeypatch.setattr(worker, "fetch_directory", fetch_directory)
+    monkeypatch.setattr(worker.subprocess, "run", run)
+
+    worker.sample(tmp_path, output, {"model": model, "arguments": ["--num-samples", "4"]}, repo, prefix, revision)
+
+    fetch_input.assert_called_once_with(repo, prefix, revision, "input.jsonl")
+    fetch_directory.assert_called_once_with(repo, revision, model, tmp_path / "input")
+    assert run.call_args.args[0] == [
+        sys.executable,
+        "-m",
+        "docs_over_priors.hf_jobs.sampling",
+        str(prompts),
+        str(output / "completions.jsonl"),
+        "--num-samples",
+        "4",
+        "--model",
+        str(model_path),
+    ]
+    assert "HF_TOKEN" not in run.call_args.kwargs["env"]
+    assert run.call_args.kwargs["check"] is True
 
 
 def test_download_refuses_to_replace_a_concurrent_writer(tmp_path: Path, monkeypatch):

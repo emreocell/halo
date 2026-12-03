@@ -7,7 +7,13 @@ from pathlib import Path
 from tempfile import gettempdir
 
 from docs_over_priors.eval import run_eval
-from docs_over_priors.hf_jobs.stages import ARTIFACT_URI, BASE_MODEL, CONFIG_NAMES, validate_artifact
+from docs_over_priors.hf_jobs.stages import (
+    ARTIFACT_URI,
+    BASE_MODEL,
+    CONFIG_NAMES,
+    MERGED_MODEL_CONTEXT,
+    validate_artifact,
+)
 from docs_over_priors.training_overrides import validate_override, validate_overrides
 
 DEFAULT_FLAVORS = {"train": "h200", "merge": "cpu-xl", "eval": "l40sx1", "sample": "l40sx1"}
@@ -99,6 +105,7 @@ def build_parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--cua-samples", type=positive, default=1)
     evaluate.add_argument("--completions-out", type=Path)
     sample = subparsers.add_parser("sample", help="Sample BF16 Ministral completions with vLLM")
+    sample.add_argument("--model", default="base", help="base or model URI printed by merge")
     sample.add_argument("--input-path", "--dataset-path", type=Path)
     sample.add_argument("--num-prompts", type=nonnegative, default=0)
     sample.add_argument("--num-samples", type=positive, default=4)
@@ -196,11 +203,15 @@ def build_request(args: argparse.Namespace, account: str, run_id: str) -> Reques
         if args.completions_out is not None:
             downloads["completions.jsonl"] = args.completions_out
     elif stage == "sample":
+        model = None if args.model == "base" else validate_artifact(args.model, repo_id, "model")
         if args.temperature == 0 and args.num_samples != 1:
             raise ValueError("Greedy vLLM sampling requires --num-samples 1")
         if args.max_tokens >= args.max_model_len:
             raise ValueError("--max-tokens must leave room for the prompt in --max-model-len")
+        if model is not None and args.max_model_len > MERGED_MODEL_CONTEXT:
+            raise ValueError(f"Merged Ministral models require --max-model-len at most {MERGED_MODEL_CONTEXT}")
         options = {
+            "model": model,
             "arguments": [
                 "--num-prompts",
                 str(args.num_prompts),
@@ -216,7 +227,7 @@ def build_request(args: argparse.Namespace, account: str, run_id: str) -> Reques
                 str(args.chunk_size),
                 "--seed",
                 str(args.seed),
-            ]
+            ],
         }
         downloads["completions.jsonl"] = args.out or Path(gettempdir()) / f"{name}-{run_id}.jsonl"
     elif stage == "train":

@@ -106,7 +106,9 @@ def submit(api: HfApi, request: Request) -> int:
     required_artifact = None
     if request.stage == "merge":
         required_artifact = f"{request.options['adapter']}/adapter_config.json"
-    elif request.stage == "eval" and request.options["workspace_model"]:
+    elif request.options.get("workspace_model") or (
+        request.stage == "sample" and request.options["model"] is not None
+    ):
         required_artifact = f"{request.options['model']}/config.json"
     elif request.stage == "eval" and request.options["adapter"]:
         required_artifact = f"{request.options['adapter']}/adapter_config.json"
