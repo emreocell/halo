@@ -80,6 +80,13 @@ def test_matching_is_strict_about_types_and_tolerant_about_float_rounding():
     assert not matches(math.nan, 1.0)
 
 
+def test_nan_matches_only_an_expected_nan():
+    assert matches(math.nan, math.nan)
+    assert matches([1.0, math.nan], [1.0, math.nan])
+    assert not matches(1.0, math.nan)
+    assert not matches(math.inf, math.nan)
+
+
 def test_suites_round_trip_through_json():
     suite = Suite((Case((1, [2]), (3, {"k": None})), Case(("x",), [])))
     stored = json.loads(json.dumps(suite_to_data(suite)))

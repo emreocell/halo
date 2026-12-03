@@ -82,6 +82,9 @@ def matches(actual: object, expected: object) -> bool:
     if type(actual) is not kind:
         return False
     if kind is float:
+        # isclose(nan, nan) is False, which would fail a correct answer whose expected value is nan.
+        if math.isnan(expected):
+            return math.isnan(actual)
         return math.isclose(actual, expected, rel_tol=FLOAT_REL_TOLERANCE, abs_tol=FLOAT_ABS_TOLERANCE)
     if kind in (list, tuple):
         return len(actual) == len(expected) and all(matches(a, e) for a, e in zip(actual, expected, strict=True))
