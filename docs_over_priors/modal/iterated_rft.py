@@ -1,12 +1,13 @@
 """Iterated rejection fine-tuning, the Docs-over-Priors final recipe, as one resumable command.
 
 Round 1 samples the base model on the train prompts, round r > 1 samples the adapter of round r - 1 on the same
-prompts. Each round scores its samples in the Modal score_batch container, mixes the replay file into its RFT rows and
-trains a LoRA adapter from the base model on Hugging Face Jobs. The base model and every round's adapter are then
-evaluated on Hugging Face Jobs and compared item by item. Outputs, logs and markers share one results folder outside
-the repository, so a re-run with the same arguments skips every finished stage.
+prompts. Each round scores its samples in the Modal score_batch container, mixes its replay file into its RFT rows and
+trains a LoRA adapter from the base model on Hugging Face Jobs. `--replay` takes one file for every round or exactly
+one file per round. The base model and every round's adapter are then evaluated on Hugging Face Jobs and compared item
+by item. Outputs, logs and markers share one results folder outside the repository, so a re-run with the same
+arguments skips every finished stage.
 
-    python -m docs_over_priors.modal.iterated_rft --name final-recipe --replay general_sft_v2.jsonl --estimate-only
+    python -m docs_over_priors.modal.iterated_rft --name final-recipe --replay general_sft.jsonl general_sft_v2.jsonl
 """
 
 import argparse
@@ -31,6 +32,7 @@ from docs_over_priors.eval.settings import DEFAULT_BATCH_SIZE, DEFAULT_ITEMS, DE
 from docs_over_priors.hf_jobs.stages import ARTIFACT_URI
 from docs_over_priors.modal import experiment as exp
 from docs_over_priors.modal.experiment_errors import ExperimentError, StepFailed
+from docs_over_priors.modal.experiment_workspace import file_digest, validate_extra_sft
 from docs_over_priors.modal.replay_datasets import finalize_datasets, load_replay_rows
 
 HF_CLIENT = (
@@ -76,6 +78,7 @@ class RecipeSettings:
 
     experiment: exp.Settings
     rounds: int
+    replays: tuple[Path, ...]  # round r mixes in replays[r - 1]
     first_sampler: str
     external: tuple[str, ...]
     eval_batch_size: int
@@ -93,10 +96,21 @@ class RecipeSettings:
         return range(1, self.rounds + 1)
 
     @property
-    def replay(self) -> Path:
-        return self.experiment.extra_sft[0]
+    def replay_differs_by_round(self) -> bool:
+        return len(set(self.replays)) > 1
+
+    def replay_for(self, number: int) -> Path:
+        return self.replays[number - 1]
+
+    def replay_by_round(self) -> list[dict]:
+        """The replay file each round mixes in, with its content hash."""
+        return [
+            {"round": number, "name": path.name, "sha256": file_digest(path)}
+            for number, path in zip(self.round_numbers, self.replays, strict=True)
+        ]
 
     def manifest(self) -> dict:
+        extra = {"replay_by_round": self.replay_by_round()} if self.replay_differs_by_round else {}
         return {
             **self.experiment.manifest(),
             "rounds": self.rounds,
@@ -104,6 +118,7 @@ class RecipeSettings:
             "external": list(self.external),
             "eval_batch_size": self.eval_batch_size,
             "hf_repo": self.hf_repo,
+            **extra,
         }
 
 
@@ -117,13 +132,24 @@ def job_cap_usd(flavor: str, timeout: int) -> float:
     return math.ceil(timeout / 60) * HF_FLAVORS[flavor].usd_per_hour / 60
 
 
+def resolve_replays(paths: Sequence[Path], rounds: int) -> tuple[Path, ...]:
+    """One resolved replay file per round from one file (every round) or exactly `rounds` files."""
+    if len(paths) not in (1, rounds):
+        raise ExperimentError(f"--replay takes 1 file or one per round: got {len(paths)} files for --rounds {rounds}")
+    files = validate_extra_sft(paths)
+    return files * rounds if len(files) == 1 else files
+
+
 def settings_from_args(args: argparse.Namespace) -> RecipeSettings:
-    """Check every argument and the replay file before anything runs; raises `ExperimentError` on the first problem."""
+    """Check every argument and every replay file before anything runs; raises `ExperimentError` on the first problem."""
+    if args.rounds < 1:
+        raise ExperimentError("--rounds must be at least 1")
+    replays = resolve_replays(args.replay, args.rounds)
     external = tuple(args.external or RECIPE_EXTERNAL)
     shared = argparse.Namespace(
         **vars(args),
         methods=[RFT_METHOD],
-        extra_sft=[args.replay],
+        extra_sft=list(dict.fromkeys(replays)),
         replay_fraction=None,
         max_steps=0,
         attempt=1,
@@ -132,10 +158,9 @@ def settings_from_args(args: argparse.Namespace) -> RecipeSettings:
         modal_scripts=None,
     )
     experiment = exp.settings_from_args(shared)
-    if not load_replay_rows(experiment.extra_sft, set()):
-        raise ExperimentError(f"--replay {args.replay.name} holds no rows")
-    if args.rounds < 1:
-        raise ExperimentError("--rounds must be at least 1")
+    for path in experiment.extra_sft:
+        if not load_replay_rows([path], set()):
+            raise ExperimentError(f"--replay {path.name} holds no rows")
     if args.eval_batch_size < 1 or args.max_job_cost <= 0:
         raise ExperimentError("--eval-batch-size and --max-job-cost must be positive")
     for stage, flavor, timeout in (
@@ -149,6 +174,7 @@ def settings_from_args(args: argparse.Namespace) -> RecipeSettings:
     return RecipeSettings(
         experiment=experiment,
         rounds=args.rounds,
+        replays=replays,
         first_sampler=args.first_sampler,
         external=external,
         eval_batch_size=args.eval_batch_size,
@@ -303,7 +329,7 @@ class IteratedRft(exp.Experiment):
                 datasets,
                 [REJECTION_SFT_FILE],
                 eval_files=eval_files,
-                extra_sft=settings.extra_sft,
+                extra_sft=[self.recipe.replay_for(number)],
                 fraction=None,
                 seed=settings.seed_base,
             ),
@@ -445,6 +471,9 @@ class IteratedRft(exp.Experiment):
         numbers = self.recipe.round_numbers
         pairs = [(0, number) for number in numbers] + [(number - 1, number) for number in numbers if number > 1]
         sections, reports = [], {}
+        if self.recipe.replay_differs_by_round:
+            used = ", ".join(f"{round_label(row['round'])}={row['name']}" for row in self.recipe.replay_by_round())
+            sections.append(f"replay by round: {used}")
         for first, second in pairs:
             report = compare_runs(read_jsonl(self.eval_paths(first)[1]), read_jsonl(self.eval_paths(second)[1]))
             title = f"{round_label(second)} vs {round_label(first)}"
@@ -524,7 +553,7 @@ class IteratedRft(exp.Experiment):
         if token is not None and self.workspace.is_done(f"finalize-r{number}", token) and dataset.is_file():
             return exp.count_lines(dataset)
         task_rows = self.settings.total_items * exp.ROWS_PER_PROMPT_ESTIMATE[RFT_METHOD]
-        return round(task_rows) + exp.count_lines(self.recipe.replay)
+        return round(task_rows) + exp.count_lines(self.recipe.replay_for(number))
 
     def finish(self) -> None:
         """Leave the step timings and the approximate GPU spend of the finished stages in `summary.json`."""
@@ -535,6 +564,7 @@ class IteratedRft(exp.Experiment):
             if (seconds := timings.get(name)) is not None
         }
         summary = {
+            **({"replay_by_round": self.recipe.replay_by_round()} if self.recipe.replay_differs_by_round else {}),
             "step_seconds": timings,
             "approx_gpu_usd": spend,
             "approx_gpu_usd_total": round(sum(spend.values()), 2),
@@ -553,8 +583,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--replay",
         type=Path,
+        nargs="+",
         required=True,
-        help="general replay JSONL in the SFT chat format, mixed whole into every round's RFT rows",
+        metavar="FILE",
+        help="general replay JSONL in the SFT chat format, mixed whole into the RFT rows: one file for every round, "
+        "or exactly --rounds files, round r using the r-th",
     )
     parser.add_argument("--rounds", type=int, default=2, help="RFT rounds; round r > 1 samples round r - 1's adapter")
     parser.add_argument("--results-root", type=Path, default=exp.DEFAULT_RESULTS_ROOT)

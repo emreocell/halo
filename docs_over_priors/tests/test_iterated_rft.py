@@ -81,18 +81,21 @@ def hf_stage(argv) -> str | None:
     return argv[argv.index(HF_MODULE) + 1] if HF_MODULE in argv else None
 
 
-def parse(tmp_path: Path, *extra: str, replay: Path | None = None) -> rft.RecipeSettings:
+def parse(tmp_path: Path, *extra: str, replay: Path | list[Path] | None = None) -> rft.RecipeSettings:
     replay = replay or write_replay(tmp_path / "replay.jsonl", 3)
     return rft.settings_from_args(rft.build_parser().parse_args(arguments(tmp_path, replay, *extra)))
 
 
-def arguments(tmp_path: Path, replay: Path | None, *extra: str) -> list[str]:
+def arguments(tmp_path: Path, replay: Path | list[Path] | None, *extra: str) -> list[str]:
     argv = [
         "--name", "unit", "--results-root", str(tmp_path / "results"), "--keys-script", KEYS,
         "--items-per-level", "4", "--levels", "2", "3", "--seed-base", "7", "--k", "4",
         "--eval-seeds", "0", "1", "--eval-n", "6", "--cua-n", "20", *extra,
     ]  # fmt: skip
-    return argv if replay is None else ["--replay", str(replay), *argv]
+    if replay is None:
+        return argv
+    files = replay if isinstance(replay, list) else [replay]
+    return ["--replay", *map(str, files), *argv]
 
 
 def make_recipe(settings: rft.RecipeSettings, runner: RecipeRunner, confirm=lambda question: False):
@@ -246,6 +249,138 @@ class TestReplay:
         write_replay(replay, 4)
         with pytest.raises(exp.ExperimentError, match="extra_sft"):
             make_recipe(parse(tmp_path, replay=replay), RecipeRunner())[0].run_recipe()
+
+
+def two_replays(tmp_path: Path) -> tuple[Path, Path]:
+    """Two replay files with different sizes and prompts, so a round's dataset shows which one it mixed in."""
+    small = write_replay(tmp_path / "small.jsonl", 2)
+    large = write_replay(tmp_path / "large.jsonl", 5)
+    return small, large
+
+
+def user_texts(path: Path) -> list[str]:
+    return [row["prompt"][1]["content"] for row in read_jsonl(path)]
+
+
+class TestReplayPerRound:
+    def test_round_one_mixes_the_first_file_and_round_two_the_second(self, tmp_path):
+        small, large = two_replays(tmp_path)
+        settings = parse(tmp_path, replay=[small, large])
+        assert settings.replays == (small.resolve(), large.resolve())
+        assert (settings.replay_for(1), settings.replay_for(2)) == settings.replays
+        assert run(settings)[0] == 0
+        folder = settings.experiment.results_dir
+        for number, path in ((1, small), (2, large)):
+            task_rows = read_jsonl(folder / f"round{number}" / "pipeline" / REJECTION_SFT_FILE)
+            final = user_texts(folder / f"round{number}" / "datasets" / REJECTION_SFT_FILE)
+            expected = user_texts(path)
+            assert len(final) == len(task_rows) + len(expected)
+            assert all(text in final for text in expected)
+            # The large file's extra prompts reach round 2 only.
+            assert ("general task 4" in final) is (number == 2)
+            report = json.loads((folder / f"round{number}" / "datasets" / "dataset_report.json").read_text("utf-8"))
+            assert report["extra_sft"] == [path.name]
+            assert report["replay_rows_available"] == len(expected)
+
+    def test_a_single_file_is_used_by_every_round_and_the_manifest_is_unchanged(self, tmp_path):
+        replay = write_replay(tmp_path / "replay.jsonl", 3)
+        settings = parse(tmp_path, replay=replay)
+        assert settings.replays == (replay.resolve(),) * 2
+        assert not settings.replay_differs_by_round
+        manifest = settings.manifest()
+        assert "replay_by_round" not in manifest
+        assert [entry["name"] for entry in manifest["extra_sft"]] == ["replay.jsonl"]
+        run(settings)
+        folder = settings.experiment.results_dir
+        assert "replay_by_round" not in json.loads((folder / "summary.json").read_text(encoding="utf-8"))
+        assert "replay by round" not in (folder / "report" / "paired.txt").read_text(encoding="utf-8")
+
+    def test_the_same_file_repeated_for_every_round_counts_as_one_file(self, tmp_path):
+        replay = write_replay(tmp_path / "replay.jsonl", 3)
+        repeated = parse(tmp_path, replay=[replay, replay])
+        assert repeated.manifest() == parse(tmp_path, replay=replay).manifest()
+
+    def test_the_manifest_summary_and_report_record_each_rounds_file(self, tmp_path):
+        small, large = two_replays(tmp_path)
+        settings = parse(tmp_path, replay=[small, large])
+        run(settings)
+        manifest = settings.manifest()
+        assert [(row["round"], row["name"]) for row in manifest["replay_by_round"]] == [
+            (1, "small.jsonl"),
+            (2, "large.jsonl"),
+        ]
+        folder = settings.experiment.results_dir
+        saved = json.loads((folder / "experiment.json").read_text(encoding="utf-8"))["manifest"]
+        assert saved["replay_by_round"] == manifest["replay_by_round"]
+        summary = json.loads((folder / "summary.json").read_text(encoding="utf-8"))
+        assert summary["replay_by_round"] == manifest["replay_by_round"]
+        report = (folder / "report" / "paired.txt").read_text(encoding="utf-8")
+        assert "replay by round: r1=small.jsonl, r2=large.jsonl" in report
+
+    def test_three_files_for_two_rounds_are_refused_naming_both_numbers(self, tmp_path):
+        files = [write_replay(tmp_path / f"replay{index}.jsonl", 2) for index in range(3)]
+        with pytest.raises(exp.ExperimentError, match=r"got 3 files for --rounds 2"):
+            parse(tmp_path, replay=files)
+        runner = RecipeRunner()
+        assert rft.main(arguments(tmp_path, files), runner=runner) == 2
+        assert runner.calls == [] and not (tmp_path / "results").exists()
+
+    def test_the_count_follows_the_rounds_option(self, tmp_path):
+        files = [write_replay(tmp_path / f"replay{index}.jsonl", 2 + index) for index in range(3)]
+        settings = parse(tmp_path, "--rounds", "3", replay=files)
+        assert [settings.replay_for(number) for number in settings.round_numbers] == [path.resolve() for path in files]
+        with pytest.raises(exp.ExperimentError, match=r"got 3 files for --rounds 4"):
+            parse(tmp_path, "--rounds", "4", replay=files)
+
+    def test_every_file_is_checked_before_any_command(self, tmp_path):
+        good = write_replay(tmp_path / "good.jsonl", 2)
+        bad = write_replay(tmp_path / "bad.jsonl", 2, system="You are a pirate.")
+        empty = tmp_path / "empty.jsonl"
+        empty.write_text("", encoding="utf-8")
+        for files in ([good, bad], [bad, good], [good, empty], [empty, good], [good, tmp_path / "absent.jsonl"]):
+            runner = RecipeRunner()
+            assert rft.main(arguments(tmp_path, files), runner=runner) == 2
+            assert runner.calls == [] and not (tmp_path / "results").exists()
+
+    def test_the_estimate_counts_each_rounds_own_replay_rows(self, tmp_path):
+        small, large = two_replays(tmp_path)
+        per_round, _ = make_recipe(parse(tmp_path, replay=[small, large]), RecipeRunner())
+        assert per_round._train_rows(2, None) - per_round._train_rows(1, None) == 5 - 2
+        uniform, _ = make_recipe(parse(tmp_path, replay=large), RecipeRunner())
+        assert uniform._train_rows(1, None) == per_round._train_rows(2, None)
+        costs = {line.label: line for line in per_round.pending_costs()}
+        assert costs["train-r2"].gpu_seconds - costs["train-r1"].gpu_seconds == pytest.approx(
+            rft.HF_TRAIN_SECONDS_PER_ROW * 3
+        )
+
+    @pytest.mark.parametrize("change", ["swapped", "second file replaced", "one file for both rounds"])
+    def test_resuming_with_other_replay_files_is_refused(self, tmp_path, change):
+        small, large = two_replays(tmp_path)
+        run(parse(tmp_path, replay=[small, large]))
+        files = {
+            "swapped": [large, small],
+            "second file replaced": [small, write_replay(tmp_path / "other.jsonl", 6)],
+            "one file for both rounds": [small],
+        }[change]
+        runner = RecipeRunner()
+        recipe, _ = make_recipe(parse(tmp_path, replay=files), runner)
+        with pytest.raises(exp.ExperimentError, match="different"):
+            recipe.run_recipe()
+        assert runner.calls == []
+
+    def test_a_per_round_folder_resumes_with_the_same_files_and_runs_nothing(self, tmp_path):
+        small, large = two_replays(tmp_path)
+        settings = parse(tmp_path, replay=[small, large])
+        run(settings)
+        code, runner, _ = run(settings)
+        assert code == 0 and runner.calls == []
+
+    def test_a_folder_started_with_one_file_refuses_a_per_round_resume(self, tmp_path):
+        small, large = two_replays(tmp_path)
+        run(parse(tmp_path, replay=small))
+        recipe, _ = make_recipe(parse(tmp_path, replay=[small, large]), RecipeRunner())
+        with pytest.raises(exp.ExperimentError, match="replay_by_round"):
+            recipe.run_recipe()
 
 
 class TestResume:
