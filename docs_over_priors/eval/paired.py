@@ -18,14 +18,14 @@ from pathlib import Path
 
 from docs_over_priors.catalog.in_place import MODULE
 from docs_over_priors.data_pipeline.jsonl import read_jsonl
-from docs_over_priors.eval import general_slice, humaneval
+from docs_over_priors.eval import general_slice, gsm8k, humaneval, mbpp_test
 from docs_over_priors.eval.code_update_arena import WILSON_Z
 from docs_over_priors.natural import evaluation as natural_evaluation
 
 DEFAULT_RESAMPLES = 100_000
 CUA_BENCHMARK = "code_update_arena"
 CUA_CONDITIONS = ("documented", "undocumented")
-PASS_BENCHMARKS = (general_slice.NAME, humaneval.NAME, natural_evaluation.NAME)
+PASS_BENCHMARKS = (general_slice.NAME, humaneval.NAME, natural_evaluation.NAME, mbpp_test.NAME, gsm8k.NAME)
 # Float noise between equal per-item means must not split one magnitude into two.
 MAGNITUDE_DIGITS = 9
 

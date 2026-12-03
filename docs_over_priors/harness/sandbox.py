@@ -111,12 +111,12 @@ def run_in_sandbox(
     return SandboxResult(status, detail[:MAX_DETAIL_CHARS], outcomes, time.monotonic() - started)
 
 
-def require_container() -> None:
-    """Refuse to run where the outer boundary is not a locked container; the child's own guards are not enough for numpy."""
+def require_container(items: str = "numpy items") -> None:
+    """Require the outer container boundary for code that must not run on the host."""
     if os.environ.get(numpy_surface.CONTAINER_MARKER) != "1":
         raise RuntimeError(
-            "numpy items run only inside the locked sandbox container (no network, read-only root filesystem, no "
-            f"secrets, unprivileged user), because numpy can reach raw process memory. Score them there and set "
+            f"{items} run only inside the locked sandbox container (no network, read-only root filesystem, no "
+            "secrets, unprivileged user). Score them there and set "
             f"{numpy_surface.CONTAINER_MARKER}=1 in its environment; the Modal images and HF Jobs set it already."
         )
 

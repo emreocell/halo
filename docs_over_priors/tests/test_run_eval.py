@@ -1143,7 +1143,14 @@ def test_external_accepts_a_comma_list_repeated_flags_and_no_duplicates():
         "general",
     ]
     assert parse(["--model", "m"]).external == []
-    assert set(run_eval.EXTERNAL_EVALS) == {"code_update_arena", "natural", "general", "humaneval"}
+    assert set(run_eval.EXTERNAL_EVALS) == {
+        "code_update_arena",
+        "natural",
+        "general",
+        "humaneval",
+        "mbpp_test",
+        "gsm8k",
+    }
     for bad in ("general,nope", ","):
         with pytest.raises(SystemExit):
             parse(["--model", "m", "--external", bad])
