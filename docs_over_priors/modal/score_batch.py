@@ -22,6 +22,7 @@ import modal
 from docs_over_priors.data_pipeline.jsonl import read_jsonl, write_jsonl
 from docs_over_priors.data_pipeline.records import validate_scoring_record
 from docs_over_priors.harness.numpy_surface import CONTAINER_MARKER
+from docs_over_priors.harness.pandas_surface import NUMPY_VERSION
 from docs_over_priors.harness.pandas_surface import VERSION as PANDAS_VERSION
 
 REPO_PACKAGE = Path(__file__).resolve().parents[1]
@@ -32,7 +33,7 @@ app = modal.App("halo-dop-score-batch")
 
 image = (
     modal.Image.debian_slim(python_version="3.12")
-    .pip_install("numpy", f"pandas=={PANDAS_VERSION}")
+    .pip_install(f"numpy=={NUMPY_VERSION}", f"pandas=={PANDAS_VERSION}")
     .env({CONTAINER_MARKER: "1"})
     .add_local_dir(
         str(REPO_PACKAGE),

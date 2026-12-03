@@ -41,6 +41,8 @@ from docs_over_priors.eval.settings import (
     DEFAULT_TEMPERATURE,
 )
 from docs_over_priors.harness.numpy_surface import CONTAINER_MARKER
+from docs_over_priors.harness.pandas_surface import NUMPY_VERSION
+from docs_over_priors.harness.pandas_surface import VERSION as PANDAS_VERSION
 from docs_over_priors.modal.gpu_memory import measure_gpu_memory
 
 HALO_IMAGE = "public.ecr.aws/whitecircle/halo:hopper-1.3.0"
@@ -62,6 +64,8 @@ app = modal.App("halo-dop-run-eval")
 image = (
     modal.Image.from_registry(HALO_IMAGE)
     .entrypoint([])
+    # The scoring pair of numpy and pandas items, the same as `score_batch` installs; Halo's lock pins an older numpy.
+    .pip_install(f"numpy=={NUMPY_VERSION}", f"pandas=={PANDAS_VERSION}")
     .env(
         {
             "PYTHONPATH": WORKSPACE,

@@ -141,15 +141,15 @@ def numpy_directory() -> str:
 
 @cache
 def pandas_directory() -> str:
-    """The directory holding the host's `pandas` package; raises RuntimeError unless it is the pinned release, since
-    expected values were computed with that one."""
+    """The directory holding the host's `pandas` package; raises RuntimeError unless pandas and numpy are the pinned
+    releases, since expected values were computed with that pair."""
     directory = _package_directory(pandas_surface.PACKAGE)
-    installed = importlib.metadata.version(pandas_surface.PACKAGE)
-    if installed != pandas_surface.VERSION:
-        raise RuntimeError(
-            f"pandas {installed} is installed, but pandas items are built and scored with pandas "
-            f"{pandas_surface.VERSION}; install pandas=={pandas_surface.VERSION}"
-        )
+    pins = {pandas_surface.PACKAGE: pandas_surface.VERSION, numpy_surface.PACKAGE: pandas_surface.NUMPY_VERSION}
+    installed = {package: importlib.metadata.version(package) for package in pins}
+    if installed != pins:
+        found = ", ".join(f"{package} {version}" for package, version in installed.items())
+        wanted = " ".join(f"{package}=={version}" for package, version in pins.items())
+        raise RuntimeError(f"{found} installed, but pandas items are built and scored with {wanted}; install {wanted}")
     return directory
 
 

@@ -5,16 +5,21 @@ Standalone on purpose (standard library only): the sandbox child imports this fi
 An item opts in by listing `pandas` and `numpy` among its imports. Candidate code sees `pandas` through a facade
 holding only `ALLOWED_NAMES`, and the AST screen refuses `BLOCKED_ATTRIBUTES` on any object. Methods hang off objects
 rather than the facade, so the child also hardens the real classes before the audit hook arms: it removes
-`REMOVED_METHODS` (expression evaluation, file and clipboard I/O, plotting) and makes every method that takes a
-function by name (`agg("sum")`) refuse a name outside `DISPATCH_NAMES`, because pandas resolves such a name with
-`getattr` on the object or on NumPy, which reaches private attributes at run time where the screen cannot see them.
-Everything numpy items cannot rule out at the Python level holds here too, so pandas items run only in the container.
+`REMOVED_METHODS` (expression evaluation, file and clipboard I/O, plotting), makes every method that takes a function
+by name (`agg("sum")`) refuse a name outside `DISPATCH_NAMES`, because pandas resolves such a name with `getattr` on the
+object or on NumPy, and stops attribute access by label from answering a private name (`series.__array_interface__`
+read off an index label), because NumPy looks its protocols up on the object at run time where the screen cannot see
+them. Everything numpy items cannot rule out at the Python level holds here too, so pandas items run only in the
+container.
 """
 
+import inspect
+
 PACKAGE = "pandas"
-# Expected values are computed with this release when items are built, and candidates are scored with it; Halo's
-# `uv.lock` pins the same one, so the training image needs no extra install.
+# Expected values are computed with this release, on `NUMPY_VERSION`, when items are built, and candidates are scored
+# with the same pair; the scoring images install both.
 VERSION = "2.3.3"
+NUMPY_VERSION = "2.5.5"
 
 ALLOWED_NAMES = frozenset(
     (
@@ -100,6 +105,8 @@ DISPATCH_METHODS = {
     "transform": "func",
 }
 DISPATCH_ALIASES = ("arg", "mapper")
+# Without a function these read every other keyword as a named aggregation: `name=func` or `name=(column, func)`.
+AGGREGATING_METHODS = frozenset({"agg", "aggregate"})
 # Reductions and transforms pandas itself names as strings (pivot_table's "mean", groupby kernels).
 DISPATCH_NAMES = frozenset(
     (
@@ -122,10 +129,18 @@ HARDENED_ROOTS = (
     ("pandas.core.window.rolling", "BaseWindow"),
     ("pandas.core.resample", "Resampler"),
 )
+# Methods that look a name they are given up with `getattr` only under some of those roots, on the object or on each
+# group's Series or resampler; elsewhere the same method takes labels (`DataFrame.filter`) or checks the name against a
+# fixed list (`Series.pct_change`, `DataFrame.fillna`).
+SCOPED_DISPATCH_METHODS = {
+    HARDENED_ROOTS[2]: {"filter": "func", "pct_change": "fill_method"},
+    HARDENED_ROOTS[4]: {"fillna": "method"},
+}
+SERIES = ("pandas.core.series", "Series")
 
 
 class Absent:
-    """A class attribute that reads as missing, for removed routes and for names an update renamed away."""
+    """A class attribute that reads as missing, for removed routes."""
 
     def __init__(self, name: str):
         self.name = name
@@ -134,34 +149,107 @@ class Absent:
         raise AttributeError(f"{getattr(owner, '__name__', 'object')!r} object has no attribute {self.name!r}")
 
 
-def check_function(value) -> None:
+def check_function(value, reserved: frozenset[str] = frozenset()) -> None:
     """Raise PermissionError when `value`, or a function name nested in a list, tuple or dict value, is a string
-    outside `DISPATCH_NAMES`; callables pass, since they give a candidate nothing it could not call itself."""
+    outside `DISPATCH_NAMES` or in `reserved`; callables pass, since they give a candidate nothing it could not call
+    itself."""
     if isinstance(value, str):
-        if value not in DISPATCH_NAMES:
+        if value not in DISPATCH_NAMES or value in reserved:
             raise PermissionError(f"sandbox: pandas function name {value!r} is not allowed")
     elif isinstance(value, dict):
         for item in value.values():
-            check_function(item)
+            check_function(item, reserved)
     elif isinstance(value, list | tuple):
         for item in value:
-            check_function(item)
+            check_function(item, reserved)
 
 
-def _guarded(method, keyword: str):
+def check_label(value) -> None:
+    """Raise PermissionError when `value`, or a string nested in a list, tuple or dict, starts with "_": an argument a
+    dispatching method passes on or reads as a label never names a private attribute."""
+    if isinstance(value, str):
+        if value.startswith("_"):
+            raise PermissionError(f"sandbox: pandas argument {value!r} is not allowed")
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            check_label(key)
+            check_label(item)
+    elif isinstance(value, list | tuple):
+        for item in value:
+            check_label(item)
+
+
+def check_call(
+    args: tuple,
+    kwargs: dict,
+    keyword: str,
+    declared: frozenset[str] = frozenset(),
+    *,
+    position: int = 0,
+    aggregates: bool = False,
+    pairs: bool = True,
+    reserved: frozenset[str] = frozenset(),
+) -> None:
+    """Raise PermissionError unless every argument of a dispatching method's call is safe to hand to pandas.
+
+    The function, passed at `position` or under `keyword` or an alias, goes through `check_function`. When an
+    aggregating method gets no function, pandas reads each keyword outside the method's `declared` parameters as a
+    named aggregation; a `(column, func)` pair checks its column with `check_label` and its function with
+    `check_function` when `pairs` holds (a Series reads both elements as functions, so it passes False), and any other
+    value goes through `check_function`. Every other positional argument and keyword value goes through `check_label`.
+    """
+    for index, value in enumerate(args):
+        if index == position:
+            check_function(value, reserved)
+        else:
+            check_label(value)
+    named = aggregates and (args[position] if len(args) > position else kwargs.get(keyword)) is None
+    for name, value in kwargs.items():
+        if name == keyword or name in DISPATCH_ALIASES:
+            check_function(value, reserved)
+        elif named and name not in declared:
+            if pairs and isinstance(value, tuple | list) and len(value) == 2:
+                check_label(value[0])
+                check_function(value[1], reserved)
+            else:
+                check_function(value, reserved)
+        else:
+            check_label(value)
+
+
+def _guarded(method, name: str, keyword: str, series: type, reserved: frozenset[str]):
+    parameters = list(inspect.signature(method).parameters.values())[1:]
+    declared = frozenset(
+        parameter.name
+        for parameter in parameters
+        if parameter.kind in (parameter.POSITIONAL_OR_KEYWORD, parameter.KEYWORD_ONLY)
+    )
+    names = [parameter.name for parameter in parameters]
+    position = next((names.index(alias) for alias in (keyword, *DISPATCH_ALIASES) if alias in names), 0)
+    aggregates = name in AGGREGATING_METHODS
+
     def guarded(self, *args, **kwargs):
-        if args:
-            check_function(args[0])
-        for name in (keyword, *DISPATCH_ALIASES):
-            check_function(kwargs.get(name))
-        # Named aggregation: `agg(total=("column", "sum"))` names its function second.
-        for value in kwargs.values():
-            if isinstance(value, tuple) and len(value) == 2:
-                check_function(value[1])
+        pairs = not isinstance(self, series)
+        check_call(
+            args, kwargs, keyword, declared, position=position, aggregates=aggregates, pairs=pairs, reserved=reserved
+        )
         return method(self, *args, **kwargs)
 
     guarded.__name__, guarded.__qualname__, guarded.__doc__ = method.__name__, method.__qualname__, method.__doc__
     return guarded
+
+
+def public_attribute_lookup(lookup):
+    """`lookup`, a class's `__getattr__`, made to refuse a name that starts with "_" before it falls back to a row or
+    column label; pandas reads only public names that way, and every NumPy protocol name is private."""
+
+    def __getattr__(self, name: str):
+        if name.startswith("_"):
+            raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+        return lookup(self, name)
+
+    __getattr__.__qualname__, __getattr__.__doc__ = lookup.__qualname__, lookup.__doc__
+    return __getattr__
 
 
 def hardened_classes(modules) -> list[type]:
@@ -180,20 +268,33 @@ def _no_frame_walk() -> int:
     return 1
 
 
-def harden(modules) -> None:
-    """Remove `REMOVED_METHODS` from the pandas classes, guard their dispatch methods and drop the frame walk of
-    pandas' warnings; run before the hook arms."""
+def harden(modules, reserved: frozenset[str] = frozenset()) -> None:
+    """Remove `REMOVED_METHODS` from the pandas classes, guard their dispatch methods, make their label lookups refuse
+    private names and drop the frame walk of pandas' warnings; run before the hook arms.
+
+    `reserved` names the methods candidate code sees updated (the shim's class patches): pandas would look such a name
+    up on the released class, so no dispatching method accepts it, a group's included, since `pivot_table` and
+    `crosstab` look their aggregation name up on each column Series once the group has aggregated.
+    """
     walker = getattr(modules[STACK_LEVEL_MODULE], STACK_LEVEL_FUNCTION)
     for name, module in list(modules.items()):
         if name.partition(".")[0] == PACKAGE and getattr(module, STACK_LEVEL_FUNCTION, None) is walker:
             setattr(module, STACK_LEVEL_FUNCTION, _no_frame_walk)
+    series = getattr(modules[SERIES[0]], SERIES[1])
+    scoped = [(getattr(modules[module], name), methods) for (module, name), methods in SCOPED_DISPATCH_METHODS.items()]
     for cls in hardened_classes(modules):
         for name in REMOVED_METHODS:
             if name in vars(cls) or hasattr(cls, name):
                 setattr(cls, name, Absent(name))
-        for name, keyword in DISPATCH_METHODS.items():
+        dispatching = dict(DISPATCH_METHODS)
+        for root, methods in scoped:
+            if issubclass(cls, root):
+                dispatching.update(methods)
+        for name, keyword in dispatching.items():
             if name in vars(cls):
-                setattr(cls, name, _guarded(vars(cls)[name], keyword))
+                setattr(cls, name, _guarded(vars(cls)[name], name, keyword, series, reserved))
+        if "__getattr__" in vars(cls):
+            cls.__getattr__ = public_attribute_lookup(vars(cls)["__getattr__"])
 
 
 class _Discard:

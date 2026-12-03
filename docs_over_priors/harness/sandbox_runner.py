@@ -13,6 +13,7 @@ candidate cannot reach (rebinding this module's `report` hands it over), so the 
 does not treat it as proof of anything.
 """
 
+import ast
 import builtins
 import importlib
 import io
@@ -109,6 +110,9 @@ FRAME_ATTRIBUTES = frozenset({"ag_frame", "cr_frame", "f_back", "gi_frame", "tb_
 HIDDEN_NAMES = frozenset({"Formatter", "ForwardRef", "attrgetter", "get_type_hints", "methodcaller"})
 FACADE_PATCHES = "_FACADE_PATCHES"
 CLASS_PATCHES = "_CLASS_PATCHES"
+# The builtin candidate code reads a class-patched method through once `MethodReads` has rewritten it; a dunder, so the
+# screen keeps candidate code from naming it.
+METHOD_LOOKUP = "__patched_method__"
 
 
 class DiscardSink(io.TextIOBase):
@@ -141,8 +145,8 @@ def isolate_stdio():
 
 
 def preload(allowed_imports, numpy_request, pandas_request):
-    """Import everything candidate code may import, then run NumPy's and pandas' first-use work and harden pandas,
-    before the audit hook arms.
+    """Import everything candidate code may import, then run NumPy's and pandas' first-use work, before the audit hook
+    arms.
 
     NumPy and pandas live outside the child's interpreter paths, so their directories are on `sys.path` only while
     this runs; once the hook is armed no import happens at all. Warnings are dropped: writing one imports `linecache`
@@ -158,7 +162,6 @@ def preload(allowed_imports, numpy_request, pandas_request):
         numpy_surface.warm_up(sys.modules[numpy_surface.PACKAGE])
     if pandas_request is not None:
         pandas_surface.warm_up(sys.modules[pandas_surface.PACKAGE])
-        pandas_surface.harden(sys.modules)
     for directory in directories:
         sys.path.remove(directory)
 
@@ -177,7 +180,7 @@ def load_shim(source):
     standard library's own callers of a patched function are unaffected. Methods
     have no module view to patch, so a shim that updates one maps the module to
     the dotted path of its class (`DataFrame`, `Series.str`) and that to the
-    methods it adds and hides; `apply_class_patches` sets them on the real class.
+    methods it adds and hides; `MethodPatches` shows them to candidate code alone.
     """
     module = types.ModuleType("lib_api")
     exec(compile(source, "lib_api.py", "exec"), module.__dict__)
@@ -185,17 +188,83 @@ def load_shim(source):
     return module.__dict__.get(FACADE_PATCHES, {}), module.__dict__.get(CLASS_PATCHES, {})
 
 
-def apply_class_patches(class_patches):
-    """Put each patched method on its real class and make each hidden one read as missing; before the hook arms."""
-    for module, classes in class_patches.items():
-        for path, (added, hidden) in classes.items():
-            owner = sys.modules[module]
-            for part in path.split("."):
-                owner = getattr(owner, part)
-            for name, method in added.items():
-                setattr(owner, name, method)
-            for name in hidden:
-                setattr(owner, name, pandas_surface.Absent(name))
+class MethodPatches:
+    """The methods class patches add and hide, as candidate code alone sees them.
+
+    The real classes stay as released, so pandas' own callers of a patched method (`Series.combine_first` calls
+    `mask`) keep its released behaviour. Candidate code reads every patched name through `lookup`: `compile_candidate`
+    rewrites each `x.name` it holds, `hasattr` asks the same, and the dispatching methods refuse the names (see
+    `pandas_surface.harden`), since pandas would look them up on the released class.
+    """
+
+    def __init__(self, class_patches):
+        self.owners: dict[str, list[tuple[type, object]]] = {}
+        for module, classes in class_patches.items():
+            for path, (added, hidden) in classes.items():
+                owner = sys.modules[module]
+                for part in path.split("."):
+                    owner = getattr(owner, part)
+                for name, method in added.items():
+                    self.owners.setdefault(name, []).append((owner, method))
+                for name in hidden:
+                    self.owners.setdefault(name, []).append((owner, None))
+        self.names = frozenset(self.owners)
+
+    def lookup(self, obj, name):
+        """`obj.name` as candidate code sees it: a patched method bound to an instance of its class or plain on the
+        class, AttributeError for a hidden one, and the usual attribute for anything else."""
+        is_class = isinstance(obj, type)
+        for owner, method in self.owners.get(name, ()):
+            if issubclass(obj, owner) if is_class else isinstance(obj, owner):
+                if method is None:
+                    kind = obj if is_class else type(obj)
+                    raise AttributeError(f"{kind.__name__!r} object has no attribute {name!r}")
+                return method if is_class else types.MethodType(method, obj)
+        return getattr(obj, name)
+
+    def has(self, obj, name):
+        """`hasattr` over `lookup`."""
+        try:
+            self.lookup(obj, name)
+        except AttributeError:
+            return False
+        return True
+
+
+class MethodReads(ast.NodeTransformer):
+    """Rewrites every read `x.name` of a patched method name into `METHOD_LOOKUP(x, "name")`.
+
+    What cannot go through the lookup is a SyntaxError: a class pattern that reads such a name
+    (`case Series(shift=f)`), and an assignment or deletion of one, augmented ones included, which read or replace the
+    released attribute (`s.shift |= x`).
+    """
+
+    def __init__(self, names: frozenset[str]):
+        self.names = names
+
+    def visit_Attribute(self, node):
+        self.generic_visit(node)
+        if node.attr not in self.names:
+            return node
+        if not isinstance(node.ctx, ast.Load):
+            raise SyntaxError(f"assigning or deleting the updated method {node.attr!r} is not allowed")
+        call = ast.Call(ast.Name(METHOD_LOOKUP, ast.Load()), [node.value, ast.Constant(node.attr)], [])
+        return ast.copy_location(call, node)
+
+    def visit_MatchClass(self, node):
+        self.generic_visit(node)
+        for name in node.kwd_attrs:
+            if name in self.names:
+                raise SyntaxError(f"a class pattern cannot read the updated method {name!r}")
+        return node
+
+
+def compile_candidate(source, method_patches):
+    """The candidate's code object, its reads of patched method names rewritten when there are any."""
+    if not method_patches.names:
+        return compile(source, "candidate.py", "exec")
+    tree = MethodReads(method_patches.names).visit(ast.parse(source, "candidate.py"))
+    return compile(ast.fix_missing_locations(tree), "candidate.py", "exec")
 
 
 def arm_audit_hook():
@@ -262,7 +331,7 @@ def build_facades(allowed, patches, allowlists):
     return facade
 
 
-def build_namespace(allowed, patches, allowlists):
+def build_namespace(allowed, patches, allowlists, method_patches):
     facade = build_facades(allowed, patches, allowlists)
     namespace = {"__name__": "candidate"}
 
@@ -286,6 +355,9 @@ def build_namespace(allowed, patches, allowlists):
 
     safe_builtins = {name: value for name, value in vars(builtins).items() if name not in REMOVED_BUILTINS}
     safe_builtins["__import__"] = guarded_import
+    if method_patches.names:
+        safe_builtins[METHOD_LOOKUP] = method_patches.lookup
+        safe_builtins["hasattr"] = method_patches.has
     namespace["__builtins__"] = safe_builtins
     return namespace
 
@@ -310,15 +382,15 @@ def run_calls(solve, calls, conversions):
     return outcomes
 
 
-def execute(request, patches, conversions):
+def execute(request, patches, method_patches, conversions):
     allowlists = {}
     for package in (numpy_surface.PACKAGE, pandas_surface.PACKAGE):
         if request[package] is not None:
             added = patches.get(package, ({}, ()))[0]
             allowlists[package] = frozenset(request[package]["names"]) | frozenset(added)
-    namespace = build_namespace(frozenset(request["allowed_imports"]), patches, allowlists)
+    namespace = build_namespace(frozenset(request["allowed_imports"]), patches, allowlists, method_patches)
     try:
-        code = compile(request["candidate"], "candidate.py", "exec")
+        code = compile_candidate(request["candidate"], method_patches)
     except BaseException as error:  # aqg: top-level boundary - reported as a load failure
         return {"status": "load_error", "detail": describe_error(error)}
     arm_audit_hook()
@@ -346,9 +418,11 @@ def main():
     result_fd = isolate_stdio()
     preload(frozenset(request["allowed_imports"]), request["numpy"], request["pandas"])
     patches, class_patches = load_shim(request["shim"])
-    apply_class_patches(class_patches)
+    method_patches = MethodPatches(class_patches)
+    if request["pandas"] is not None:
+        pandas_surface.harden(sys.modules, method_patches.names)
     try:
-        payload = execute(request, patches, result_types())
+        payload = execute(request, patches, method_patches, result_types())
     except BaseException as error:  # aqg: top-level boundary - e.g. a result that cannot be serialized
         payload = {"status": "load_error", "detail": describe_error(error)}
     report(result_fd, nonce, payload)

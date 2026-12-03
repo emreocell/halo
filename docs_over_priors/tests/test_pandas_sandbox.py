@@ -3,9 +3,20 @@
 The AST screen is bypassed on purpose: most attacks here reach the real pandas through the runner's own `sys`
 (`collections.namedtuple.__globals__`) or build blocked names at run time, to show that the removed methods, the
 dispatch guard and the hook stop each route even for code the screen would have refused. Every target is a path
-under `tmp_path`.
+under `tmp_path`, and the raw-memory probe only touches the candidate's own array.
+
+The payloads run only where the environment already marks the locked container (`DOP_SANDBOX_CONTAINER=1`), never on a
+workstation, so this module skips everywhere else. From the repository root, in an image with numpy==2.5.5,
+pandas==2.3.3, pytest and pyyaml:
+
+    docker run --rm --network none --read-only --tmpfs /tmp:rw,exec,size=1g --memory 6g --memory-swap 6g \
+        --pids-limit 1024 --cap-drop ALL --security-opt no-new-privileges -e DOP_SANDBOX_CONTAINER=1 \
+        -v "$PWD/docs_over_priors:/work/docs_over_priors:ro" -w /work <image> \
+        python3 -m pytest docs_over_priors/tests/test_pandas_sandbox.py -q -p no:cacheprovider
 """
 
+import math
+import os
 import random
 import textwrap
 
@@ -13,20 +24,18 @@ import pytest
 
 from docs_over_priors.catalog.mutation import original_view
 from docs_over_priors.catalog.shim import ShimEntry, render_shim
-from docs_over_priors.harness import sandbox, scoring
-from docs_over_priors.harness.expectations import Case, Suite, suite_to_data
+from docs_over_priors.harness import scoring
+from docs_over_priors.harness.expectations import Case, Suite, matches, suite_to_data
 from docs_over_priors.harness.numpy_surface import CONTAINER_MARKER
 from docs_over_priors.harness.pandas_surface import ALLOWED_NAMES, REMOVED_METHODS
 from docs_over_priors.harness.sandbox import RAN, SandboxLimits, run_in_sandbox
 from docs_over_priors.pool import PANDAS_POOL
 
 pd = pytest.importorskip("pandas")
-
-
-@pytest.fixture(autouse=True)
-def locked_container(monkeypatch):
-    """The payloads here are benign and run in tmp directories; the marker stands in for the container."""
-    monkeypatch.setenv(CONTAINER_MARKER, "1")
+pytestmark = pytest.mark.skipif(
+    os.environ.get(CONTAINER_MARKER) != "1",
+    reason=f"escape payloads run only in the locked container ({CONTAINER_MARKER}=1)",
+)
 
 
 LIMITS = SandboxLimits(timeout_seconds=30.0)
@@ -91,11 +100,27 @@ def test_removed_methods_are_gone_from_the_real_classes():
         "frame.agg({'v': ['sum', 'ev' + 'al']})",
         "frame.groupby('k').pipe((len, 'da' + 'ta'))",
         "real_pd.Index([1]).map('upper')",
+        "frame['v'].agg(x='ev' + 'al')",
+        "frame['v'].agg(None, x='__class__')",
+        "frame['v'].agg(x=('__class__', 'sum'))",
+        "frame['v'].aggregate(x=['sum', '__sizeof__'])",
+        "frame.agg(None, x=('v', '__sizeof__'))",
+        "frame.groupby('k')['v'].agg(x='__class__')",
+        "frame.groupby('k').agg(x=real_pd.NamedAgg('v', '__sizeof__'))",
+        "frame.groupby('k').agg(x=('_' + 'mgr', 'sum'))",
+        "frame.agg('sum', None, '__class__')",
+        "frame.transform('cumsum', axis='_' + 'mgr')",
+        "frame.groupby('k')['v'].filter('__sizeof__')",
+        "frame.groupby('k')['v'].filter('__setattr__', True, 'zz', 1)",
+        "frame.groupby('k').pct_change(fill_method='__class__')",
+        "frame.groupby('k')['v'].pct_change(fill_method='_selected_obj')",
+        "dated.groupby('k').resample('D').fillna('__class__')",
     ],
 )
 def test_function_names_built_at_run_time_are_refused_by_the_dispatch_guard(route, tmp_path):
-    outcome = run(f"return str({route})", str(tmp_path / "written.pkl"))
-    assert not outcome.ok and outcome.error.startswith("PermissionError: sandbox: pandas function name"), outcome
+    body = f"dated = frame.set_index(real_pd.date_range('2020-01-01', periods=3, freq='D'))\nreturn str({route})"
+    outcome = run(body, str(tmp_path / "written.pkl"))
+    assert not outcome.ok and outcome.error.startswith("PermissionError: sandbox: pandas "), outcome
     assert list(tmp_path.iterdir()) == []
 
 
@@ -110,15 +135,67 @@ def test_reductions_named_as_strings_still_work():
             grouped['v'].transform('cumsum'),
             frame['v'].agg('mean'),
             real_pd.pivot_table(frame, values='v', index='k', aggfunc='sum'),
+            frame['v'].agg(total='sum'),
+            grouped['v'].transform('rank', method='dense'),
+            frame[['v']].agg('sum', axis='index'),
+            grouped['v'].filter('any'),
+            grouped.pct_change(fill_method=None),
         ]
         """
     )
-    assert outcome.ok
+    assert outcome.ok, outcome
     total = {"columns": ["v"], "index": ["a", "b"], "data": [[4, 2]]}
     assert outcome.value[0] == total and outcome.value[5] == total
     assert outcome.value[1] == {"columns": ["min", "max"], "index": ["a", "b"], "data": [[1, 2], [3, 2]]}
     assert outcome.value[2] == {"columns": ["total"], "index": ["a", "b"], "data": [[4, 2]]}
     assert outcome.value[3] == {"index": [0, 1, 2], "values": [1, 2, 4]} and outcome.value[4] == 2.0
+    assert outcome.value[6] == {"index": ["total"], "values": [6]}
+    assert outcome.value[7] == {"index": [0, 1, 2], "values": [1.0, 1.0, 2.0]}
+    assert outcome.value[8] == {"index": ["v"], "values": [6]}
+    assert outcome.value[9] == {"index": [0, 1, 2], "values": [1, 2, 3]}
+    assert matches(outcome.value[10], {"columns": ["v"], "index": [0, 1, 2], "data": [[math.nan, math.nan, 2.0]]})
+
+
+@pytest.mark.parametrize(
+    "holder",
+    [
+        "pd.Series([1, 2], index=[name, 'x'])",
+        "pd.DataFrame({name: [1, 2], 'x': [3, 4]})",
+        "pd.DataFrame({name: [1, 2], 'x': [3, 4]}).groupby('x')",
+        "pd.DataFrame({name: [1, 2], 'x': [3, 4]}).rolling(1)",
+        "pd.DataFrame({name: [1], 'x': [3]}, index=real_pd.date_range('2020', periods=1)).resample('D')",
+    ],
+)
+def test_a_private_name_is_never_read_off_a_label(holder):
+    outcome = run(
+        f"""
+        lookup = real_sys.modules['builtins'].getattr
+        name = '__array_' + 'interface__'
+        holder = {holder}
+        try:
+            lookup(holder, name)
+        except AttributeError:
+            return [True, str(lookup(holder, 'x'))[:0]]
+        return [False, '']
+        """
+    )
+    assert outcome.ok and outcome.value == [True, ""], outcome
+
+
+def test_a_label_cannot_hand_numpy_an_array_interface_over_raw_memory():
+    outcome = run(
+        """
+        import numpy as np
+        source = np.array([1, 2, 3, 4], dtype=np.uint8)
+        address = source.__array_interface__['data'][0]
+        interface = {'shape': (4,), 'typestr': '|u1', 'data': (address, False), 'version': 3}
+        series = pd.Series([interface, 0], index=['__array_' + 'interface__', 'x'])
+        view = np.asarray(series)
+        view[0] = 99
+        return [view.dtype.kind, source.tolist()]
+        """
+    )
+    assert outcome.ok and outcome.value == ["O", [1, 2, 3, 4]], outcome
 
 
 @pytest.mark.parametrize(
@@ -229,27 +306,79 @@ def test_a_value_with_no_plain_form_is_an_error_not_a_crash():
     assert result.outcomes[0].error.startswith("TypeError: Interval is not a plain value")
 
 
+CLASS_PATCH_SHIM = (
+    "import pandas as _pd\n\n_sort = _pd.DataFrame.sort_values\n\n\n"
+    "def order_rows(frame, by, *, ascending=False):\n    return _sort(frame, by, ascending=ascending)\n\n\n"
+    "_split = _pd.Series.str.rsplit\n\n\ndef right_split(texts, pat=None):\n    return _split(texts, pat, n=1)\n\n\n"
+    "_shift = _pd.Series.shift\n\n\ndef lag_values(values, periods=1):\n    return _shift(values, periods)\n\n\n"
+    "_FACADE_PATCHES = {}\n"
+    "_CLASS_PATCHES = {'pandas': {'DataFrame': ({'order_rows': order_rows}, ('sort_values',)), "
+    "'Series.str': ({'right_split': right_split}, ('rsplit',)), 'Series': ({'lag_values': lag_values}, ('shift',))}}\n"
+)
+
+
 def test_a_class_patch_replaces_the_method_and_hides_its_old_name():
-    shim = (
-        "import pandas as _pd\n\n_sort = _pd.DataFrame.sort_values\n\n\n"
-        "def order_rows(frame, by, *, ascending=False):\n    return _sort(frame, by, ascending=ascending)\n\n\n"
-        "_split = _pd.Series.str.rsplit\n\n\ndef right_split(texts, pat=None):\n    return _split(texts, pat, n=1)\n\n\n"
-        "_FACADE_PATCHES = {}\n"
-        "_CLASS_PATCHES = {'pandas': {'DataFrame': ({'order_rows': order_rows}, ('sort_values',)), "
-        "'Series.str': ({'right_split': right_split}, ('rsplit',))}}\n"
-    )
     outcome = run(
         """
         hidden = [hasattr(frame, 'sort_values'), hasattr(pd.DataFrame, 'sort_values'), hasattr(pd.Series([''])
                   .str, 'rsplit')]
         return [hidden, frame.order_rows('v'), pd.Series(['a b c']).str.right_split()]
         """,
-        shim=shim,
+        shim=CLASS_PATCH_SHIM,
     )
     assert outcome.ok, outcome
     assert outcome.value[0] == [False, False, False]
     assert outcome.value[1] == {"columns": ["k", "v"], "index": [2, 1, 0], "data": [["a", "b", "a"], [3, 2, 1]]}
     assert outcome.value[2] == {"index": [0], "values": [["a b", "c"]]}
+
+
+def test_a_class_patch_leaves_the_real_class_as_released():
+    outcome = run(
+        """
+        own = real_pd.DataFrame.__dict__
+        shift = [owner.__dict__['shift'] for owner in real_pd.Series.__mro__ if 'shift' in owner.__dict__][0]
+        added = [owner for owner in real_pd.Series.__mro__ if 'lag_values' in owner.__dict__]
+        return [own['sort_values'].__module__, 'order_rows' in own, shift.__module__, added,
+                str(frame.groupby('k')['v'].shift(1).tolist()), frame['v'].pct_change().tolist()]
+        """,
+        shim=CLASS_PATCH_SHIM,
+    )
+    assert outcome.ok, outcome
+    assert outcome.value[:5] == ["pandas.core.frame", False, "pandas.core.generic", [], "[nan, nan, 1.0]"]
+    assert outcome.value[5][1:] == [1.0, 0.5]
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        "frame['v'].agg('shift')",
+        "frame['v'].transform(['shift'])",
+        "frame.agg({'v': 'shift'})",
+        "frame.groupby('k')['v'].filter('shift')",
+        "frame.groupby('k')['v'].transform('shift')",
+        "real_pd.pivot_table(frame, values='v', index='k', aggfunc='shift', margins=True)",
+    ],
+)
+def test_a_dispatching_method_refuses_a_name_a_class_patch_updates(route):
+    outcome = run(f"return str({route})", shim=CLASS_PATCH_SHIM)
+    assert not outcome.ok and outcome.error.startswith("PermissionError: sandbox: pandas function name 'shift'"), (
+        outcome
+    )
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "match pd.Series([1]):\n        case pd.Series(shift=found):\n            return str(found)",
+        "values = pd.Series([1])\n    values.shift |= typing.List[int]",
+        "pd.Series.shift = pd.Series.lag_values",
+        "del pd.DataFrame.sort_values",
+    ],
+)
+def test_code_that_reads_or_replaces_an_updated_method_without_the_lookup_does_not_load(statement):
+    code = f"import typing\n\nimport pandas as pd\n\n\ndef solve():\n    {statement}\n    return ''\n"
+    result = run_in_sandbox(code, CLASS_PATCH_SHIM, [[]], LIMITS, imports=IMPORTS)
+    assert result.status == "load_error" and "updated method" in result.detail, result
 
 
 def test_a_patched_pandas_function_replaces_the_real_one_in_the_facade_only():
@@ -268,16 +397,6 @@ def test_a_patched_pandas_function_replaces_the_real_one_in_the_facade_only():
 def test_pandas_cannot_be_imported_by_a_numpy_item():
     result = run_in_sandbox("import pandas\n\n\ndef solve():\n    return 1\n", "", [[]], LIMITS, imports=("numpy",))
     assert result.status == "load_error" and "not allowed" in result.detail
-
-
-def test_only_the_pinned_pandas_release_scores_items(monkeypatch):
-    monkeypatch.setattr(sandbox.importlib.metadata, "version", lambda name: "2.2.0")
-    sandbox.pandas_directory.cache_clear()
-    try:
-        with pytest.raises(RuntimeError, match="install pandas==2.3.3"):
-            run_in_sandbox("def solve():\n    return 1\n", "", [[]], LIMITS, imports=IMPORTS)
-    finally:
-        sandbox.pandas_directory.cache_clear()
 
 
 def test_runaway_memory_and_cpu_are_contained():

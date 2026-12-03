@@ -1,9 +1,15 @@
 """pandas is opt-in: nothing imports it unless the item's suite asks, and the screen refuses its routes out.
 
-These tests need no pandas installation; the ones that run candidate code are in `test_pandas_sandbox`.
+Only the hardening tests need pandas installed, and they run no candidate code; the ones that do are in
+`test_pandas_sandbox`.
 """
 
 import argparse
+import json
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
 
 import pytest
 
@@ -18,6 +24,7 @@ from docs_over_priors.build.splits import (
     split_pairs,
 )
 from docs_over_priors.catalog.hidden_tests import suite_imports
+from docs_over_priors.harness import sandbox
 from docs_over_priors.harness.expectations import Case, Suite, suite_from_data, suite_to_data
 from docs_over_priors.harness.numpy_surface import CONTAINER_MARKER
 from docs_over_priors.harness.pandas_surface import (
@@ -25,9 +32,13 @@ from docs_over_priors.harness.pandas_surface import (
     BLOCKED_ATTRIBUTES,
     DISPATCH_METHODS,
     DISPATCH_NAMES,
+    NUMPY_VERSION,
     REMOVED_METHODS,
+    VERSION,
     Absent,
+    check_call,
     check_function,
+    public_attribute_lookup,
 )
 from docs_over_priors.harness.sandbox import run_in_sandbox
 from docs_over_priors.harness.scoring import score_code
@@ -36,6 +47,32 @@ from docs_over_priors.pool import NUMPY_POOL, PANDAS_POOL, POOL
 
 PANDAS_IMPORTS = ALLOWED_IMPORTS | {"numpy", "pandas"}
 CASES = (Case(([1, 2],), [1, 3]),)
+REPO_ROOT = Path(__file__).resolve().parents[2]
+# Run in a fresh interpreter, since `harden` changes the real pandas classes: NumPy reads `__array_interface__` off a
+# Series that holds an interface dict under that index label (here over a 1-byte buffer, not an address) until then.
+HARDEN_PROBE = textwrap.dedent(
+    """
+    import json, sys
+    import numpy as np
+    import pandas as pd
+    from docs_over_priors.harness import pandas_surface
+
+    interface = {"shape": (1,), "typestr": "|u1", "data": b"\\x07", "version": 3}
+    series = pd.Series([interface, 0], index=["__array_interface__", "x"])
+    frame = pd.DataFrame({"__array_struct__": [1, 2], "x": [3, 4]})
+    before = np.asarray(series).dtype.kind
+    pandas_surface.harden(sys.modules)
+    lookups = {
+        cls.__qualname__: vars(cls)["__getattr__"].__code__ is pandas_surface.public_attribute_lookup(len).__code__
+        for cls in pandas_surface.hardened_classes(sys.modules)
+        if "__getattr__" in vars(cls)
+    }
+    holders = (series, frame, frame.groupby("x"), frame.rolling(1))
+    private = [hasattr(holder, name) for holder in holders for name in ("__array_interface__", "__array_struct__")]
+    public = [series.x, frame.x.tolist(), frame.groupby("x").x.sum().tolist(), frame.rolling(1).x.sum().tolist()]
+    print(json.dumps([before, np.asarray(series).dtype.kind, lookups, private, public]))
+    """
+)
 
 
 def violations(source: str, allowed: frozenset[str] = PANDAS_IMPORTS) -> list[str]:
@@ -128,6 +165,98 @@ def test_check_function_refuses_names_outside_the_dispatch_list(function):
 @pytest.mark.parametrize("function", ["sum", ["sum", "max"], {"a": "mean", "b": ["min", "count"]}, len, None, 3])
 def test_check_function_lets_reductions_and_callables_through(function):
     check_function(function)
+
+
+# (args, kwargs, pairs): a call pandas would resolve a private, removed or reserved name from.
+REFUSED_CALLS = [
+    ((), {"x": "query"}, False),
+    ((None,), {"x": "__class__"}, False),
+    ((), {"x": ("__class__", "sum")}, False),
+    ((), {"x": ["sum", "__sizeof__"]}, False),
+    ((), {"x": "__class__"}, True),
+    ((), {"x": ("v", "__sizeof__")}, True),
+    ((), {"x": ("_mgr", "sum")}, True),
+    ((), {"func": "eval"}, True),
+    ((), {"arg": "__class__"}, True),
+    (("sum", None, "__class__"), {}, True),
+    (("sum",), {"axis": "_mgr"}, True),
+    (("sum",), {"weights": ["a", "_b"]}, True),
+    (("shift",), {}, True),
+    ((), {"x": ("v", "shift")}, True),
+]
+ALLOWED_CALLS = [
+    (("sum",), {"axis": "index"}, True),
+    (("sum", "columns"), {}, True),
+    (("rank",), {"method": "dense"}, True),
+    ((), {"total": ("v", "sum"), "axis": "index"}, True),
+    ((None,), {"total": "sum"}, False),
+    ((["sum", "max"],), {}, False),
+    ((len, 0), {"key": "value"}, True),
+]
+
+
+@pytest.mark.parametrize(("args", "kwargs", "pairs"), REFUSED_CALLS)
+def test_a_dispatching_call_is_checked_in_every_argument(args, kwargs, pairs):
+    with pytest.raises(PermissionError, match="sandbox: pandas"):
+        check_call(
+            args, kwargs, "func", frozenset({"axis"}), aggregates=True, pairs=pairs, reserved=frozenset({"shift"})
+        )
+
+
+@pytest.mark.parametrize(("args", "kwargs", "pairs"), ALLOWED_CALLS)
+def test_named_aggregations_labels_and_options_pass_the_dispatch_check(args, kwargs, pairs):
+    check_call(args, kwargs, "func", frozenset({"axis"}), aggregates=True, pairs=pairs, reserved=frozenset({"shift"}))
+
+
+def test_the_function_is_checked_at_its_own_position():
+    check_call((1, "ffill", None, "D"), {}, "fill_method", position=1)
+    for args in ((1, "__class__"), (1, "ffill", None, "_freq")):
+        with pytest.raises(PermissionError, match="sandbox: pandas"):
+            check_call(args, {}, "fill_method", position=1)
+
+
+def test_keywords_are_named_aggregations_only_without_a_function():
+    check_call(("sum",), {"x": "query"}, "func", aggregates=True)
+    check_call((), {"x": "query"}, "func", aggregates=False)
+    with pytest.raises(PermissionError, match="'query'"):
+        check_call((), {"x": "query"}, "func", aggregates=True)
+
+
+def test_a_label_lookup_answers_public_names_only():
+    pd = pytest.importorskip("pandas")
+    released = pd.Series.__getattr__
+    series = pd.Series([{"data": 1}, 2], index=["__array_interface__", "ok"])
+    assert released(series, "__array_interface__") == {"data": 1}
+    lookup = public_attribute_lookup(released)
+    with pytest.raises(AttributeError, match="'Series' object has no attribute '__array_interface__'"):
+        lookup(series, "__array_interface__")
+    assert lookup(series, "ok") == 2
+
+
+def test_hardening_stops_numpy_reading_a_protocol_off_a_label():
+    pytest.importorskip("pandas")
+    probe = subprocess.run(
+        [sys.executable, "-c", HARDEN_PROBE], cwd=REPO_ROOT, capture_output=True, text=True, check=True, timeout=120
+    )
+    before, after, lookups, private, public = json.loads(probe.stdout)
+    assert (before, after) == ("u", "O")
+    assert lookups == {"NDFrame": True, "GroupBy": True, "BaseWindow": True, "Resampler": True}
+    assert private == [False] * 8
+    assert public == [0, [3, 4], [3, 4], [3.0, 4.0]]
+
+
+def test_only_the_pinned_pandas_and_numpy_releases_score_items(monkeypatch):
+    monkeypatch.setenv(CONTAINER_MARKER, "1")
+    pins = f"install pandas=={VERSION} numpy=={NUMPY_VERSION}"
+    assert (VERSION, NUMPY_VERSION) == ("2.3.3", "2.5.5")
+    for stale in ({"pandas": "2.2.0", "numpy": NUMPY_VERSION}, {"pandas": VERSION, "numpy": "2.4.6"}):
+        monkeypatch.setattr(sandbox.importlib.metadata, "version", stale.get)
+        sandbox.pandas_directory.cache_clear()
+        try:
+            with pytest.raises(RuntimeError, match=pins):
+                run_in_sandbox("def solve():\n    return 1\n", "", [[]], imports=("numpy", "pandas"))
+        finally:
+            sandbox.pandas_directory.cache_clear()
 
 
 def test_an_absent_attribute_reads_as_missing():

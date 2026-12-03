@@ -2,6 +2,7 @@
 
 import copy
 import inspect
+import math
 import random
 from concurrent.futures import ThreadPoolExecutor
 
@@ -29,6 +30,7 @@ from docs_over_priors.harness import wire
 from docs_over_priors.harness.expectations import matches, suite_from_data
 from docs_over_priors.harness.numpy_surface import CONTAINER_MARKER
 from docs_over_priors.harness.pandas_surface import ALLOWED_NAMES
+from docs_over_priors.harness.sandbox import RAN, SandboxLimits, run_in_sandbox
 from docs_over_priors.harness.scoring import score_code
 from docs_over_priors.pool import NUMPY_POOL, PANDAS_BY_NAME, PANDAS_LIBRARY, PANDAS_POOL, POOL, pool_of
 
@@ -319,6 +321,91 @@ def test_a_renamed_method_is_gone_under_the_update_and_back_without_it():
     result = score_code(item.mutated.naive_solution, item.mutated.shim_source, item.mutated.tests)
     assert "AttributeError" in result.detail and "value_counts" in result.detail
     assert score_code(item.control.reference_solution, item.control.shim_source, item.control.tests).passed
+
+
+# Class patches shaped like the families' updates: an argument reorder replaces `mask` and `replace` under their own
+# names, and renames hide `shift` and `value_counts`.
+UPDATED_SERIES_SHIM = """
+import pandas as _pd
+
+_mask = _pd.Series.mask
+_replace = _pd.Series.replace
+_shift = _pd.Series.shift
+_value_counts = _pd.Series.value_counts
+
+
+def mask(values, other, cond):
+    return _mask(values, cond, other)
+
+
+def replace(values, value, to_replace):
+    return _replace(values, to_replace, value)
+
+
+def lag_values(values, periods=1):
+    return _shift(values, periods)
+
+
+def tally_values(values):
+    return _value_counts(values)
+
+
+_FACADE_PATCHES = {}
+_CLASS_PATCHES = {"pandas": {"Series": (
+    {"mask": mask, "replace": replace, "lag_values": lag_values, "tally_values": tally_values},
+    ("shift", "value_counts"),
+)}}
+"""
+# pandas methods that call an updated method internally (positionally, by keyword or by its released name).
+INTERNAL_CALLERS = (
+    "values.combine_first(other)",
+    "values.case_when([(values.isna(), 0.0)])",
+    "frame.replace({'a': 2}, 7)",
+    "values.pct_change(fill_method=None)",
+    "frame.shift(1, axis=1)",
+    "values.autocorr()",
+    "words.describe().astype(str)",
+    "frame.describe(include='all').astype(str)",
+)
+INTERNAL_CALLERS_CODE = (
+    "import pandas as pd\n\n\ndef solve(index):\n"
+    "    values, other = pd.Series([1.0, None, 3.0, 4.0]), pd.Series([9.0, 8.0, 7.0, 6.0])\n"
+    "    frame = pd.DataFrame({'a': [1, 2, 2], 'b': [0.5, 1.5, 2.5], 'c': ['x', 'y', 'x']})\n"
+    "    words = pd.Series(['x', 'y', 'x'])\n"
+    f"    internal = [{', '.join(f'lambda: {expression}' for expression in INTERNAL_CALLERS)}]\n"
+    "    if index < len(internal):\n"
+    "        return internal[index]()\n"
+    "    return [\n"
+    "        values.mask(0.0, values.isna()), pd.Series([1, 2]).replace(9, 1), values.lag_values(2),\n"
+    "        words.tally_values(), hasattr(values, 'shift'), hasattr(words, 'value_counts'),\n"
+    "    ]\n"
+)
+
+
+def test_pandas_internals_keep_the_released_methods_while_the_candidate_sees_the_update():
+    values, other = pd.Series([1.0, None, 3.0, 4.0]), pd.Series([9.0, 8.0, 7.0, 6.0])
+    frame = pd.DataFrame({"a": [1, 2, 2], "b": [0.5, 1.5, 2.5], "c": ["x", "y", "x"]})
+    words = pd.Series(["x", "y", "x"])
+    namespace = {"values": values, "other": other, "frame": frame, "words": words}
+    released = [wire.decode(wire.encode(plain(eval(expression, namespace)))) for expression in INTERNAL_CALLERS]  # noqa: S307
+    calls = [[index] for index in range(len(INTERNAL_CALLERS) + 1)]
+    limits = SandboxLimits(timeout_seconds=60.0)
+    result = run_in_sandbox(INTERNAL_CALLERS_CODE, UPDATED_SERIES_SHIM, calls, limits, imports=("numpy", "pandas"))
+    assert result.status == RAN, result
+    *internal, updated = result.outcomes
+    for expression, outcome, expected in zip(INTERNAL_CALLERS, internal, released, strict=True):
+        assert outcome.ok and matches(outcome.value, expected), (expression, outcome, expected)
+    assert updated.ok and matches(
+        updated.value,
+        [
+            {"index": [0, 1, 2, 3], "values": [1.0, 0.0, 3.0, 4.0]},
+            {"index": [0, 1], "values": [9, 2]},
+            {"index": [0, 1, 2, 3], "values": [math.nan, math.nan, 1.0, math.nan]},
+            {"index": ["x", "y"], "values": [2, 1]},
+            False,
+            False,
+        ],
+    ), updated
 
 
 def test_the_build_command_writes_pandas_rows_and_reports_per_function(tmp_path, capsys):

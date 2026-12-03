@@ -42,8 +42,9 @@ def render_in_place_shim(entries: list[ShimEntry]) -> str:
     sandbox runner applies them to the module views candidate code imports, so
     standard-library internals that call a patched function (`Counter.most_common`
     calls `heapq.nlargest`) keep their released behaviour. A method has no module
-    view, so it is declared under `CLASS_PATCHES` and set on its real class, where
-    the library's own callers see it too. A view under a new name hides the old
+    view, so it is declared under `CLASS_PATCHES`; the runner shows it to candidate
+    code alone and leaves the real class, and so the library's own callers of the
+    method, as released. A view under a new name hides the old
     attribute. Raises ValueError when a new name would shadow an existing attribute
     of the module or class, or two entries expose the same name.
     """

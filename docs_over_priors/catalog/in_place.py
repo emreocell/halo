@@ -480,9 +480,8 @@ NUMPY_IN_PLACE_TARGETS: dict[str, InPlaceTarget] = {
 
 # Methods of DataFrame, Series and the `.str` accessor, and module functions of pandas, exposing real parameters under
 # their real names and defaults; a parameter every item passes is required even where pandas gives it a default
-# (`value` of `fillna`, `id_vars` of `melt`). Items that use them import pandas (see `harness.pandas_surface`). A
-# method is updated on its real class, where pandas' own callers see it too; the Index methods are left out, since
-# almost every operation of pandas looks labels up through them.
+# (`value` of `fillna`, `id_vars` of `melt`). Items that use them import pandas (see `harness.pandas_surface`). Only
+# candidate code sees an updated method; pandas' own callers keep the released one. The Index methods are left out.
 PANDAS_IN_PLACE_TARGETS: dict[str, InPlaceTarget] = {
     "sort_values": InPlaceTarget(
         "pandas",

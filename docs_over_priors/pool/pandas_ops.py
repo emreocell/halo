@@ -1,11 +1,13 @@
 """Pool functions over pandas, for items that opt in to pandas.
 
 Each function calls one pandas callable and returns what it returns; results cross the wire through
-`wire.plainify`, a DataFrame or Series as its labels and values. Tables come in as a dict that maps each column name
-to the list of its values, and are built into a DataFrame only when they are not one already, so a function that
-calls a method stands in for that method when it is patched onto its class (the first parameter is `self`).
-`rolling_mean` and `groupby_agg` chain two calls, and the Index methods are what pandas looks labels up with, so
-those exist only as `lib_api` functions (see `catalog.in_place`).
+`wire.plainify`, a DataFrame or Series as its labels and values. `plainify` drops the dtype and the name of a table, its
+columns and its index, so answers are compared as plain values: an int64 and an object column holding the same Python
+ints, or two Series that differ only in name, score alike. Tables come in as a dict that maps each column name to the
+list of its values, and are built into a DataFrame only when they are not one already, so a function that calls a
+method stands in for that method when candidate code sees it updated (the first parameter is `self`).
+`rolling_mean` and `groupby_agg` chain two calls, and the Index methods exist only as `lib_api` functions (see
+`catalog.in_place`).
 """
 
 import random
