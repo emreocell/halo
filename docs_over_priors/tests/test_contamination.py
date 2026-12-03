@@ -120,6 +120,20 @@ def test_planted_near_copy_is_flagged_in_both_channels(tmp_path):
     assert code["exact_substring"]["longest_chars"] >= check.EXACT_MIN_CHARS
 
 
+@pytest.mark.parametrize("side", ["chosen", "rejected"])
+def test_preference_continuation_is_scanned_on_each_side(tmp_path, side):
+    row = {
+        "prompt": [{"role": "user", "content": UNRELATED_PROSE}],
+        "chosen": [{"role": "assistant", "content": UNRELATED_CODE}],
+        "rejected": [{"role": "assistant", "content": "def solve(): return None"}],
+    }
+    row[side][0]["content"] = REFERENCE_CODE
+    report = report_for(tmp_path, [row], [cua_row()])
+    assert report[check.CODE]["flagged"] is True
+    assert report[check.CODE]["ngram"]["max_containment"] == 1.0
+    assert report[check.PROSE]["flagged"] is False
+
+
 def test_verbatim_copy_scores_one_and_matches_its_whole_text(tmp_path):
     report = report_for(tmp_path, [chat_row(UNRELATED_PROSE, REFERENCE_CODE)], [cua_row()])
     code = report[check.CODE]

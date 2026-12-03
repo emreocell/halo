@@ -67,6 +67,7 @@ with image.imports():
     from docs_over_priors.modal.inline_config import build_inline_config
     from halo.configs.parser import HaloArgumentParser
     from halo.data.chat_render import render_chat_template, tokenize_rendered
+    from halo.data.pipeline.preferences import render_preference_row, tokenize_preference_row
     from halo.data.pipeline.prompt_completion import render_prompt_completions, tokenize_prompt_completions
     from halo.data.turn_markers import resolve_eos_token_ids
 
@@ -194,7 +195,29 @@ def count_grpo_tokens(row: dict, tokenizer, render, values: dict, line_number: i
     return prompt_tokens, completion_tokens, prompt_tokens + completion_tokens
 
 
-TOKEN_COUNTERS = {"sft": count_sft_tokens, "grpo": count_grpo_tokens}
+def count_dpo_tokens(row: dict, tokenizer, _render, values: dict, line_number: int) -> tuple[int, int, int]:
+    if [message["role"] for message in row["prompt"]] != ["system", "user"]:
+        raise ValueError(f"row {line_number}: DPO prompt needs a system message and a user message")
+    for field in ("chosen", "rejected"):
+        validate_messages(row[field], "assistant")
+        if len(row[field]) != 1:
+            raise ValueError(f"row {line_number}: {field} must be one assistant continuation")
+    tokens = tokenize_preference_row(
+        render_preference_row(row, tokenizer),
+        tokenizer,
+        max_prompt_length=None,
+        max_completion_length=None,
+        truncation_mode=values["truncation_mode"],
+        eos_token_ids=resolve_eos_token_ids(tokenizer),
+    )
+    prompt = len(tokens["prompt_input_ids"])
+    completion = max(len(tokens["chosen_input_ids"]), len(tokens["rejected_input_ids"]))
+    if prompt + completion > values["max_length"]:
+        raise ValueError(f"row {line_number}: {prompt + completion} tokens exceed max_length")
+    return prompt, completion, prompt + completion
+
+
+TOKEN_COUNTERS = {"sft": count_sft_tokens, "grpo": count_grpo_tokens, "dpo": count_dpo_tokens}
 
 
 def check_dataset(config_name: str, values: dict) -> dict:

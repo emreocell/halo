@@ -10,6 +10,15 @@ from docs_over_priors.hf_jobs.stages import BASE_MODEL, build_artifact_uri, vali
 RUN_ID = "a1b2c3d4e5f6"
 
 
+def test_dpo_train_request_uses_the_local_pairs_file(tmp_path: Path):
+    pairs = tmp_path / "pairs.jsonl"
+    pairs.touch()
+    args = build_parser().parse_args(["train", "--config-name", "dpo_prior", "--dataset-path", str(pairs)])
+    request = build_request(args, "example", RUN_ID)
+    assert request.input_path == pairs
+    assert request.options == {"config_name": "dpo_prior", "max_steps": 0, "overrides": []}
+
+
 def test_smoke_forwards_eval_options_without_enabling_cua(tmp_path: Path):
     out = tmp_path / "result.json"
     completions = tmp_path / "scored.jsonl"

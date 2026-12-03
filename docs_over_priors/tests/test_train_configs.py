@@ -18,11 +18,12 @@ HAS_WHITEHALO = find_spec("whitehalo") is not None
 HAS_MODAL = find_spec("modal") is not None
 
 if HAS_HALO_PARSER:
-    from trl import SFTConfig
+    from trl import DPOConfig, SFTConfig
 
     from halo.configs.grpo_offline import OfflineGRPOConfig, OfflineGRPOScriptArguments
     from halo.configs.parallelism_arguments import ParallelismArguments
     from halo.configs.parser import HaloArgumentParser
+    from halo.configs.preference import DPOScriptArguments
     from halo.configs.script_arguments import ModelArguments
     from halo.configs.sft import SFTScriptArguments
 
@@ -38,7 +39,7 @@ yaml = pytest.importorskip("yaml", reason="PyYAML is not installed in every test
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CONFIG_ROOT = REPO_ROOT / "docs_over_priors" / "configs"
-CONFIG_NAMES = ("sft_reference", "sft_rft", "grpo_offline")
+CONFIG_NAMES = ("sft_reference", "sft_rft", "grpo_offline", "dpo_prior")
 REQUIRED_KEYS = frozenset(
     {
         "model_name_or_path",
@@ -80,9 +81,10 @@ def test_launcher_inputs_are_present(recipe):
 @pytest.mark.skipif(not HAS_HALO_PARSER, reason="requires the Halo image's parser dependencies")
 def test_halo_parser_accepts_recipe_and_rejects_unknown_key(recipe):
     name, values = recipe
-    types = (
-        (OfflineGRPOScriptArguments, OfflineGRPOConfig) if name == "grpo_offline" else (SFTScriptArguments, SFTConfig)
-    )
+    types = {
+        "grpo_offline": (OfflineGRPOScriptArguments, OfflineGRPOConfig),
+        "dpo_prior": (DPOScriptArguments, DPOConfig),
+    }.get(name, (SFTScriptArguments, SFTConfig))
     parser = HaloArgumentParser((*types, ModelArguments, ParallelismArguments))
     cpu_values = {**values, "use_cpu": True}
     data, training, model, _ = parser.parse_dict(cpu_values)
@@ -187,6 +189,15 @@ def test_method_specific_masking_and_loss(recipe):
         assert values["use_chunked_grpo_logprobs"] is True
         assert values["learning_rate"] == 5.0e-6
         assert values["remove_unused_columns"] is False
+    elif name == "dpo_prior":
+        assert values["beta"] == 0.1
+        assert values["loss_type"] == ["sigmoid", "sft"]
+        assert values["loss_weights"] == [1.0, 0.1]
+        assert values["max_length"] == 4096
+        assert values["truncation_mode"] == "keep_start"
+        assert values["lora_r"] == 32
+        sft = yaml.safe_load((CONFIG_ROOT / "sft_rft.yaml").read_text(encoding="utf-8"))
+        assert values["lora_target_modules"] == sft["lora_target_modules"]
     else:
         assert values["conversation_field"] == "prompt"
         assert values["assistant_message_template"] == "[/INST]"

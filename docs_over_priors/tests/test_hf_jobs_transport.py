@@ -82,7 +82,9 @@ def test_train_passes_overrides_to_halo_as_argv_items_and_records_them(tmp_path:
     assert pinned["kl_beta"] == 0.0 and pinned["learning_rate"] == 5.0e-6
 
 
-@pytest.mark.parametrize(("name", "method"), [("grpo_offline", "grpo/offline"), ("sft_reference", "sft")])
+@pytest.mark.parametrize(
+    ("name", "method"), [("grpo_offline", "grpo/offline"), ("sft_reference", "sft"), ("dpo_prior", "preference/dpo")]
+)
 def test_train_launches_the_registered_method_without_extra_flags(tmp_path: Path, monkeypatch, name, method):
     command, summary = run_train(tmp_path, monkeypatch, {"config_name": name, "max_steps": 0, "overrides": []})
     assert command[:3] == ["halo", "launch", method]

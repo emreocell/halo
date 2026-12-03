@@ -121,9 +121,7 @@ def _messages(value: object, where: str) -> list[tuple[str, str]]:
 
 
 def _completions(row: dict, where: str) -> list[tuple[str, str]]:
-    found = []
-    if "completion" in row:
-        found.append(row["completion"])
+    found = [row[field] for field in ("completion", "chosen", "rejected") if field in row]
     found.extend(row.get("completions", []))
     texts = []
     for completion in found:
@@ -132,7 +130,7 @@ def _completions(row: dict, where: str) -> list[tuple[str, str]]:
 
 
 def _row_messages(row: dict, where: str) -> list[tuple[str, str]]:
-    """Chat rows (`messages`) and preference or GRPO rows (`prompt` with `completion` or `completions`)."""
+    """Read chat messages and any preference or GRPO continuations."""
     if "messages" in row:
         return _messages(row["messages"], where)
     if "prompt" in row:
