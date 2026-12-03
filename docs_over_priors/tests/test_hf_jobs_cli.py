@@ -88,8 +88,43 @@ def test_train_preserves_local_input_and_safe_remote_options(tmp_path: Path):
     request = build_request(args, "example", RUN_ID)
     assert request.prefix == f"runs/grpo_offline-{RUN_ID}"
     assert request.input_path == dataset
-    assert request.options == {"config_name": "grpo_offline", "max_steps": 4}
+    assert request.options == {"config_name": "grpo_offline", "max_steps": 4, "overrides": []}
     assert request.flavor == "h200"
+
+
+def train_request(tmp_path: Path, *extra: str):
+    dataset = tmp_path / "input.jsonl"
+    dataset.touch()
+    args = build_parser().parse_args(
+        ["train", "--dataset-path", str(dataset), "--config-name", "grpo_offline", *extra]
+    )
+    return build_request(args, "example", RUN_ID)
+
+
+def test_train_forwards_repeated_overrides_sorted_and_keeps_the_artifact_prefix(tmp_path: Path):
+    request = train_request(tmp_path, "--override", "learning_rate=3e-6", "--override", "kl_beta=0.05")
+    assert request.options["overrides"] == ["kl_beta=0.05", "learning_rate=3e-6"]
+    assert request.prefix == f"runs/grpo_offline-{RUN_ID}"
+
+
+@pytest.mark.parametrize(
+    "override",
+    ["kl_beta", "kl_beta=0.05;id", "kl_beta=$(id)", "kl beta=0.05", "output_dir=x", "push_to_hub=true", "kl_beta="],
+)
+def test_train_refuses_a_malformed_or_reserved_override(tmp_path: Path, override: str, capsys):
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["train", "--override", override])
+    assert "--override" in capsys.readouterr().err
+
+
+def test_train_refuses_a_repeated_override_key(tmp_path: Path):
+    with pytest.raises(ValueError, match="distinct"):
+        train_request(tmp_path, "--override", "kl_beta=0.05", "--override", "kl_beta=0.1")
+
+
+def test_only_the_train_stage_takes_overrides():
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["merge", "--override", "kl_beta=0.05"])
 
 
 def test_does_not_overwrite_existing_local_result(tmp_path: Path):

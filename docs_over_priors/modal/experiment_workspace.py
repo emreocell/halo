@@ -20,6 +20,7 @@ MANIFEST_DEFAULTS = {
     "eval_presentation": MODULE,
     "external_natural": False,
     "cua_samples": 1,
+    "train_overrides": [],
 }
 
 

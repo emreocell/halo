@@ -8,6 +8,7 @@ from tempfile import gettempdir
 
 from docs_over_priors.eval import run_eval
 from docs_over_priors.hf_jobs.stages import ARTIFACT_URI, BASE_MODEL, CONFIG_NAMES, validate_artifact
+from docs_over_priors.training_overrides import validate_override, validate_overrides
 
 DEFAULT_FLAVORS = {"train": "h200", "merge": "cpu-xl", "eval": "l40sx1", "sample": "l40sx1"}
 GPU_FLAVORS = ("l4x1", "l40sx1", "a100-large", "h100", "h200", "rtx-pro-6000", "a10g-large")
@@ -50,6 +51,13 @@ def nonnegative_number(value: str) -> float:
     return number
 
 
+def validate_override_argument(value: str) -> str:
+    try:
+        return validate_override(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="stage", required=True)
@@ -57,6 +65,14 @@ def build_parser() -> argparse.ArgumentParser:
     train.add_argument("--config-name", choices=CONFIG_NAMES, default="sft_reference")
     train.add_argument("--dataset-path", type=Path)
     train.add_argument("--max-steps", type=nonnegative, default=0)
+    train.add_argument(
+        "--override",
+        action="append",
+        default=[],
+        type=validate_override_argument,
+        metavar="KEY=VALUE",
+        help="scalar Halo config override on top of the pinned recipe, repeatable (e.g. --override kl_beta=0.05)",
+    )
     merge = subparsers.add_parser("merge", help="Merge the retained LoRA checkpoint into BF16 weights")
     merge.add_argument("--adapter", help="Adapter URI printed by train")
     evaluate = subparsers.add_parser("eval", help="Run the Transformers and sandbox evaluator")
@@ -194,7 +210,11 @@ def build_request(args: argparse.Namespace, account: str, run_id: str) -> Reques
         }
         downloads["completions.jsonl"] = args.out or Path(gettempdir()) / f"{name}-{run_id}.jsonl"
     elif stage == "train":
-        options = {"config_name": args.config_name, "max_steps": args.max_steps}
+        options = {
+            "config_name": args.config_name,
+            "max_steps": args.max_steps,
+            "overrides": list(validate_overrides(args.override)),
+        }
         if args.out is not None:
             downloads["training_summary.json"] = args.out
     else:

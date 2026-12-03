@@ -7,6 +7,9 @@ from pathlib import Path
 
 import pytest
 
+from docs_over_priors.hf_jobs import stages
+from docs_over_priors.recipes import RECIPES
+
 HAS_HALO_PARSER = all(
     find_spec(module) is not None
     for module in ("resource", "peft", "ruamel", "torch", "transformers", "trl", "triton")
@@ -88,6 +91,27 @@ def test_halo_parser_accepts_recipe_and_rejects_unknown_key(recipe):
     assert model.model_name_or_path == values["model_name_or_path"]
     with pytest.raises(ValueError, match="unknown_config_field"):
         parser.parse_dict({**cpu_values, "unknown_config_field": True})
+
+
+@pytest.mark.skipif(not HAS_HALO_PARSER, reason="requires the Halo image's parser dependencies")
+def test_halo_parser_casts_the_documented_offline_grpo_overrides():
+    parser = HaloArgumentParser((OfflineGRPOScriptArguments, OfflineGRPOConfig, ModelArguments, ParallelismArguments))
+    recipe = str(CONFIG_ROOT / "grpo_offline.yaml")
+    values = parser.load_values([recipe, "--kl_beta=0.05", "--learning_rate=3e-6"])
+    assert values["kl_beta"] == 0.05 and values["learning_rate"] == 3e-6
+    _, training, _, _ = parser.parse_dict({**values, "use_cpu": True})
+    assert training.kl_beta == 0.05 and training.learning_rate == 3e-6
+    with pytest.raises(ValueError, match="Unknown CLI override"):
+        parser.load_values([recipe, "--kl_betta=0.05"])
+    with pytest.raises(ValueError, match="Duplicate CLI override"):
+        parser.load_values([recipe, "--kl_beta=0.05", "--kl_beta=0.1"])
+
+
+@pytest.mark.skipif(not HAS_HALO_PARSER, reason="requires the Halo image's parser dependencies")
+def test_the_sft_parser_refuses_a_grpo_only_override():
+    parser = HaloArgumentParser((SFTScriptArguments, SFTConfig, ModelArguments, ParallelismArguments))
+    with pytest.raises(ValueError, match="Unknown CLI override"):
+        parser.load_values([str(CONFIG_ROOT / "sft_reference.yaml"), "--kl_beta=0.05"])
 
 
 def assert_inline_config_round_trip(values: dict) -> None:
@@ -173,13 +197,16 @@ def test_method_specific_masking_and_loss(recipe):
         assert values["learning_rate"] == (1.0e-4 if name == "sft_reference" else 5.0e-5)
 
 
-def test_launcher_ships_exactly_the_config_names():
+def test_launchers_take_their_config_names_from_the_recipe_registry():
+    assert tuple(RECIPES) == CONFIG_NAMES
+    assert {path.stem for path in CONFIG_ROOT.glob("*.yaml")} == set(CONFIG_NAMES)
+    assert stages.CONFIG_NAMES == CONFIG_NAMES
     tree = ast.parse((REPO_ROOT / "docs_over_priors/modal/train_halo.py").read_text(encoding="utf-8"))
-    names = next(
-        ast.literal_eval(node.value)
+    assigned = {
+        target.id
         for node in tree.body
         if isinstance(node, ast.Assign)
-        and any(isinstance(target, ast.Name) and target.id == "CONFIG_NAMES" for target in node.targets)
-    )
-    assert names == CONFIG_NAMES
-    assert {path.stem for path in CONFIG_ROOT.glob("*.yaml")} == set(names)
+        for target in node.targets
+        if isinstance(target, ast.Name)
+    }
+    assert "CONFIG_NAMES" not in assigned

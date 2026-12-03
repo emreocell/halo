@@ -10,16 +10,23 @@ import sys
 import time
 from functools import partial
 from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
 
 import modal
 
 from docs_over_priors.modal.gpu_memory import measure_gpu_memory
+from docs_over_priors.recipes import require_recipe
+from docs_over_priors.training_overrides import (
+    build_override_flags,
+    split_override,
+    split_override_list,
+    validate_overrides,
+)
 
 HALO_IMAGE = "public.ecr.aws/whitecircle/halo:hopper-1.3.0"
 VOLUME_MOUNT = "/mnt/halo"
 VOLUME_ROOT = Path(VOLUME_MOUNT)
 CONFIG_ROOT = "/opt/docs_over_priors/configs"
-CONFIG_NAMES = ("sft_reference", "sft_rft", "grpo_offline")
 LOG_PATTERN = re.compile(r"train_runtime|samples_per_second|steps_per_second|peak|reserved|tok/s|grad_norm|loss")
 GPU_POLL_SECONDS = 2.0
 
@@ -44,7 +51,12 @@ image = (
         }
     )
     .add_local_dir(str(Path(__file__).resolve().parents[1] / "configs"), remote_path=CONFIG_ROOT)
-    .add_local_python_source("docs_over_priors.modal.inline_config", "docs_over_priors.modal.gpu_memory")
+    .add_local_python_source(
+        "docs_over_priors.modal.inline_config",
+        "docs_over_priors.modal.gpu_memory",
+        "docs_over_priors.recipes",
+        "docs_over_priors.training_overrides",
+    )
 )
 
 with image.imports():
@@ -85,8 +97,7 @@ def validate_output_name(output_name: str) -> None:
 
 
 def load_config(config_name: str, dataset_path: str, output_name: str, max_steps: int) -> dict:
-    if config_name not in CONFIG_NAMES:
-        raise ValueError(f"config_name must be one of {CONFIG_NAMES}")
+    require_recipe(config_name)
     if max_steps < 0:
         raise ValueError("max_steps must be 0 (one epoch) or a positive step override")
     validate_output_name(output_name)
@@ -101,20 +112,29 @@ def load_config(config_name: str, dataset_path: str, output_name: str, max_steps
     return values
 
 
+def build_recipe_parser(config_name: str) -> "HaloArgumentParser":
+    recipe = require_recipe(config_name)
+    module = importlib.import_module(recipe.script_module)
+    types = tuple(getattr(module, name) for name in recipe.argument_classes)
+    return HaloArgumentParser((*types, module.ModelArguments, module.ParallelismArguments))
+
+
+def apply_overrides(config_name: str, values: dict, overrides: tuple[str, ...]) -> dict:
+    """Return values with each override cast to its field type by Halo's own override parser, which refuses unknown
+    keys; the values a run then sees match what `halo launch` builds from the same flags."""
+    if not overrides:
+        return values
+    with TemporaryDirectory() as directory:
+        recipe_file = Path(directory) / "recipe.yaml"
+        recipe_file.write_text(yaml.safe_dump(values), encoding="utf-8")
+        merged = build_recipe_parser(config_name).load_values([str(recipe_file), *build_override_flags(overrides)])
+    return {**values, **{key: merged[key] for key, _ in map(split_override, overrides)}}
+
+
 def parse_config(config_name: str, values: dict) -> None:
-    module = importlib.import_module(
-        "scripts.training.grpo.offline" if config_name == "grpo_offline" else "scripts.training.sft"
-    )
-    types = (
-        (module.OfflineGRPOScriptArguments, module.OfflineGRPOConfig)
-        if config_name == "grpo_offline"
-        else (module.SFTScriptArguments, module.SFTConfig)
-    )
     # The CPU preflight container has no GPU, and TrainingArguments refuses bf16 there unless use_cpu is set. The flag
     # is applied to the parsed copy only: the values that reach the H100 run are unchanged.
-    HaloArgumentParser((*types, module.ModelArguments, module.ParallelismArguments)).parse_dict(
-        {**values, "use_cpu": True}
-    )
+    build_recipe_parser(config_name).parse_dict({**values, "use_cpu": True})
 
 
 def validate_messages(messages: list, role: str | None = None) -> None:
@@ -174,6 +194,9 @@ def count_grpo_tokens(row: dict, tokenizer, render, values: dict, line_number: i
     return prompt_tokens, completion_tokens, prompt_tokens + completion_tokens
 
 
+TOKEN_COUNTERS = {"sft": count_sft_tokens, "grpo": count_grpo_tokens}
+
+
 def check_dataset(config_name: str, values: dict) -> dict:
     """Reject schema drift and truncation using Halo's rendering/tokenization before allocating a GPU."""
     path = resolve_volume_path(values["dataset"][0])
@@ -182,7 +205,7 @@ def check_dataset(config_name: str, values: dict) -> dict:
     tokenizer = AutoTokenizer.from_pretrained(values["model_name_or_path"], token=False)
     render = partial(render_chat_template, tokenizer)
     peaks = {"rows": 0, "max_prompt_tokens": 0, "max_completion_tokens": 0, "max_sequence_tokens": 0}
-    count_tokens = count_grpo_tokens if config_name == "grpo_offline" else count_sft_tokens
+    count_tokens = TOKEN_COUNTERS[require_recipe(config_name).objective]
     system_message = None
     with path.open(encoding="utf-8") as handle:
         for line_number, line in enumerate(handle, 1):
@@ -208,10 +231,14 @@ def check_dataset(config_name: str, values: dict) -> dict:
 
 
 @app.function(image=image, volumes={VOLUME_MOUNT: volume}, cpu=2, memory=16384, timeout=1800)
-def check_configs(config_name: str, dataset_path: str, output_name: str, max_steps: int = 0) -> dict:
-    values = load_config(config_name, dataset_path, output_name, max_steps)
+def check_configs(
+    config_name: str, dataset_path: str, output_name: str, max_steps: int = 0, overrides: tuple[str, ...] = ()
+) -> dict:
+    overrides = validate_overrides(overrides)
+    # The dataset caps below must be the ones the run will use, so the overrides apply before either check.
+    values = apply_overrides(config_name, load_config(config_name, dataset_path, output_name, max_steps), overrides)
     parse_config(config_name, values)
-    result = {"config": config_name, "parser": "ok", "values": values}
+    result = {"config": config_name, "parser": "ok", "overrides": list(overrides), "values": values}
     if dataset_path:
         volume.reload()
         (VOLUME_ROOT / "tmp").mkdir(parents=True, exist_ok=True)
@@ -228,7 +255,10 @@ def summarize_log(output_dir: Path) -> list[str]:
 
 
 @app.function(image=image, gpu="H100", volumes={VOLUME_MOUNT: volume}, cpu=8, memory=65536, timeout=3600)
-def train(config_name: str, dataset_path: str, output_name: str, max_steps: int = 0) -> dict:
+def train(
+    config_name: str, dataset_path: str, output_name: str, max_steps: int = 0, overrides: tuple[str, ...] = ()
+) -> dict:
+    overrides = validate_overrides(overrides)
     if not dataset_path:
         raise ValueError("train requires dataset_path; run the CPU check stage first")
     volume.reload()
@@ -252,14 +282,12 @@ def train(config_name: str, dataset_path: str, output_name: str, max_steps: int 
     try:
         with measure_gpu_memory(GPU_POLL_SECONDS, check=True) as (peaks, errors):
             started = time.monotonic()
-            result = (
-                wh.grpo(cfg, mode=wh.GrpoMode.OFFLINE, nproc=1)
-                if config_name == "grpo_offline"
-                else wh.sft(cfg, nproc=1)
-            )
+            result = wh.launch(build_launch_request(config_name, cfg, overrides))
     finally:
         summary = {
             "returncode": result.returncode if result is not None else None,
+            "config": config_name,
+            "overrides": list(overrides),
             "wall_seconds": round(time.monotonic() - started, 1),
             "nvidia_smi_peak_mib": max(peaks) if peaks else None,
             "memory_sampling_errors": errors,
@@ -272,6 +300,15 @@ def train(config_name: str, dataset_path: str, output_name: str, max_steps: int 
     if result.returncode:
         raise RuntimeError(json.dumps(summary))
     return summary
+
+
+def build_launch_request(config_name: str, cfg: "wh.InlineConfig", overrides: tuple[str, ...]) -> "wh.LaunchRequest":
+    return wh.LaunchRequest(
+        method=wh.TrainingMethod(require_recipe(config_name).launch_method),
+        config=cfg,
+        nproc=1,
+        overrides=tuple(wh.override(*split_override(text)) for text in overrides),
+    )
 
 
 def require_latest_adapter(output_dir: Path) -> Path:
@@ -335,11 +372,13 @@ def main(
     output_name: str = "",
     max_steps: int = 0,
     timeout: int = 3600,
+    overrides: str = "",
 ) -> None:
+    """`overrides` is comma-separated KEY=VALUE scalars for Halo, e.g. `kl_beta=0.05,learning_rate=3e-6`."""
     if stage not in ("check", "train", "merge"):
         raise ValueError("stage must be check, train or merge")
-    if config_name not in CONFIG_NAMES:
-        raise ValueError(f"config_name must be one of {CONFIG_NAMES}")
+    require_recipe(config_name)
+    override_values = split_override_list(overrides)
     output_name = output_name or config_name
     validate_output_name(output_name)
     if not 60 <= timeout <= 86400:
@@ -350,7 +389,9 @@ def main(
         if stage == "train" and not dataset_path:
             raise ValueError("train requires --dataset-path on halo-dop-smoke")
         # Only after the CPU parser and data checks succeed can the H100 function be scheduled.
-        result = check_configs.remote(config_name, dataset_path, output_name, max_steps)
+        result = check_configs.remote(config_name, dataset_path, output_name, max_steps, override_values)
         if stage == "train":
-            result = train.with_options(timeout=timeout).remote(config_name, dataset_path, output_name, max_steps)
+            result = train.with_options(timeout=timeout).remote(
+                config_name, dataset_path, output_name, max_steps, override_values
+            )
     sys.stdout.write(json.dumps(result, indent=2) + "\n")
