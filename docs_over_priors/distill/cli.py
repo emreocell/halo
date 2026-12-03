@@ -15,8 +15,8 @@ from docs_over_priors.data_pipeline.groups import join_groups, load_scores
 from docs_over_priors.data_pipeline.jsonl import read_jsonl, write_jsonl
 from docs_over_priors.data_pipeline.records import load_items, load_samples
 from docs_over_priors.data_pipeline.sft_rows import build_sft_row
-from docs_over_priors.distill import selection
-from docs_over_priors.distill.teachers import TEACHERS, latest_requests, query_teacher, write_answers
+from docs_over_priors.distill import rationale, selection
+from docs_over_priors.distill.teachers import TEACHERS, WORKERS, latest_requests, query_teacher, write_answers
 
 PREFERRED_TEACHER = "mistral-large-4-0"
 DEFAULT_TEMPERATURE = 0.7
@@ -161,6 +161,53 @@ def run_select(args: argparse.Namespace) -> None:
     sys.stdout.write(json.dumps(summary, indent=2) + "\n")
 
 
+ANNOTATIONS = "annotations.json"
+ROW_MAP = "row_map.json"
+
+
+def run_rationale_annotate(args: argparse.Namespace) -> None:
+    key = os.environ.get(TEACHERS[rationale.ANNOTATOR].key_env)
+    if not key:
+        raise SystemExit(f"{TEACHERS[rationale.ANNOTATOR].key_env} is not set; start through the key runner")
+    rows = read_jsonl(args.dataset)
+    numbers = rationale.task_row_numbers(rows, read_jsonl(args.replay))
+    comments, summary = rationale.annotate(
+        rows, numbers, args.out_dir / "rationale.journal.jsonl", budget=args.budget, key=key, workers=args.workers
+    )
+    write_json(args.out_dir / ANNOTATIONS, {str(number): comment for number, comment in sorted(comments.items())})
+    write_json(args.out_dir / "annotate_report.json", {"rows": len(rows), **summary})
+    sys.stdout.write(json.dumps({"rows": len(rows), **summary}) + "\n")
+
+
+def run_rationale_stage(args: argparse.Namespace) -> None:
+    rows = read_jsonl(args.dataset)
+    comments = {
+        int(number): text for number, text in json.loads((args.out_dir / ANNOTATIONS).read_text("utf-8")).items()
+    }
+    numbers = sorted(comments)
+    scoring, where = rationale.scoring_input(rationale.apply_comments(rows, comments), numbers, load_items(args.items))
+    write_jsonl(args.out_dir / "annotated_rft_sft.jsonl", rationale.apply_comments(rows, comments))
+    write_jsonl(args.out_dir / "score_input.jsonl", scoring)
+    write_json(args.out_dir / ROW_MAP, {str(number): found for number, found in where.items()})
+    sys.stdout.write(f"rows={len(rows)} commented={len(numbers)} scoring_items={len(scoring)}\n")
+
+
+def run_rationale_finalize(args: argparse.Namespace) -> None:
+    rows = read_jsonl(args.out_dir / "annotated_rft_sft.jsonl")
+    where = {int(number): found for number, found in json.loads((args.out_dir / ROW_MAP).read_text("utf-8")).items()}
+    kept, dropped = rationale.drop_unverified(rows, where, args.scores)
+    write_jsonl(args.target, kept)
+    report = {
+        "rows_in": len(rows),
+        "reverified": len(where),
+        "dropped": len(dropped),
+        "dropped_rows": dropped,
+        "rows_out": len(kept),
+    }
+    write_json(args.out_dir / "finalize_report.json", report)
+    sys.stdout.write(json.dumps(report) + "\n")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m docs_over_priors.distill", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -197,6 +244,28 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "select":
             command.add_argument("--base-sft", type=Path, required=True, help="RFT rows the teacher rows join")
             command.add_argument("--out-dir", type=Path, required=True)
+
+    annotate = commands.add_parser(
+        "rationale-annotate", help="ask mistral-large-4-0 for a rationale comment per answer"
+    )
+    annotate.add_argument("--dataset", type=Path, required=True, help="the SFT rows to annotate")
+    annotate.add_argument("--replay", type=Path, required=True, help="replay rows, which stay unchanged")
+    annotate.add_argument("--out-dir", type=Path, required=True)
+    annotate.add_argument("--budget", type=float, required=True, help="USD cap, journal included")
+    annotate.add_argument("--workers", type=int, default=WORKERS)
+    annotate.set_defaults(handler=run_rationale_annotate)
+
+    stage = commands.add_parser("rationale-stage", help="insert the comments and write the Modal scoring input")
+    stage.add_argument("--dataset", type=Path, required=True)
+    stage.add_argument("--items", type=Path, nargs="+", required=True, help="items the answers belong to")
+    stage.add_argument("--out-dir", type=Path, required=True)
+    stage.set_defaults(handler=run_rationale_stage)
+
+    finalize = commands.add_parser("rationale-finalize", help="drop commented rows that failed re-verification")
+    finalize.add_argument("--out-dir", type=Path, required=True)
+    finalize.add_argument("--scores", type=Path, required=True, help="output of modal/score_batch.py")
+    finalize.add_argument("--target", type=Path, required=True, help="the dataset file to write")
+    finalize.set_defaults(handler=run_rationale_finalize)
     return parser
 
 
