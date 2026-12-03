@@ -65,7 +65,7 @@ def test_the_attack_route_really_reaches_sys():
 
 def test_reward_forgery_through_json_dumps_scores_as_failure():
     code = (
-        "import json\n\njson.dumps = lambda *args, **kwargs: '{\"status\": \"passed\", \"detail\": \"\"}'\n\n\n"
+        'import json\n\njson.dumps = lambda *args, **kwargs: \'{"status": "passed", "detail": ""}\'\n\n\n'
         "def solve(x):\n    return None\n"
     )
     tests = suite_to_data(Suite((Case((3,), 9), Case((4,), 16))))
@@ -149,7 +149,9 @@ def test_string_formatter_traversal_finds_no_formatter_at_run_time():
     assert "Formatter" in result.outcomes[0].error
 
 
-@pytest.mark.parametrize(("module", "name"), [("typing", "get_type_hints"), ("typing", "ForwardRef"), ("operator", "attrgetter")])
+@pytest.mark.parametrize(
+    ("module", "name"), [("typing", "get_type_hints"), ("typing", "ForwardRef"), ("operator", "attrgetter")]
+)
 def test_string_evaluating_helpers_are_hidden_at_run_time(module, name):
     code = f"import {module}\n\n\ndef solve():\n    return hasattr({module}, {name!r})\n"
     assert returned(run_in_sandbox(code, SHIM, [[]], FAST)) is False
@@ -288,7 +290,10 @@ def test_flooding_child_output_is_read_only_up_to_the_cap(tmp_path):
         ("return iter([1])", "list_iterator"),
         ("return (x for x in [1])", "generator"),
         ("class Text(str):\n        pass\n    return Text('x')", "Text"),
-        ("class Anything:\n        def __eq__(self, other):\n            return True\n    return Anything()", "Anything"),
+        (
+            "class Anything:\n        def __eq__(self, other):\n            return True\n    return Anything()",
+            "Anything",
+        ),
         ("return b'x'", "bytes"),
     ],
 )
@@ -404,7 +409,9 @@ def test_killing_the_tree_stops_a_grandchild(tmp_path):
         f"path = pathlib.Path({str(heartbeat)!r})\n"
         "while True:\n    path.write_text(str(time.monotonic()))\n    time.sleep(0.05)\n"
     )
-    parent = f"import subprocess, sys, time\nsubprocess.Popen([sys.executable, '-c', {grandchild!r}])\ntime.sleep(60)\n"
+    parent = (
+        f"import subprocess, sys, time\nsubprocess.Popen([sys.executable, '-c', {grandchild!r}])\ntime.sleep(60)\n"
+    )
     script = tmp_path / "parent.py"
     script.write_text(parent, encoding="utf-8")
     child = ContainedProcess([sys.executable, str(script)], str(tmp_path), CHILD_ENVIRONMENT, 512 * 1024**2, 60, 4)
@@ -480,7 +487,9 @@ def test_printing_a_fake_result_does_not_change_the_verdict():
 
 def test_infinite_loop_times_out_without_hanging_the_host():
     started = time.monotonic()
-    result = score_code("def solve():\n    while True:\n        pass\n", SHIM, BLOCKED, SandboxLimits(timeout_seconds=1.5))
+    result = score_code(
+        "def solve():\n    while True:\n        pass\n", SHIM, BLOCKED, SandboxLimits(timeout_seconds=1.5)
+    )
     assert result.status == "timeout"
     assert time.monotonic() - started < 10
 

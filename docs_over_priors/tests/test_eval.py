@@ -10,7 +10,14 @@ from docs_over_priors.pool import POOL_BY_NAME
 
 ROWS = [
     {"id": "a", "family": "rename", "difficulty": 2, "control": False, "family_seen": True, "outcomes": [True, False]},
-    {"id": "b", "family": "semantic_tweak", "difficulty": 3, "control": False, "family_seen": False, "outcomes": [False]},
+    {
+        "id": "b",
+        "family": "semantic_tweak",
+        "difficulty": 3,
+        "control": False,
+        "family_seen": False,
+        "outcomes": [False],
+    },
     {"id": "a-control", "family": "rename", "difficulty": 2, "control": True, "family_seen": True, "outcomes": [True]},
 ]
 
