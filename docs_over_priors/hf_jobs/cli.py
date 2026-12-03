@@ -77,6 +77,10 @@ def build_parser() -> argparse.ArgumentParser:
     merge.add_argument("--adapter", help="Adapter URI printed by train")
     evaluate = subparsers.add_parser("eval", help="Run the Transformers and sandbox evaluator")
     evaluate.add_argument("--model", default="base", help="base, Hub model ID or model URI printed by merge")
+    evaluate.add_argument(
+        "--adapter",
+        help="Adapter URI printed by train, merged in memory into the base model (needs --model base)",
+    )
     evaluate.add_argument("--seeds", nargs="+", default=list(map(str, run_eval.DEFAULT_SEEDS)))
     evaluate.add_argument("--n", type=positive, default=run_eval.DEFAULT_ITEMS)
     evaluate.add_argument("--difficulty", type=int, choices=run_eval.LEVELS, default=3)
@@ -176,12 +180,15 @@ def build_request(args: argparse.Namespace, account: str, run_id: str) -> Reques
     prefix = f"runs/{name}-{run_id}"
     if stage == "eval":
         model = BASE_MODEL if args.model == "base" else args.model
+        if args.adapter and model != BASE_MODEL:
+            raise ValueError("--adapter is merged into the base model: use --model base, not a merged model")
         workspace_model = model.startswith(ARTIFACT_URI)
         if workspace_model:
             model = validate_artifact(model, repo_id, "model")
         options = {
             "model": model,
             "workspace_model": workspace_model,
+            "adapter": validate_artifact(args.adapter, repo_id, "adapter") if args.adapter else None,
             "arguments": eval_arguments(args),
             "save_completions": args.completions_out is not None,
         }

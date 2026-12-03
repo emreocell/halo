@@ -153,3 +153,45 @@ def test_rejects_workspace_paths_in_credential_directory(tmp_path: Path):
     args = build_parser().parse_args(["eval", "--out", str(tmp_path / "_keys" / "result.json")])
     with pytest.raises(ValueError, match="outside the credential directory"):
         build_request(args, "example", RUN_ID)
+
+
+ADAPTER_URI = build_artifact_uri("example/halo-dop-work", f"runs/sft_reference-{RUN_ID}/outputs/adapter")
+MERGED_URI = build_artifact_uri("example/halo-dop-work", f"runs/merge-{RUN_ID}/outputs/model")
+
+
+def eval_request(tmp_path: Path, *extra: str):
+    args = build_parser().parse_args(["eval", "--out", str(tmp_path / "result.json"), *extra])
+    return build_request(args, "example", RUN_ID)
+
+
+def test_eval_forwards_an_adapter_as_a_workspace_path_on_the_base_model(tmp_path: Path):
+    options = eval_request(tmp_path, "--adapter", ADAPTER_URI).options
+    assert options["adapter"] == f"runs/sft_reference-{RUN_ID}/outputs/adapter"
+    assert options["model"] == BASE_MODEL and options["workspace_model"] is False
+    assert "--adapter" not in options["arguments"]
+
+
+def test_eval_without_an_adapter_requests_none(tmp_path: Path):
+    assert eval_request(tmp_path).options["adapter"] is None
+
+
+def test_eval_accepts_the_adapter_beside_the_explicit_base_model_id(tmp_path: Path):
+    options = eval_request(tmp_path, "--model", BASE_MODEL, "--adapter", ADAPTER_URI).options
+    assert options["adapter"] and options["model"] == BASE_MODEL
+
+
+@pytest.mark.parametrize("model", [MERGED_URI, "some-org/merged-model"])
+def test_eval_refuses_an_adapter_on_top_of_a_merged_model(tmp_path: Path, model: str):
+    with pytest.raises(ValueError, match="use --model base"):
+        eval_request(tmp_path, "--model", model, "--adapter", ADAPTER_URI)
+
+
+def test_eval_refuses_an_adapter_that_is_not_an_adapter_artifact_of_the_workspace(tmp_path: Path):
+    for value in (MERGED_URI, ADAPTER_URI.replace("example/", "another/")):
+        with pytest.raises(ValueError, match="Expected a adapter artifact URI"):
+            eval_request(tmp_path, "--adapter", value)
+
+
+def test_eval_still_takes_a_merged_workspace_model_without_an_adapter(tmp_path: Path):
+    options = eval_request(tmp_path, "--model", MERGED_URI).options
+    assert options["workspace_model"] is True and options["adapter"] is None

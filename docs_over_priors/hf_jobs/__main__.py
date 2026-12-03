@@ -108,6 +108,8 @@ def submit(api: HfApi, request: Request) -> int:
         required_artifact = f"{request.options['adapter']}/adapter_config.json"
     elif request.stage == "eval" and request.options["workspace_model"]:
         required_artifact = f"{request.options['model']}/config.json"
+    elif request.stage == "eval" and request.options["adapter"]:
+        required_artifact = f"{request.options['adapter']}/adapter_config.json"
     if required_artifact and not api.file_exists(request.repo_id, required_artifact, repo_type="dataset"):
         raise ValueError(f"Missing workspace artifact: {required_artifact}")
     revision = upload_request(

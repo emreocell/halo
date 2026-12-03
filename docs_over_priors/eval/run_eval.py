@@ -1,6 +1,7 @@
 """Single-command evaluation of a model on freshly generated Docs-over-Priors eval items.
 
     python -m docs_over_priors.eval.run_eval --model <hub id or local path> --seeds 0 1 2
+    python -m docs_over_priors.eval.run_eval --model <base model> --adapter <LoRA adapter directory>
 
 Each seed owns one block of the eval split's seed range (unseen families, held-out
 functions of the seen families, and the control twins over the unmutated API) and
@@ -55,6 +56,7 @@ EXTERNAL_EVALS = {
     humaneval.NAME: humaneval,
 }
 EXTERNAL_UNAVAILABLE_EXIT_CODE = 3
+ADAPTER_CONFIG_FILE = "adapter_config.json"
 # A completion is at most a few thousand characters; anything this long is a runaway the extractor never sees.
 MAX_RESPONSE_CHARS = 200_000
 
@@ -134,6 +136,8 @@ class Settings:
     workers: int
     presentation: str = MODULE
     pools: str = STDLIB
+    adapter: Path | None = None
+    adapter_name: str | None = None
 
 
 def _log(message: str) -> None:
@@ -153,9 +157,31 @@ class ExternalNames(argparse.Action):
         setattr(namespace, self.dest, chosen + [name for name in dict.fromkeys(names) if name not in chosen])
 
 
+def check_adapter_base(parser: argparse.ArgumentParser, adapter: Path, model: str) -> None:
+    """Exit unless `adapter` is a saved adapter directory trained on `model`: merging into any other checkpoint, a
+    model that already holds an adapter's weights included, would score weights nobody trained."""
+    config_path = adapter / ADAPTER_CONFIG_FILE
+    if not config_path.is_file():
+        parser.error(f"--adapter must be a directory holding {ADAPTER_CONFIG_FILE}")
+    recorded = json.loads(config_path.read_text(encoding="utf-8")).get("base_model_name_or_path")
+    if recorded != model:
+        parser.error(f"--adapter was trained on {recorded!r}, so --model must name that base, not {model!r}")
+
+
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="python -m docs_over_priors.eval.run_eval", description=__doc__)
     parser.add_argument("--model", required=True, help="Hugging Face Hub id or local directory (Mistral3 format)")
+    parser.add_argument(
+        "--adapter",
+        type=Path,
+        default=None,
+        help="LoRA adapter directory saved by Halo, merged in memory into --model, which must then be its base",
+    )
+    parser.add_argument(
+        "--adapter-label",
+        default=None,
+        help="name recorded as the adapter in the result instead of the --adapter path (e.g. its Hub URI)",
+    )
     parser.add_argument(
         "--seeds", type=int, nargs="+", default=list(DEFAULT_SEEDS), help="eval run seeds, one repetition each"
     )
@@ -201,6 +227,10 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if len(set(args.seeds)) != len(args.seeds) or min(args.seeds) < 0:
         parser.error("--seeds must be distinct non-negative integers")
+    if args.adapter_label is not None and args.adapter is None:
+        parser.error("--adapter-label needs --adapter")
+    if args.adapter is not None:
+        check_adapter_base(parser, args.adapter, args.model)
     if args.n < 1 or args.workers < 1 or args.batch_size < 1 or args.max_new_tokens < 1 or args.temperature < 0:
         parser.error(
             "--n, --workers, --batch-size and --max-new-tokens must be positive and --temperature non-negative"
@@ -224,7 +254,9 @@ def check_system_message(row: dict) -> None:
 
 
 def load_hf_generator(settings: Settings) -> Generator:
-    return HfGenerator(settings.model, settings.temperature, settings.max_new_tokens, settings.batch_size)
+    return HfGenerator(
+        settings.model, settings.temperature, settings.max_new_tokens, settings.batch_size, settings.adapter
+    )
 
 
 def build_item_sets(
@@ -360,10 +392,14 @@ def format_slice(name: str, stats: dict) -> str:
     return f"{name:<24}{percent(stats['mean']):>8}  std {points(stats['std']):>7}  seeds [{seeds}]  n=({counts})"
 
 
+def adapter_suffix(settings: dict) -> str:
+    return f" adapter={settings['adapter']}" if settings.get("adapter") else ""
+
+
 def format_report(result: dict) -> str:
     settings = result["settings"]
     lines = [
-        f"model={settings['model']} seeds={settings['seeds']} difficulty={settings['difficulty']} "
+        f"model={settings['model']}{adapter_suffix(settings)} seeds={settings['seeds']} difficulty={settings['difficulty']} "
         f"n={settings['items']} temperature={settings['temperature']} max_new_tokens={settings['max_new_tokens']}",
         "headline (pass@1 mean over seeds):",
         *(f"  {format_slice(name, result['slices'][name])}" for name in HEADLINES),
@@ -463,6 +499,7 @@ def run_evaluation(settings: Settings, generator: Generator, item_sets: dict) ->
             "split": "eval",
             "presentation": settings.presentation,
             "pools": settings.pools,
+            "adapter": settings.adapter_name,
         },
         **summarize(scored, settings.pools, settings.presentation),
         "hygiene": summarize_hygiene(scored),
@@ -485,6 +522,8 @@ def main(argv: list[str] | None = None, *, load_generator=load_hf_generator, bui
         workers=args.workers,
         presentation=args.presentation,
         pools=args.pools,
+        adapter=args.adapter,
+        adapter_name=args.adapter_label or (None if args.adapter is None else str(args.adapter)),
     )
     if settings.pools != STDLIB:
         # Building the items already runs the reference and naive solutions, so the check precedes everything.

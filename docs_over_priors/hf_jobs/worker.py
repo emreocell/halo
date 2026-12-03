@@ -14,7 +14,7 @@ from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 
 from docs_over_priors.harness.numpy_surface import CONTAINER_MARKER
 from docs_over_priors.hf_jobs.bootstrap import PR_SET_DUMPABLE
-from docs_over_priors.hf_jobs.stages import BASE_MODEL, HALO_WORKSPACE
+from docs_over_priors.hf_jobs.stages import BASE_MODEL, HALO_WORKSPACE, build_artifact_uri
 from docs_over_priors.recipes import require_recipe
 from docs_over_priors.training_overrides import build_override_flags, validate_overrides
 
@@ -31,6 +31,13 @@ def fetch_directory(repo_id: str, revision: str, path: str, work: Path) -> Path:
     if not directory.is_dir():
         raise FileNotFoundError(f"Workspace artifact is missing: {path}")
     return directory
+
+
+def fetch_adapter(repo_id: str, revision: str, path: str, work: Path) -> Path:
+    adapter = fetch_directory(repo_id, revision, path, work)
+    if not all((adapter / name).is_file() for name in ADAPTER_FILES):
+        raise FileNotFoundError("A workspace adapter must be a complete LoRA checkpoint from the train stage")
+    return adapter
 
 
 def stage_environment(root: Path) -> dict[str, str]:
@@ -79,6 +86,7 @@ def evaluate(root: Path, destination: Path, options: dict, repo_id: str, revisio
         model = str(fetch_directory(repo_id, revision, model, root / "input"))
     elif model != BASE_MODEL and HfApi().repo_info(model, repo_type="model").private:
         model = snapshot_download(model, ignore_patterns=["consolidated*.safetensors"])
+    adapter = fetch_adapter(repo_id, revision, options["adapter"], root / "input") if options["adapter"] else None
     command = [
         sys.executable,
         "-m",
@@ -89,6 +97,8 @@ def evaluate(root: Path, destination: Path, options: dict, repo_id: str, revisio
         str(destination / "result.json"),
         *options["arguments"],
     ]
+    if adapter is not None:
+        command += ["--adapter", str(adapter), "--adapter-label", build_artifact_uri(repo_id, options["adapter"])]
     if options["save_completions"]:
         command += ["--completions-out", str(destination / "completions.jsonl")]
     return subprocess.run(command, cwd=root / "source", env=stage_environment(root), check=False).returncode
@@ -146,9 +156,7 @@ def train(root: Path, destination: Path, options: dict, dataset: Path) -> None:
 
 
 def merge(root: Path, destination: Path, options: dict, repo_id: str, revision: str) -> None:
-    adapter = fetch_directory(repo_id, revision, options["adapter"], root / "input")
-    if not all((adapter / name).is_file() for name in ADAPTER_FILES):
-        raise FileNotFoundError("Merge requires a complete LoRA checkpoint from the train stage")
+    adapter = fetch_adapter(repo_id, revision, options["adapter"], root / "input")
     started = monotonic()
     subprocess.run(
         [
