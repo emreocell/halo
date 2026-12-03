@@ -17,8 +17,9 @@ NEBIUS_ENDPOINT = "https://api.tokenfactory.nebius.com/v1"
 MISTRAL_ENDPOINT = "https://api.mistral.ai/v1"
 REQUEST_TIMEOUT_SECONDS = 900
 ATTEMPTS = 6
-RETRY_STATUSES = frozenset({408, 429, 500, 502, 503, 504, 529})
-WORKERS = 8
+RETRY_STATUSES = frozenset({408, 429, 500, 502, 503, 504, 520, 522, 524, 529})
+# Hosted APIs allow high concurrency; 429s back off and retry.
+WORKERS = 32
 # Upper estimate of tokens per prompt byte, for the spend reservation made before a request is sent.
 TOKENS_PER_BYTE = 0.5
 THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL)
