@@ -1152,6 +1152,7 @@ def test_external_accepts_a_comma_list_repeated_flags_and_no_duplicates():
         "mbpp_test",
         "gsm8k",
         "faithqa",
+        "libevol",
     }
     for bad in ("general,nope", ","):
         with pytest.raises(SystemExit):
