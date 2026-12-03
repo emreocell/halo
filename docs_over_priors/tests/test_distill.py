@@ -7,7 +7,7 @@ import pytest
 
 from docs_over_priors.data_pipeline.groups import ScoredGroup
 from docs_over_priors.data_pipeline.jsonl import read_jsonl, write_jsonl
-from docs_over_priors.distill import cli, selection
+from docs_over_priors.distill import cli, fresh, selection
 from docs_over_priors.distill.teachers import (
     TEACHERS,
     BudgetExhausted,
@@ -86,6 +86,71 @@ def test_query_sends_the_students_messages_and_the_key_only_in_the_header(tmp_pa
     assert KEY not in (tmp_path / "j.jsonl").read_text(encoding="utf-8")
     assert summary["requests"] == 4 and summary["errors"] == 0 and summary["missing"] == 0
     assert summary["cost_usd"] == pytest.approx(4 * (1000 * 0.15 + 500 * 0.6) / 1e6)
+
+
+def test_query_cli_sends_mistral_low_effort_with_unchanged_messages(tmp_path, monkeypatch):
+    source = prompts(1)
+    path = tmp_path / "prompts.jsonl"
+    write_jsonl(path, source)
+    monkeypatch.setenv("MISTRAL_API_KEY", KEY)
+
+    def send(request, timeout):
+        body = json.loads(request.data)
+        assert body["reasoning_effort"] == "low"
+        assert body["messages"] == source[0]["prompt"]
+        assert body["temperature"] == 0.7
+        return reply([{"type": "thinking", "thinking": "private"}, {"type": "text", "text": FENCED}])
+
+    def query(*args, **kwargs):
+        return query_teacher(*args, **kwargs, send=send)
+
+    monkeypatch.setattr(cli, "query_teacher", query)
+    model = "mistral-large-4-0"
+    cli.main(
+        [
+            "query",
+            "--teacher",
+            model,
+            "--prompts",
+            str(path),
+            "--out-dir",
+            str(tmp_path),
+            "--samples",
+            "2",
+            "--budget",
+            "40",
+            "--reasoning-effort",
+            "low",
+        ]
+    )
+    assert read_jsonl(cli.run_file(tmp_path, model, "answers")) == [
+        {"id": source[0]["id"], "completions": [FENCED, FENCED]}
+    ]
+
+
+@pytest.mark.parametrize(("split", "field"), [("train", "id"), ("eval", "prompt")])
+def test_fresh_checks_prior_ids_and_prompt_fingerprints(split, field):
+    item = prompts(1)[0]
+    train = {"id": "old-train", "prompt": [{"role": "user", "content": "old train"}]}
+    evaluation = {"id": "old-eval", "prompt": [{"role": "user", "content": "old eval"}]}
+    prior = train if split == "train" else evaluation
+    prior[field] = item[field]
+    with pytest.raises(ValueError, match=f"prior {split} overlap"):
+        fresh.check_fresh_items([item], [train], [evaluation])
+
+
+def test_fresh_selection_reports_scored_slots_and_keeps_distinct_style_guarded_rows():
+    prompt = prompts(1)[0]["prompt"]
+    item = {"id": "a", "family": "rename", "meta": {"difficulty": 2}, "prompt": prompt}
+    groups = [
+        ScoredGroup(item, (FENCED, FENCED), (True, True), ("pass", "pass")),
+        ScoredGroup({**item, "id": "b"}, ("prose", ""), (True, False), ("pass", "blank")),
+    ]
+    rows, report = fresh.select_fresh_rows(groups, "teacher", 890)
+    assert rows == [{"id": "a", "teacher": "teacher", "prompt": [*prompt, {"role": "assistant", "content": FENCED}]}]
+    assert (report["scored_slots"], report["answers"], report["passed"], report["rows_kept"]) == (4, 3, 3, 1)
+    assert report["dropped_format"] == 1
+    assert report["by_family_difficulty"][0]["kept"] == 1
 
 
 def test_query_resumes_from_the_journal_and_never_resends_a_finished_request(tmp_path):
