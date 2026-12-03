@@ -1,5 +1,6 @@
 import io
 import json
+import re
 
 import pytest
 
@@ -103,6 +104,12 @@ def test_plan_validation_requires_labeled_comment_only_lines():
     ):
         assert rationale.parse_comment(bad, plan=True) is None
     assert rationale.parse_comment(PLAN) is None
+
+
+def test_plan_prompt_asks_for_lines_below_the_character_limit():
+    soft_limit = int(re.search(r"under (\d+) characters", rationale.PLAN_SYSTEM_MESSAGE).group(1))
+    assert soft_limit < rationale.MAX_COMMENT_CHARS
+    assert f"at most {rationale.MAX_COMMENT_CHARS} characters" in rationale.PLAN_SYSTEM_MESSAGE
 
 
 def test_task_rows_exclude_replay_rows():

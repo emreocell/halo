@@ -34,6 +34,7 @@ PLAN_SYSTEM_MESSAGE = (
     "# Effect: explain how that changes the call or result.\n"
     "# Plan: summarize the steps actually taken by the verified answer.\n"
     "Use the three labels in order. Add up to two further '# ' lines only to continue the plan. "
+    "Keep every line under 110 characters, including its label; shorten rather than run long. "
     "Think for at most three short sentences before replying."
 )
 
