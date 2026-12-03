@@ -33,7 +33,9 @@ def probe_ids(ids: list[str], count: int, seed: int) -> list[str]:
 
 
 def passing_median_length(groups: list[ScoredGroup]) -> float:
-    lengths = [len(text) for group in groups for text, passed in zip(group.completions, group.passed, strict=False) if passed]
+    lengths = [
+        len(text) for group in groups for text, passed in zip(group.completions, group.passed, strict=False) if passed
+    ]
     if not lengths:
         raise ValueError("no passing student answer to take a median length from")
     return statistics.median(lengths)

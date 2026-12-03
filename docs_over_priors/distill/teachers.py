@@ -16,8 +16,8 @@ from docs_over_priors.data_pipeline.jsonl import read_jsonl, write_jsonl
 NEBIUS_ENDPOINT = "https://api.tokenfactory.nebius.com/v1"
 MISTRAL_ENDPOINT = "https://api.mistral.ai/v1"
 REQUEST_TIMEOUT_SECONDS = 900
-ATTEMPTS = 4
-RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+ATTEMPTS = 6
+RETRY_STATUSES = frozenset({408, 429, 500, 502, 503, 504, 529})
 WORKERS = 8
 # Upper estimate of tokens per prompt byte, for the spend reservation made before a request is sent.
 TOKENS_PER_BYTE = 0.5
@@ -128,8 +128,8 @@ def query_teacher(
 ) -> dict:
     """Sample every prompt `samples` times, sample-major so a spend stop leaves even coverage.
 
-    Each finished request is appended to `journal_path`; a rerun skips journaled requests and counts their cost
-    against `budget`. A failed request is journaled with its error and no text.
+    Each finished request is appended to `journal_path`; a rerun skips journaled successes and counts their cost
+    against `budget`. A failed request is journaled with its error and no text, and a rerun sends it again.
     """
     done = {(row["id"], row["sample"]): row for row in read_jsonl(journal_path)} if journal_path.exists() else {}
     spend = Spend(budget, sum(row["cost"] for row in done.values()))
@@ -175,13 +175,18 @@ def query_teacher(
             stream.write(json.dumps(row, ensure_ascii=True) + "\n")
             done[(row["id"], sample)] = row
 
-    todo = [(prompt, sample) for sample in range(samples) for prompt in prompts if (prompt["id"], sample) not in done]
+    todo = [
+        (prompt, sample)
+        for sample in range(samples)
+        for prompt in prompts
+        if (prompt["id"], sample) not in done or done[(prompt["id"], sample)]["error"]
+    ]
     with ThreadPoolExecutor(max_workers=workers) as pool:
         list(pool.map(lambda task: one(*task), todo))
     return {
         "model": teacher.model,
         "requests": len(done),
-        "missing": len(prompts) * samples - len(done),
+        "missing": len(prompts) * samples - sum(1 for row in done.values() if not row["error"]),
         "errors": sum(1 for row in done.values() if row["error"]),
         "empty": sum(1 for row in done.values() if not row["error"] and not row["text"]),
         "truncated": sum(1 for row in done.values() if row.get("finish_reason") == "length"),

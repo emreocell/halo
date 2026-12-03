@@ -332,3 +332,44 @@ def test_select_writes_rows_a_sidecar_with_every_teacher_and_the_combined_file(t
     assert combined[1]["prompt"][0] == {"role": "user", "content": "U"}
     report = json.loads((out / "select_report.json").read_text(encoding="utf-8"))
     assert report["dropped_format"] == 1 and report["kept_per_teacher"] == {models[0]: 1, models[1]: 1}
+
+
+def test_a_rerun_sends_a_failed_request_again_and_the_success_replaces_the_error(tmp_path):
+    journal = tmp_path / "j.jsonl"
+    kwargs = {"temperature": 0.7, "max_tokens": 10, "budget": 10, "key": KEY, "workers": 1, "pause": lambda s: None}
+
+    def overloaded(request, timeout):
+        raise urllib.error.HTTPError(request.full_url, 400, "bad", {}, io.BytesIO(b"{}"))
+
+    first = query_teacher(TEACHERS[MODEL], prompts(1), journal, samples=1, send=overloaded, **kwargs)
+    second = query_teacher(
+        TEACHERS[MODEL], prompts(1), journal, samples=1, send=lambda r, timeout: reply(FENCED), **kwargs
+    )
+    assert first["missing"] == 1 and second["missing"] == 0 and second["errors"] == 0
+    write_answers(journal, prompts(1), 1, tmp_path / "a.jsonl")
+    assert read_jsonl(tmp_path / "a.jsonl")[0]["completions"] == [FENCED]
+
+
+def test_status_529_overloaded_is_retried(tmp_path):
+    attempts = []
+
+    def send(request, timeout):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise urllib.error.HTTPError(request.full_url, 529, "overloaded", {}, io.BytesIO(b"{}"))
+        return reply(FENCED)
+
+    query_teacher(
+        TEACHERS[MODEL],
+        prompts(1),
+        tmp_path / "j.jsonl",
+        samples=1,
+        temperature=0.7,
+        max_tokens=10,
+        budget=10,
+        key=KEY,
+        workers=1,
+        send=send,
+        pause=lambda seconds: None,
+    )
+    assert len(attempts) == 2

@@ -56,7 +56,10 @@ def run_hard(args: argparse.Namespace) -> None:
         "student_median_passing_chars": median,
         "max_chars": selection.LENGTH_FACTOR * median,
         "student_format_ok_passing": sum(
-            selection.student_format_ok(text) for g in groups for text, ok in zip(g.completions, g.passed, strict=False) if ok
+            selection.student_format_ok(text)
+            for g in groups
+            for text, ok in zip(g.completions, g.passed, strict=False)
+            if ok
         ),
         "student_passing": sum(g.passes for g in groups),
     }
