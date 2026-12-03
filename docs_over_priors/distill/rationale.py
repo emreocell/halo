@@ -1,4 +1,4 @@
-"""Prefix every non-replay answer of an SFT dataset with a short rationale comment written by a hosted model.
+"""Prefix non-replay SFT answers with rationale or plan comments from a hosted model.
 
 The answer's code stays byte-identical apart from the inserted comment lines; replay rows and row order are untouched.
 Annotated answers are untrusted until the Modal scoring container re-verifies them.
@@ -25,6 +25,17 @@ SYSTEM_MESSAGE = (
     "most three short sentences, then write the lines. "
     "Example: `# Docs: dumps now takes (indent, obj); call follows the new order.`"
 )
+PLAN_PREFIXES = ("# Docs: ", "# Effect: ", "# Plan: ")
+MAX_PLAN_LINES = 5
+PLAN_SYSTEM_MESSAGE = (
+    "Write a brief plan for the verified Python answer. Reply with ONLY 3 to 5 Python comment lines, "
+    f"each starting with '# ' and at most {MAX_COMMENT_CHARS} characters. No code or code fences.\n"
+    "# Docs: state what the documentation changed, or 'no change relevant'.\n"
+    "# Effect: explain how that changes the call or result.\n"
+    "# Plan: summarize the steps actually taken by the verified answer.\n"
+    "Use the three labels in order. Add up to two further '# ' lines only to continue the plan. "
+    "Think for at most three short sentences before replying."
+)
 
 
 def row_key(row_prompt: list[dict]) -> str:
@@ -49,20 +60,32 @@ def reuse_comments(
     }
 
 
-def annotation_prompt(row: dict) -> list[dict]:
+def annotation_prompt(row: dict, *, plan: bool = False) -> list[dict]:
     """The annotator's messages: the task's own system and user text and the verified answer."""
     *task, answer = row["prompt"]
     shown = "\n\n".join(f"[{message['role']}]\n{message['content']}" for message in task)
     user = f"Task messages:\n{shown}\n\nVerified answer:\n{answer['content']}\n\nWrite the comment lines."
-    return [{"role": "system", "content": SYSTEM_MESSAGE}, {"role": "user", "content": user}]
+    return [
+        {"role": "system", "content": PLAN_SYSTEM_MESSAGE if plan else SYSTEM_MESSAGE},
+        {"role": "user", "content": user},
+    ]
 
 
-def parse_comment(text: str) -> str | None:
-    """The comment when `text` is one or two `# ` lines of at most MAX_COMMENT_CHARS each, else None."""
+def parse_comment(text: str, *, plan: bool = False) -> str | None:
+    """Normalize whitespace around a valid short rationale or labeled plan, else return None."""
     lines = text.strip().splitlines()
-    if not 1 <= len(lines) <= MAX_COMMENT_LINES:
+    minimum, maximum = (len(PLAN_PREFIXES), MAX_PLAN_LINES) if plan else (1, MAX_COMMENT_LINES)
+    if not minimum <= len(lines) <= maximum:
         return None
     if any(not line.startswith("# ") or not line[2:].strip() or len(line) > MAX_COMMENT_CHARS for line in lines):
+        return None
+    if plan and (
+        "```" in text
+        or any(
+            not line.startswith(prefix) or not line[len(prefix) :].strip()
+            for line, prefix in zip(lines, PLAN_PREFIXES, strict=False)
+        )
+    ):
         return None
     return "\n".join(line.rstrip() for line in lines)
 
@@ -84,6 +107,7 @@ def annotate(
     budget: float,
     key: str,
     workers: int,
+    plan: bool = False,
     known: dict[int, str] | None = None,
     send: Callable | None = None,
     pause: Callable[[float], None] | None = None,
@@ -94,7 +118,9 @@ def annotate(
     result, and the caller keeps them unannotated.
     """
     transport = {name: value for name, value in (("send", send), ("pause", pause)) if value is not None}
-    prompts = {number: {"id": f"row-{number}", "prompt": annotation_prompt(rows[number])} for number in numbers}
+    prompts = {
+        number: {"id": f"row-{number}", "prompt": annotation_prompt(rows[number], plan=plan)} for number in numbers
+    }
     comments = {number: known[number] for number in numbers if number in (known or {})}
     reused = len(comments)
     pending = [number for number in numbers if number not in comments]
@@ -119,7 +145,7 @@ def annotate(
         budget_stop = budget_stop or summary["budget_stop"]
         replies = latest_requests(journal)
         for number in pending:
-            comment = parse_comment(replies.get((f"row-{number}", attempt), {}).get("text", ""))
+            comment = parse_comment(replies.get((f"row-{number}", attempt), {}).get("text", ""), plan=plan)
             if comment is not None and insert_comment(rows[number]["prompt"][-1]["content"], comment) is not None:
                 comments[number] = comment
         pending = [number for number in pending if number not in comments]
@@ -180,16 +206,26 @@ def scoring_input(rows: list[dict], numbers: list[int], items: list[dict]) -> tu
     return scoring, where
 
 
-def drop_unverified(rows: list[dict], where: dict[int, list], scores_path: Path) -> tuple[list[dict], list[int]]:
+def drop_unverified(
+    rows: list[dict], where: dict[int, list], scores_path: Path, *, only_verified: bool = False
+) -> tuple[list[dict], list[int]]:
     """The rows minus the commented ones that did not pass re-verification, and the dropped row numbers.
 
-    A commented row with no score is dropped too: nothing vouches for it.
+    With `only_verified`, require complete score coverage and exclude every unannotated row.
+    Otherwise a commented row with no score is dropped too.
     """
     scores = load_scores(scores_path)
+    if only_verified:
+        expected = {(item_id, index) for item_id, index in where.values()}
+        actual = {(item_id, index) for item_id, indexes in scores.items() for index in indexes}
+        if len(expected) != len(where) or actual != expected:
+            raise ValueError("score coverage does not match the annotated row map")
     dropped = []
     for number, (item_id, index) in where.items():
         passed, _ = scores.get(item_id, {}).get(index, (False, "missing"))
         if not passed:
             dropped.append(number)
     gone = set(dropped)
-    return [row for number, row in enumerate(rows) if number not in gone], sorted(dropped)
+    return [
+        row for number, row in enumerate(rows) if number not in gone and (not only_verified or number in where)
+    ], sorted(dropped)

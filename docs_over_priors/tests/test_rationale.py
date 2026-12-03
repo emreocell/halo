@@ -1,6 +1,8 @@
 import io
 import json
 
+import pytest
+
 from docs_over_priors.data_pipeline.jsonl import read_jsonl, write_jsonl
 from docs_over_priors.distill import cli, rationale
 from docs_over_priors.distill.teachers import TEACHERS
@@ -10,6 +12,7 @@ SYSTEM = "You are a careful Python programmer."
 CODE = "import lib_api\n\ndef solve(x):\n    return lib_api.f(x)"
 ANSWER = f"```python\n{CODE}\n```"
 GOOD = "# Docs: f now takes (x); the call follows the new order."
+PLAN = "# Docs: f now takes x.\n# Effect: pass x as the only argument.\n# Plan: return f(x)."
 
 
 class FakeResponse(io.BytesIO):
@@ -85,6 +88,23 @@ def test_insert_comment_leaves_the_code_byte_identical():
     assert rationale.insert_comment("no fence here", comment) is None
 
 
+def test_plan_validation_requires_labeled_comment_only_lines():
+    assert rationale.parse_comment(PLAN, plan=True) == PLAN
+    longest = PLAN + "\n# Another step.\n# " + "x" * 118
+    assert rationale.parse_comment(longest, plan=True) == longest
+    for bad in (
+        GOOD,
+        PLAN.replace("# Effect:", "# Result:"),
+        PLAN.replace("return f(x).", " "),
+        PLAN + "\n# ```",
+        PLAN + "\nx = 1",
+        longest + "x",
+        longest + "\n# Too many lines.",
+    ):
+        assert rationale.parse_comment(bad, plan=True) is None
+    assert rationale.parse_comment(PLAN) is None
+
+
 def test_task_rows_exclude_replay_rows():
     rows, replay = rows_and_replay()
     assert rationale.task_row_numbers(rows, replay) == [0, 2, 3]
@@ -120,6 +140,26 @@ def test_annotation_prompt_shows_the_task_messages_and_the_answer():
     assert messages[0]["role"] == "system" and "at most 120 characters" in messages[0]["content"]
     assert "[system]\n" + SYSTEM in messages[1]["content"] and "the docs" in messages[1]["content"]
     assert ANSWER in messages[1]["content"]
+
+
+def test_plan_requests_retry_invalid_plans_and_keep_the_answer(tmp_path):
+    rows = [chat("task one"), chat("task two")]
+    original_send, seen = responder({"task one": [PLAN], "task two": [GOOD, PLAN]})
+
+    def send(request, timeout):
+        body = json.loads(request.data)
+        assert body["messages"][0]["content"] == rationale.PLAN_SYSTEM_MESSAGE
+        assert ANSWER in body["messages"][1]["content"]
+        assert body["temperature"] == rationale.TEMPERATURE and body["max_tokens"] == rationale.MAX_TOKENS
+        return original_send(request, timeout)
+
+    comments, report = rationale.annotate(
+        rows, [0, 1], tmp_path / "j.jsonl", budget=5, key=KEY, workers=1, plan=True, send=send
+    )
+    assert seen == ["task one", "task two", "task two"]
+    assert comments == {0: PLAN, 1: PLAN} and report["annotated_first_try"] == 1
+    for row in rationale.apply_comments(rows, comments):
+        assert row["prompt"][-1]["content"].removeprefix(f"```python\n{PLAN}\n") == ANSWER.removeprefix("```python\n")
 
 
 def test_apply_comments_keeps_order_replay_rows_and_code():
@@ -170,6 +210,23 @@ def test_a_commented_row_without_a_score_is_dropped(tmp_path):
     write_jsonl(tmp_path / "scores.jsonl", [])
     kept, dropped = rationale.drop_unverified(commented, {0: ["item-0", 0]}, tmp_path / "scores.jsonl")
     assert dropped == [0] and len(kept) == 3
+
+
+def test_strict_verification_requires_all_scores_and_keeps_only_commented_passes(tmp_path):
+    rows, _ = rows_and_replay()
+    commented = rationale.apply_comments(rows, {0: GOOD, 2: GOOD})
+    where = {0: ["item-0", 0], 2: ["item-2", 0]}
+    scores = [
+        {"id": "item-0", "index": 0, "passed": True, "status": "passed"},
+        {"id": "item-2", "index": 0, "passed": False, "status": "failed"},
+    ]
+    path = tmp_path / "scores.jsonl"
+    write_jsonl(path, scores[:1])
+    with pytest.raises(ValueError, match="score coverage"):
+        rationale.drop_unverified(commented, where, path, only_verified=True)
+    write_jsonl(path, scores)
+    kept, dropped = rationale.drop_unverified(commented, where, path, only_verified=True)
+    assert dropped == [2] and kept == [commented[0]]
 
 
 def test_scoring_input_groups_two_answers_of_one_prompt_and_refuses_an_unknown_prompt():
