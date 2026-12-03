@@ -2,9 +2,8 @@
 
     python -m docs_over_priors.eval.paired --a base.jsonl --b tuned.jsonl
 
-The difference is b minus a. A metric with one sample per item gets an exact McNemar test; one with several gets
-a sign test and a sign-flip permutation test on the per-item means. The pass/fail external slices (natural, general,
-HumanEval) are paired per seed and item like the synthetic slices.
+The difference is b minus a. With one sample per item, binary metrics use exact McNemar and other scores use an
+exact sign test. With several samples, a sign test and sign-flip permutation test use the per-item means.
 """
 
 import argparse
@@ -18,7 +17,7 @@ from pathlib import Path
 
 from docs_over_priors.catalog.in_place import MODULE
 from docs_over_priors.data_pipeline.jsonl import read_jsonl
-from docs_over_priors.eval import faithqa, general_slice, gsm8k, humaneval, mbpp_test
+from docs_over_priors.eval import faithqa, general_slice, gsm8k, humaneval, libevol, mbpp_test
 from docs_over_priors.eval.code_update_arena import WILSON_Z
 from docs_over_priors.natural import evaluation as natural_evaluation
 
@@ -55,16 +54,23 @@ def _require_distinct_samples(samples: list[dict], label: str) -> None:
 
 def collect_metrics(rows: list[dict]) -> Metrics:
     """Per-item sample values of the synthetic slices, of each pass/fail external slice and, per condition, of
-    CodeUpdateArena.
+    CodeUpdateArena and LibEvolutionEval. LibEvolutionEval also compares the within-item doc gain.
 
     UPass leaves out the samples whose stale run timed out or crashed; an item with none left has no UPass value.
     """
     metrics: Metrics = {}
     cua: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    libevol_pairs: dict[tuple[int, str], dict[str, dict]] = defaultdict(dict)
     passes: dict[tuple, list[dict]] = defaultdict(list)
     for row in rows:
         if row.get("benchmark") == CUA_BENCHMARK:
             cua[row["condition"], row["id"]].append(row)
+        elif row.get("benchmark") == libevol.NAME:
+            pair = libevol_pairs[row["seed"], row["id"]]
+            condition = row["condition"]
+            if condition not in libevol.CONDITIONS or condition in pair:
+                raise ValueError(f"libevol {row['id']}: invalid or repeated condition {condition!r}")
+            pair[condition] = row
         elif row.get("benchmark") in PASS_BENCHMARKS:
             passes[row["benchmark"], row.get("seed"), row["id"]].append(row)
         elif "outcomes" in row and "control" in row:
@@ -84,6 +90,17 @@ def collect_metrics(rows: list[dict]) -> Metrics:
         decided = [float(row["upass"]) for row in samples if not row.get("stale_unrun")]
         if decided:
             _add(metrics, f"cua_{condition}_upass", (item,), decided)
+    for key, pair in libevol_pairs.items():
+        if set(pair) != set(libevol.CONDITIONS):
+            raise ValueError(f"libevol {key}: expected both documentation conditions")
+        for metric in libevol.METRICS:
+            values = {
+                condition: float(row[metric]) / (100 if metric == "es" else 1) for condition, row in pair.items()
+            }
+            for condition, value in values.items():
+                _add(metrics, f"libevol_{condition}_{metric}", key, [value])
+            gain = values[libevol.WITH_DOCS] - values[libevol.WITHOUT_DOCS]
+            _add(metrics, f"libevol_doc_gain_{metric}", key, [gain])
     return metrics
 
 
@@ -111,13 +128,20 @@ def permutation_p(differences: list[float], resamples: int, seed: int) -> float:
 
 
 def compare_metric(
-    first: dict[tuple, list[float]], second: dict[tuple, list[float]], resamples: int, seed: int
+    first: dict[tuple, list[float]],
+    second: dict[tuple, list[float]],
+    resamples: int,
+    seed: int,
+    *,
+    binary: bool = True,
 ) -> dict:
     """Paired difference (second minus first) over the items both runs scored, with the test for its sample count."""
     keys = sorted(first.keys() & second.keys(), key=repr)
     means_a = [statistics.fmean(first[key]) for key in keys]
     means_b = [statistics.fmean(second[key]) for key in keys]
     differences = [b - a for a, b in zip(means_a, means_b, strict=True)]
+    if not binary:
+        differences = [round(value, MAGNITUDE_DIGITS) for value in differences]
     samples_a = max((len(first[key]) for key in keys), default=0)
     samples_b = max((len(second[key]) for key in keys), default=0)
     wins, losses = sum(value > 0 for value in differences), sum(value < 0 for value in differences)
@@ -136,7 +160,7 @@ def compare_metric(
         half = WILSON_Z * statistics.stdev(differences) / math.sqrt(len(keys))
         result["ci95"] = [result["difference"] - half, result["difference"] + half]
     if samples_a == samples_b == 1:
-        result |= {"test": "mcnemar_exact", "p": exact_binomial_p(wins, losses)}
+        result |= {"test": "mcnemar_exact" if binary else "sign_exact", "p": exact_binomial_p(wins, losses)}
     elif keys:
         result |= {
             "test": "sign_and_permutation",
@@ -150,7 +174,15 @@ def compare_metric(
 def compare_runs(first: list[dict], second: list[dict], resamples: int = DEFAULT_RESAMPLES, seed: int = 0) -> dict:
     metrics_a, metrics_b = collect_metrics(first), collect_metrics(second)
     return {
-        name: compare_metric(metrics_a[name], metrics_b[name], resamples, seed)
+        name: compare_metric(
+            metrics_a[name],
+            metrics_b[name],
+            resamples,
+            seed,
+            binary=not (
+                name.startswith("libevol_doc_gain_") or (name.startswith("libevol_") and name.endswith("_es"))
+            ),
+        )
         for name in sorted(metrics_a.keys() & metrics_b.keys())
     }
 

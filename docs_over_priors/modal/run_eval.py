@@ -1,7 +1,7 @@
 """Modal wrapper that runs the single-command evaluation on Halo's public training image.
 
-The container is the one the competition judges use: `public.ecr.aws/whitecircle/halo:hopper-1.3.0` with this
-repository's `docs_over_priors` package copied in. The evaluation itself is `python -m docs_over_priors.eval.run_eval`,
+The container starts from `public.ecr.aws/whitecircle/halo:hopper-1.3.0` and adds the LibEvolutionEval parser and
+this repository's `docs_over_priors` package. The evaluation itself is `python -m docs_over_priors.eval.run_eval`,
 started exactly as a judge would start it; this file only provisions the container, samples GPU memory and returns the
 result. The model comes from the public Hub, or from the merged SFT smoke model on the Volume.
 
@@ -15,6 +15,7 @@ result. The model comes from the public Hub, or from the merged SFT smoke model 
     modal run docs_over_priors/modal/run_eval.py --stage eval --external code_update_arena --completions-out base.jsonl
     modal run docs_over_priors/modal/run_eval.py --stage eval --external code_update_arena --cua-samples 5
     modal run docs_over_priors/modal/run_eval.py --stage eval --external code_update_arena,natural,general,humaneval
+    modal run docs_over_priors/modal/run_eval.py --stage eval --external-only --external libevol --temperature 0
     modal volume get halo-dop-smoke eval_out/base.jsonl ./base.jsonl
 
 `--model` takes `base`, `smoke-sft` or any Hub id or Volume path.
@@ -33,7 +34,7 @@ from pathlib import Path
 import modal
 
 from docs_over_priors.build.splits import POOL_CHOICES, STDLIB
-from docs_over_priors.eval import faithqa, gsm8k
+from docs_over_priors.eval import faithqa, gsm8k, libevol
 from docs_over_priors.eval.code_update_arena import DEFAULT_ITEMS as DEFAULT_CUA_ITEMS
 from docs_over_priors.eval.run_eval import EXTERNAL_EVALS
 from docs_over_priors.eval.settings import (
@@ -70,6 +71,7 @@ app = modal.App("halo-dop-run-eval")
 image = (
     modal.Image.from_registry(HALO_IMAGE)
     .entrypoint([])
+    .pip_install(*libevol.PARSER_REQUIREMENTS)
     .env(
         {
             "PYTHONPATH": WORKSPACE,
@@ -287,6 +289,8 @@ def main(
     external_only: bool = False,
     gsm8k_n: int = gsm8k.DATASET.size,
     faithqa_n: int = faithqa.DEFAULT_ROWS,
+    libevol_per_category: int = libevol.DEFAULT_PER_CATEGORY,
+    libevol_max_new_tokens: int = libevol.DEFAULT_MAX_NEW_TOKENS,
     answer_instruction: str = NO_INSTRUCTION,
     bounded: bool = False,
 ) -> None:
@@ -331,11 +335,23 @@ def main(
             "--cua-samples",
             str(cua_samples),
         ]
-        arguments += external_arguments(external)
+        external_flags = external_arguments(external)
+        arguments += external_flags
         if answer_instruction != NO_INSTRUCTION:
             arguments += ["--answer-instruction", answer_instruction]
         if faithqa_n != faithqa.DEFAULT_ROWS:
             arguments += ["--faithqa-n", str(faithqa_n)]
+        if libevol.NAME in external_flags[1::2]:
+            if libevol_per_category < 0 or libevol_max_new_tokens < 1:
+                raise ValueError("--libevol-per-category must be non-negative and --libevol-max-new-tokens positive")
+            arguments += [
+                "--libevol-per-category",
+                str(libevol_per_category),
+                "--libevol-max-new-tokens",
+                str(libevol_max_new_tokens),
+                "--libevol-cache-dir",
+                f"{VOLUME_MOUNT}/external/{libevol.NAME}/{libevol.REVISION}",
+            ]
         if external_only:
             if not external:
                 raise ValueError("--external-only needs --external")

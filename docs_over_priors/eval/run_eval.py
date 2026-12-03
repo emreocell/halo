@@ -37,7 +37,7 @@ from docs_over_priors.catalog import LEVELS
 from docs_over_priors.catalog.in_place import MODULE, PRESENTATIONS
 from docs_over_priors.catalog.prompts import SYSTEM_MESSAGE
 from docs_over_priors.data_pipeline.jsonl import write_jsonl
-from docs_over_priors.eval import code_update_arena, faithqa, general_slice, gsm8k, humaneval, mbpp_test
+from docs_over_priors.eval import code_update_arena, faithqa, general_slice, gsm8k, humaneval, libevol, mbpp_test
 from docs_over_priors.eval.breakdown import Rate, pooled
 from docs_over_priors.eval.hf_generation import Completion, HfGenerator, RenderingError
 from docs_over_priors.eval.settings import (
@@ -62,6 +62,7 @@ EXTERNAL_EVALS = {
     mbpp_test.NAME: mbpp_test,
     gsm8k.NAME: gsm8k,
     faithqa.NAME: faithqa,
+    libevol.NAME: libevol,
 }
 # The externals whose prompts take `--answer-instruction`; the others are refused rather than silently unchanged.
 INSTRUCTED_EXTERNALS = frozenset({"code_update_arena"})
@@ -246,6 +247,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     mbpp_test.add_arguments(parser)
     gsm8k.add_arguments(parser)
     faithqa.add_arguments(parser)
+    libevol.add_arguments(parser)
     args = parser.parse_args(argv)
     uninstructed = [name for name in args.external if name not in INSTRUCTED_EXTERNALS]
     if args.answer_instruction != NO_INSTRUCTION and uninstructed:
@@ -256,7 +258,17 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         parser.error(f"--gsm8k-n must be between 1 and {gsm8k.DATASET.size}")
     if not 1 <= args.faithqa_n <= faithqa.POOL_SIZE:
         parser.error(f"--faithqa-n must be between 1 and {faithqa.POOL_SIZE}")
-    if min(args.mbpp_test_max_new_tokens, args.gsm8k_max_new_tokens, args.faithqa_max_new_tokens) < 1:
+    if args.libevol_per_category < 0:
+        parser.error("--libevol-per-category must be non-negative")
+    if (
+        min(
+            args.mbpp_test_max_new_tokens,
+            args.gsm8k_max_new_tokens,
+            args.faithqa_max_new_tokens,
+            args.libevol_max_new_tokens,
+        )
+        < 1
+    ):
         parser.error("external token limits must be positive")
     if len(set(args.seeds)) != len(args.seeds) or min(args.seeds) < 0:
         parser.error("--seeds must be distinct non-negative integers")

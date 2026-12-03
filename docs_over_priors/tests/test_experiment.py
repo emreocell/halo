@@ -213,7 +213,7 @@ def clear_sleeps():
 def modal_eval(monkeypatch, tmp_path):
     volume = SimpleNamespace(reload=lambda: None, commit=lambda: None)
     image = SimpleNamespace(imports=nullcontext)
-    for method in ("entrypoint", "env", "add_local_dir"):
+    for method in ("entrypoint", "env", "pip_install", "add_local_dir"):
         setattr(image, method, lambda *args, **kwargs: image)
     # What the script asks of its image, for the tests of what the container sets.
     image.environment = {}
@@ -1151,6 +1151,22 @@ class TestEvalVerification:
         with pytest.raises(SystemExit, match="bogus"):
             split("natural,bogus")
         assert set(modal_eval["EXTERNAL_EVALS"]) == set(EXTERNAL_EVALS)
+
+    def test_modal_passes_libevol_limits_and_uses_the_volume_cache(self, modal_eval, monkeypatch, tmp_path):
+        def remote(model, flags, submitted_at):
+            assert model == modal_eval["MODEL_ID"]
+            assert option(flags, "--external") == "libevol"
+            assert "--external-only" in flags
+            assert option(flags, "--libevol-per-category") == "0"
+            assert option(flags, "--libevol-max-new-tokens") == "80"
+            revision = modal_eval["libevol"].REVISION
+            assert option(flags, "--libevol-cache-dir") == f"{tmp_path.as_posix()}/external/libevol/{revision}"
+            return {"returncode": 0, "result": None}
+
+        monkeypatch.setattr(modal_eval["evaluate"], "remote", remote)
+        modal_eval["main"](
+            stage="eval", external="libevol", external_only=True, libevol_per_category=0, libevol_max_new_tokens=80
+        )
 
     def test_modal_private_adapter_uses_the_bounded_remote_and_fetched_checkpoint(
         self, modal_eval, tmp_path, monkeypatch
