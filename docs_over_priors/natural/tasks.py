@@ -9,9 +9,12 @@ the rejection is reported with the slice.
 """
 
 from docs_over_priors.natural.task import NaturalTask
+from docs_over_priors.natural.tasks_copy import COPY_TASKS
+from docs_over_priors.natural.tasks_fractions import FRACTION_TASKS
 from docs_over_priors.natural.tasks_numeric import NUMERIC_TASKS
 from docs_over_priors.natural.tasks_objects import OBJECT_TASKS
 from docs_over_priors.natural.tasks_text import TEXT_TASKS
+from docs_over_priors.natural.tasks_typing import TYPING_TASKS
 
 GAUSSIAN_HABIT = "a Gaussian kernel estimate from statistics.NormalDist, the only kernel the standard library had"
 FLOAT_HABIT = "the unfused float expression, rounded after the multiplication and again after the addition"
@@ -860,4 +863,4 @@ def int_max_heap_layout(numbers):
     ),
 )
 
-TASKS = (*CORE_TASKS, *NUMERIC_TASKS, *OBJECT_TASKS, *TEXT_TASKS)
+TASKS = (*CORE_TASKS, *NUMERIC_TASKS, *FRACTION_TASKS, *OBJECT_TASKS, *TYPING_TASKS, *COPY_TASKS, *TEXT_TASKS)

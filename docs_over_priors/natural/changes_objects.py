@@ -1,5 +1,86 @@
 """Documented object-model, date and typing changes of the natural slice, each quoted from its official source."""
 
-from docs_over_priors.natural.change import Change
+from docs_over_priors.natural.change import DOCS_ROOT, WHATS_NEW, Change
+from docs_over_priors.natural.shims import (
+    copy_replace,
+    datetime_date_strptime,
+    datetime_time_strptime,
+    typing_get_protocol_members,
+    typing_is_protocol,
+)
 
-OBJECT_CHANGES: tuple[Change, ...] = ()
+OBJECT_CHANGES: tuple[Change, ...] = (
+    Change(
+        key="copy.replace",
+        api="copy.replace",
+        version="3.13",
+        module="copy",
+        kind="new function",
+        source_kind=WHATS_NEW,
+        quote=(
+            "The new replace() function and the replace protocol make creating modified copies of objects much "
+            "simpler. This is especially useful when working with immutable objects."
+        ),
+        quote_url=f"{DOCS_ROOT}/whatsnew/3.13.html#copy",
+        signatures=("copy.replace(obj, /, **changes)",),
+        reference="Creates a new object of the same type as obj, replacing fields with values from changes.",
+        reference_url=f"{DOCS_ROOT}/library/copy.html#copy.replace",
+        shim=copy_replace,
+    ),
+    Change(
+        key="typing.get_protocol_members",
+        api="typing.get_protocol_members",
+        version="3.13",
+        module="typing",
+        kind="new function",
+        source_kind=WHATS_NEW,
+        quote="Add get_protocol_members() to return the set of members defining a typing.Protocol.",
+        quote_url=f"{DOCS_ROOT}/whatsnew/3.13.html#typing",
+        signatures=("typing.get_protocol_members(tp)",),
+        reference="Return the set of members defined in a Protocol.",
+        reference_url=f"{DOCS_ROOT}/library/typing.html#typing.get_protocol_members",
+        shim=typing_get_protocol_members,
+    ),
+    Change(
+        key="typing.is_protocol",
+        api="typing.is_protocol",
+        version="3.13",
+        module="typing",
+        kind="new function",
+        source_kind=WHATS_NEW,
+        quote="Add is_protocol() to check whether a class is a Protocol.",
+        quote_url=f"{DOCS_ROOT}/whatsnew/3.13.html#typing",
+        signatures=("typing.is_protocol(tp)",),
+        reference="Determine if a type is a Protocol.",
+        reference_url=f"{DOCS_ROOT}/library/typing.html#typing.is_protocol",
+        shim=typing_is_protocol,
+    ),
+    Change(
+        key="datetime.date.strptime",
+        api="datetime.date.strptime",
+        version="3.14",
+        module="datetime",
+        kind="new method",
+        source_kind=WHATS_NEW,
+        quote="Add the strptime() method to the datetime.date and datetime.time classes.",
+        quote_url=f"{DOCS_ROOT}/whatsnew/3.14.html#datetime",
+        signatures=("datetime.date.strptime(date_string, format)",),
+        reference="Return a date corresponding to date_string, parsed according to format.",
+        reference_url=f"{DOCS_ROOT}/library/datetime.html#datetime.date.strptime",
+        shim=datetime_date_strptime,
+    ),
+    Change(
+        key="datetime.time.strptime",
+        api="datetime.time.strptime",
+        version="3.14",
+        module="datetime",
+        kind="new method",
+        source_kind=WHATS_NEW,
+        quote="Add the strptime() method to the datetime.date and datetime.time classes.",
+        quote_url=f"{DOCS_ROOT}/whatsnew/3.14.html#datetime",
+        signatures=("datetime.time.strptime(date_string, format)",),
+        reference="Return a time corresponding to date_string, parsed according to format.",
+        reference_url=f"{DOCS_ROOT}/library/datetime.html#datetime.time.strptime",
+        shim=datetime_time_strptime,
+    ),
+)

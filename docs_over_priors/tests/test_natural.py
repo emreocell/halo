@@ -11,7 +11,6 @@ import pytest
 
 from docs_over_priors.build.conflict_filter import ACCEPTED, NAIVE_PASSED
 from docs_over_priors.catalog.prompts import SYSTEM_MESSAGE
-from docs_over_priors.catalog.shim import FACADE_PATCHES
 from docs_over_priors.eval import run_eval
 from docs_over_priors.harness.expectations import suite_from_data
 from docs_over_priors.harness.screening import ALLOWED_IMPORTS, find_violations
@@ -63,7 +62,7 @@ def verdicts(rows):
 def test_every_accepted_reference_passes_and_naive_fails_under_the_shim(rows, verdicts):
     accepted = {row_id for row_id, verdict in verdicts.items() if verdict.accepted}
     assert accepted == {row["id"] for row in rows} - REJECTED
-    assert len(accepted) >= 20
+    assert len(accepted) >= 80
     for row_id in accepted:
         assert verdicts[row_id].reason == ACCEPTED
         assert verdicts[row_id].naive_status in {"failed", "error", "rejected"}
@@ -97,14 +96,33 @@ def test_solutions_pass_the_screen_and_define_the_entry_point(rows):
             assert f"def {row['meta']['entry_point']}(" in source
 
 
+# Runs a shim's source alone in a fresh interpreter (some shims patch a standard-library class in place) and reports
+# the modules it patches: {module: [replaced names, hidden names]}.
+LOAD_SHIM = """
+import json
+import sys
+
+namespace = {}
+exec(compile(sys.stdin.read(), "shim.py", "exec"), namespace)
+print(json.dumps({m: [sorted(r), list(h)] for m, (r, h) in namespace["_FACADE_PATCHES"].items()}))
+"""
+
+
 def test_every_shim_is_self_contained_and_patches_only_allowed_modules():
     for change in (change for change in CHANGES.values() if change.shim is not None):
-        namespace = {}
-        exec(compile(items.shim_source(change), "shim.py", "exec"), namespace)
-        patches = namespace[FACADE_PATCHES]
-        assert set(patches) == {change.module} <= ALLOWED_IMPORTS
+        done = subprocess.run(
+            [sys.executable, "-I", "-c", LOAD_SHIM],
+            input=items.shim_source(change),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        assert done.returncode == 0, (change.key, done.stderr[-1000:])
+        patches = json.loads(done.stdout)
+        assert set(patches) == {change.module} <= ALLOWED_IMPORTS, change.key
         replaced, hidden = patches[change.module]
-        assert replaced and hidden == ()
+        assert replaced and hidden == [], change.key
 
 
 def imported_names(path: Path) -> set[str]:
@@ -171,6 +189,8 @@ def test_provenance_covers_every_quoted_page_and_the_credit_total():
         assert re.fullmatch(r"https://docs\.python\.org/3\.14/(whatsnew|library)/[\w.]+\.html", page.url)
         assert re.fullmatch(r"[0-9a-f]{64}", page.sha256)
         assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", page.fetched_on)
+        assert page.rechecked_on == "" or re.fullmatch(r"\d{4}-\d{2}-\d{2}", page.rechecked_on)
+        assert page.credits_used == 1 + bool(page.rechecked_on)
         assert page.characters > 0 and page.credits_used >= 1
     assert sum(page.credits_used for page in provenance.PAGES) == provenance.CREDITS_SPENT
     for change in CHANGES.values():

@@ -899,7 +899,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--external-natural",
         action="store_true",
-        help="also score the evaluation-only natural slice (real Python 3.13/3.14 changes) in every eval stage",
+        help="also score the evaluation-only natural slice (real Python 3.12 to 3.14 changes) in every eval stage",
     )
     parser.add_argument("--stages", choices=STAGES, default="all")
     parser.add_argument("--results-root", type=Path, default=DEFAULT_RESULTS_ROOT)
