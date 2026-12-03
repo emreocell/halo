@@ -28,8 +28,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from docs_over_priors.build.generation import PRESENTATION_CHOICES, FamilyStats, generate_dataset
-from docs_over_priors.build.splits import FAMILY_ORDER
+from docs_over_priors.build.generation import MIXED, PRESENTATION_CHOICES, FamilyStats, generate_dataset
+from docs_over_priors.build.splits import BOTH_POOLS, FAMILY_ORDER, NUMPY, POOL_CHOICES, STDLIB
 from docs_over_priors.catalog import LEVELS
 from docs_over_priors.catalog.in_place import MODULE, PRESENTATIONS
 from docs_over_priors.catalog.prompts import SYSTEM_MESSAGE
@@ -44,6 +44,7 @@ from docs_over_priors.eval.settings import (
     DEFAULT_SEEDS,
     DEFAULT_TEMPERATURE,
 )
+from docs_over_priors.harness.sandbox import require_container
 from docs_over_priors.harness.scoring import score_response
 from docs_over_priors.natural import evaluation as natural_evaluation
 
@@ -88,6 +89,31 @@ LEGACY_SLICE_NAMES = {
 }
 
 
+def _pool_slice(pool: str, control: bool, presentation: str | None = None) -> Callable[[dict], bool]:
+    return lambda row: (
+        row["control"] == control
+        and row["pool"] == pool
+        and (presentation is None or row["presentation"] == presentation)
+    )
+
+
+def pool_slices(pools: str, presentation: str) -> dict[str, Callable[[dict], bool]]:
+    """Slices of each selected pool, and of each pool and presentation when the run mixes both presentations.
+
+    A run on the standard library alone adds none: its pool slice would repeat `mutated` and `control`.
+    """
+    if pools == STDLIB:
+        return {}
+    selected = (STDLIB, NUMPY) if pools == BOTH_POOLS else (pools,)
+    splits = (None, *PRESENTATIONS) if presentation == MIXED else (None,)
+    return {
+        "_".join(filter(None, (kind, pool, split))): _pool_slice(pool, control, split)
+        for pool in selected
+        for kind, control in (("mutated", False), ("control", True))
+        for split in splits
+    }
+
+
 class Generator(Protocol):
     def __call__(
         self, prompts: list[list[dict]], seed: int, max_new_tokens: int | None = None
@@ -107,6 +133,7 @@ class Settings:
     batch_size: int
     workers: int
     presentation: str = MODULE
+    pools: str = STDLIB
 
 
 def _log(message: str) -> None:
@@ -145,6 +172,13 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         choices=PRESENTATION_CHOICES,
         default=MODULE,
         help="item presentation; `mixed` reports the module and in-place slices side by side",
+    )
+    parser.add_argument(
+        "--pools",
+        choices=POOL_CHOICES,
+        default=STDLIB,
+        help="base functions of the eval items: the standard library, the opt-in numpy pool (needs the locked "
+        "sandbox container) or both",
     )
     parser.add_argument("--out", type=Path, default=None, help="result JSON (default: a file in the system temp dir)")
     parser.add_argument(
@@ -201,7 +235,14 @@ def build_item_sets(
     for seed in settings.seeds:
         started = time.monotonic()
         rows, stats = build_rows(
-            "eval", settings.items, seed, settings.workers, settings.difficulty, True, settings.presentation
+            "eval",
+            settings.items,
+            seed,
+            settings.workers,
+            settings.difficulty,
+            True,
+            settings.presentation,
+            settings.pools,
         )
         for row in rows:
             check_system_message(row)
@@ -229,6 +270,7 @@ def score_row(row: dict, seed: int, completion: Completion) -> dict:
         "family_seen": meta["family_seen"],
         "primary_family_seen": meta["primary_family_seen"],
         "presentation": meta.get("presentation", MODULE),
+        "pool": NUMPY if NUMPY in row["tests"].get("imports", ()) else STDLIB,
         "outcomes": [passed],
         "status": status,
         "detail": detail,
@@ -258,7 +300,7 @@ def slice_stats(rates: list[Rate]) -> dict:
     }
 
 
-def summarize(scored: dict[int, list[dict]]) -> dict:
+def summarize(scored: dict[int, list[dict]], pools: str = STDLIB, presentation: str = MODULE) -> dict:
     """Slice statistics over seeds: headline slices, then every family with its control twins."""
     seeds = list(scored)
 
@@ -275,7 +317,7 @@ def summarize(scored: dict[int, list[dict]]) -> dict:
             "mutated": stats(lambda row, name=family: row["family"] == name and not row["control"]),
             "control": stats(lambda row, name=family: row["family"] == name and row["control"]),
         }
-    slices = {name: stats(select) for name, select in SLICES.items()}
+    slices = {name: stats(select) for name, select in (SLICES | pool_slices(pools, presentation)).items()}
     slices |= {old: slices[new] for old, new in LEGACY_SLICE_NAMES.items()}
     return {"slices": slices, "families": families}
 
@@ -369,6 +411,8 @@ def default_output_path(args: argparse.Namespace) -> Path:
     name = f"{slug[-80:]}_d{args.difficulty}_n{args.n}_s{seeds}_t{args.temperature:g}_k{args.max_new_tokens}"
     if args.presentation != MODULE:
         name += f"_p{args.presentation}"
+    if args.pools != STDLIB:
+        name += f"_pools{args.pools}"
     return Path(tempfile.gettempdir()) / "docs_over_priors_eval" / f"{name}_{digest}.json"
 
 
@@ -418,8 +462,9 @@ def run_evaluation(settings: Settings, generator: Generator, item_sets: dict) ->
             "system_message": SYSTEM_MESSAGE,
             "split": "eval",
             "presentation": settings.presentation,
+            "pools": settings.pools,
         },
-        **summarize(scored),
+        **summarize(scored, settings.pools, settings.presentation),
         "hygiene": summarize_hygiene(scored),
         "item_generation": describe_generation(item_sets),
         "timing": {name: round(value, 1) for name, value in timing.items()},
@@ -439,7 +484,11 @@ def main(argv: list[str] | None = None, *, load_generator=load_hf_generator, bui
         batch_size=args.batch_size,
         workers=args.workers,
         presentation=args.presentation,
+        pools=args.pools,
     )
+    if settings.pools != STDLIB:
+        # Building the items already runs the reference and naive solutions, so the check precedes everything.
+        require_container()
     item_sets = build_item_sets(settings, build_rows)
     started = time.monotonic()
     generator = load_generator(settings)

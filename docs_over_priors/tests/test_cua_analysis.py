@@ -30,7 +30,7 @@ def test_eval_cli_records_cua_conditions_alongside_synthetic_answers(tmp_path, m
         "control": False,
         "meta": {"difficulty": 3, "family_seen": True, "primary_family_seen": True},
         "prompt": [{"role": "system", "content": run_eval.SYSTEM_MESSAGE}],
-        "tests": "",
+        "tests": {},
         "shim_source": "",
     }
     responses = ["", "```python\nanswer = 1\n```", "```python\nanswer = 2\n```"]
