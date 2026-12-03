@@ -321,15 +321,20 @@ def run_rationale_annotate(args: argparse.Namespace) -> None:
     if args.reuse_dataset or args.reuse_annotations:
         if not (args.reuse_dataset and args.reuse_annotations):
             raise SystemExit("--reuse-dataset and --reuse-annotations go together")
-        prior = {int(n): c for n, c in json.loads(args.reuse_annotations.read_text("utf-8")).items()}
+        prior = {
+            int(n): c
+            for n, c in json.loads(args.reuse_annotations.read_text("utf-8")).items()
+            if rationale.parse_comment(c, plan=args.plan) == c
+        }
         known = rationale.reuse_comments(rows, numbers, read_jsonl(args.reuse_dataset), prior)
     comments, summary = rationale.annotate(
         rows,
         numbers,
-        args.out_dir / "rationale.journal.jsonl",
+        args.out_dir / ("plan.journal.jsonl" if args.plan else "rationale.journal.jsonl"),
         budget=args.budget,
         key=key,
         workers=args.workers,
+        plan=args.plan,
         known=known,
     )
     write_json(args.out_dir / ANNOTATIONS, {str(number): comment for number, comment in sorted(comments.items())})
@@ -353,7 +358,7 @@ def run_rationale_stage(args: argparse.Namespace) -> None:
 def run_rationale_finalize(args: argparse.Namespace) -> None:
     rows = read_jsonl(args.out_dir / "annotated_rft_sft.jsonl")
     where = {int(number): found for number, found in json.loads((args.out_dir / ROW_MAP).read_text("utf-8")).items()}
-    kept, dropped = rationale.drop_unverified(rows, where, args.scores)
+    kept, dropped = rationale.drop_unverified(rows, where, args.scores, only_verified=args.only_verified)
     write_jsonl(args.target, kept)
     report = {
         "rows_in": len(rows),
@@ -362,6 +367,8 @@ def run_rationale_finalize(args: argparse.Namespace) -> None:
         "dropped_rows": dropped,
         "rows_out": len(kept),
     }
+    if args.only_verified:
+        report["unannotated_excluded"] = len(rows) - len(where)
     write_json(args.out_dir / "finalize_report.json", report)
     sys.stdout.write(json.dumps(report) + "\n")
 
@@ -565,6 +572,7 @@ def build_parser() -> argparse.ArgumentParser:
     annotate.add_argument("--out-dir", type=Path, required=True)
     annotate.add_argument("--budget", type=float, required=True, help="USD cap, journal included")
     annotate.add_argument("--workers", type=int, default=WORKERS)
+    annotate.add_argument("--plan", action="store_true", help="write a labeled 3–5 line plan per answer")
     annotate.add_argument(
         "--reuse-dataset", type=Path, help="an earlier run's dataset; its identical rows keep comments"
     )
@@ -581,6 +589,9 @@ def build_parser() -> argparse.ArgumentParser:
     finalize.add_argument("--out-dir", type=Path, required=True)
     finalize.add_argument("--scores", type=Path, required=True, help="output of modal/score_batch.py")
     finalize.add_argument("--target", type=Path, required=True, help="the dataset file to write")
+    finalize.add_argument(
+        "--only-verified", action="store_true", help="require a score for each annotation and exclude unannotated rows"
+    )
     finalize.set_defaults(handler=run_rationale_finalize)
 
     export = commands.add_parser(
