@@ -117,6 +117,9 @@ def sample(root: Path, destination: Path, options: dict, repo_id: str, prefix: s
     if model := options.get("model"):
         model_path = fetch_directory(repo_id, revision, model, root / "input")
         command += ["--model", str(model_path)]
+    if adapter := options.get("adapter"):
+        adapter_path = fetch_adapter(repo_id, revision, adapter, root / "input")
+        command += ["--adapter", str(adapter_path)]
     subprocess.run(command, cwd=root / "source", env=stage_environment(root), check=True)
 
 

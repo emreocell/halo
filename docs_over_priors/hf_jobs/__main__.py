@@ -104,14 +104,12 @@ def submit(api: HfApi, request: Request) -> int:
         raise ValueError("The estimated job charge exceeds --max-cost")
     open_private_dataset(api, request.repo_id)
     required_artifact = None
-    if request.stage == "merge":
-        required_artifact = f"{request.options['adapter']}/adapter_config.json"
+    if adapter := request.options.get("adapter"):
+        required_artifact = f"{adapter}/adapter_config.json"
     elif request.options.get("workspace_model") or (
         request.stage == "sample" and request.options["model"] is not None
     ):
         required_artifact = f"{request.options['model']}/config.json"
-    elif request.stage == "eval" and request.options["adapter"]:
-        required_artifact = f"{request.options['adapter']}/adapter_config.json"
     if required_artifact and not api.file_exists(request.repo_id, required_artifact, repo_type="dataset"):
         raise ValueError(f"Missing workspace artifact: {required_artifact}")
     revision = upload_request(

@@ -102,6 +102,7 @@ def test_sample_accepts_base_or_merged_model(tmp_path: Path, model: str):
     request = build_request(args, "example", RUN_ID)
 
     assert request.options["model"] == (None if model == "base" else f"runs/merge-{RUN_ID}/outputs/model")
+    assert request.options["adapter"] is None
     arguments = request.options["arguments"]
     assert dict(zip(arguments[::2], arguments[1::2], strict=True)) == {
         "--num-prompts": "0",
@@ -193,6 +194,34 @@ def test_rejects_workspace_paths_in_credential_directory(tmp_path: Path):
 
 ADAPTER_URI = build_artifact_uri("example/halo-dop-work", f"runs/sft_reference-{RUN_ID}/outputs/adapter")
 MERGED_URI = build_artifact_uri("example/halo-dop-work", f"runs/merge-{RUN_ID}/outputs/model")
+
+
+def test_sample_forwards_an_adapter_beside_the_base(tmp_path: Path):
+    prompts = tmp_path / "prompts.jsonl"
+    prompts.touch()
+    args = build_parser().parse_args(
+        ["sample", "--model", "base", "--adapter", ADAPTER_URI, "--input-path", str(prompts)]
+    )
+    options = build_request(args, "example", RUN_ID).options
+    assert options["adapter"] == f"runs/sft_reference-{RUN_ID}/outputs/adapter"
+    assert options["model"] is None
+    assert "--adapter" not in options["arguments"]
+
+
+@pytest.mark.parametrize(
+    ("model", "adapter", "error"),
+    [
+        (MERGED_URI, ADAPTER_URI, "requires --model base"),
+        ("base", MERGED_URI, "adapter artifact URI"),
+        ("base", ADAPTER_URI.replace("example/", "other/"), "selected workspace"),
+    ],
+)
+def test_sample_refuses_incompatible_adapter_requests(tmp_path: Path, model: str, adapter: str, error: str):
+    prompts = tmp_path / "prompts.jsonl"
+    prompts.touch()
+    args = build_parser().parse_args(["sample", "--model", model, "--adapter", adapter, "--input-path", str(prompts)])
+    with pytest.raises(ValueError, match=error):
+        build_request(args, "example", RUN_ID)
 
 
 def eval_request(tmp_path: Path, *extra: str):
