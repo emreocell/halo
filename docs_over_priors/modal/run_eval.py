@@ -11,6 +11,7 @@ result. The model comes from the public Hub, or from the merged SFT smoke model 
     modal run docs_over_priors/modal/run_eval.py --stage eval --n 16 --seeds "0"     # 1x H100
     modal run docs_over_priors/modal/run_eval.py --stage eval --model smoke-sft --out result.json
     modal run docs_over_priors/modal/run_eval.py --stage eval --presentation mixed --out result.json
+    modal run docs_over_priors/modal/run_eval.py --stage eval --pools all --out result.json
     modal run docs_over_priors/modal/run_eval.py --stage eval --external code_update_arena --completions-out base.jsonl
     modal run docs_over_priors/modal/run_eval.py --stage eval --external code_update_arena --cua-samples 5
     modal run docs_over_priors/modal/run_eval.py --stage eval --external code_update_arena,natural,general,humaneval
@@ -30,6 +31,7 @@ from pathlib import Path
 
 import modal
 
+from docs_over_priors.build.splits import POOL_CHOICES, STDLIB
 from docs_over_priors.eval.code_update_arena import DEFAULT_ITEMS as DEFAULT_CUA_ITEMS
 from docs_over_priors.eval.settings import (
     DEFAULT_BATCH_SIZE,
@@ -199,6 +201,7 @@ def main(
     stage: str,
     model: str = "base",
     presentation: str = "module",
+    pools: str = STDLIB,
     seeds: str = " ".join(map(str, DEFAULT_SEEDS)),
     n: int = DEFAULT_ITEMS,
     difficulty: int = 3,
@@ -217,6 +220,8 @@ def main(
     target = resolve_model(model)
     if presentation not in PRESENTATIONS:
         raise SystemExit(f"--presentation must be one of {', '.join(PRESENTATIONS)}")
+    if pools not in POOL_CHOICES:
+        raise SystemExit(f"--pools must be one of {', '.join(POOL_CHOICES)}")
     if stage == "probe":
         result = probe.remote(target)
     elif stage == "download":
@@ -233,6 +238,8 @@ def main(
             str(difficulty),
             "--presentation",
             presentation,
+            "--pools",
+            pools,
             "--max-new-tokens",
             str(max_new_tokens),
             "--temperature",

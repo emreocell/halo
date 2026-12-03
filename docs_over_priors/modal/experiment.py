@@ -18,15 +18,16 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from types import MappingProxyType
 
 from docs_over_priors.build.cli import write_jsonl
 from docs_over_priors.build.generation import PRESENTATION_CHOICES
-from docs_over_priors.build.splits import SEED_RANGES, SEEDS_PER_RUN
+from docs_over_priors.build.splits import POOL_CHOICES, SEED_RANGES, SEEDS_PER_RUN, STDLIB
 from docs_over_priors.catalog import LEVELS
 from docs_over_priors.catalog.in_place import MODULE
 from docs_over_priors.data_pipeline.cli import OFFLINE_GRPO_FILE, REFERENCE_SFT_FILE, REJECTION_SFT_FILE, REPORT_FILE
@@ -35,6 +36,7 @@ from docs_over_priors.data_pipeline.records import load_items
 from docs_over_priors.data_pipeline.reference_sft import build_reference_rows
 from docs_over_priors.eval.code_update_arena import DEFAULT_ITEMS as DEFAULT_CUA_ITEMS
 from docs_over_priors.eval.settings import DEFAULT_ITEMS, DEFAULT_SEEDS
+from docs_over_priors.harness.numpy_surface import CONTAINER_MARKER
 from docs_over_priors.modal.experiment_errors import ExperimentError, StepFailed
 from docs_over_priors.modal.experiment_workspace import (
     REPO_ROOT,
@@ -100,7 +102,7 @@ METHODS = {
     "rft": Method("sft_rft", REJECTION_SFT_FILE, True),
     "grpo": Method("grpo_offline", OFFLINE_GRPO_FILE, True),
 }
-Runner = Callable[[Sequence[str], Path], int]
+Runner = Callable[[Sequence[str], Path, Mapping[str, str]], int]
 
 
 @dataclass(frozen=True)
@@ -124,6 +126,8 @@ class Settings:
     easy_max_per_prompt: int
     train_presentation: str = MODULE
     eval_presentation: str = MODULE
+    train_pools: str = STDLIB
+    eval_pools: str = STDLIB
     external_natural: bool = False
     cua_samples: int = 1
     attempt: int = 1
@@ -177,6 +181,8 @@ class Settings:
             "easy_max_per_prompt": self.easy_max_per_prompt,
             "train_presentation": self.train_presentation,
             "eval_presentation": self.eval_presentation,
+            "train_pools": self.train_pools,
+            "eval_pools": self.eval_pools,
             "external_natural": self.external_natural,
             "cua_samples": self.cua_samples,
             "train_overrides": list(self.train_overrides),
@@ -237,6 +243,8 @@ def settings_from_args(args: argparse.Namespace) -> Settings:
         easy_max_per_prompt=args.easy_max_per_prompt,
         train_presentation=args.train_presentation,
         eval_presentation=args.eval_presentation,
+        train_pools=args.train_pools,
+        eval_pools=args.eval_pools,
         external_natural=args.external_natural,
         cua_samples=args.cua_samples,
         attempt=args.attempt,
@@ -270,10 +278,13 @@ def format_estimate(lines: Sequence[CostLine]) -> str:
     )
 
 
-def run_subprocess(argv: Sequence[str], log_path: Path) -> int:
-    """Run a command from the repository root, appending its output to `log_path`; the log is the only output."""
+def run_subprocess(argv: Sequence[str], log_path: Path, extra_environment: Mapping[str, str]) -> int:
+    """Run a command from the repository root, appending its output to `log_path`; the log is the only output.
+
+    `extra_environment` is added to this one subprocess's environment and to no other.
+    """
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    environment = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+    environment = {**os.environ, "PYTHONIOENCODING": "utf-8", **extra_environment}
     with log_path.open("ab") as sink:
         sink.write(f"$ {' '.join(argv[:6])} ...\n".encode())
         sink.flush()
@@ -323,6 +334,7 @@ def verify_eval_result(
     presentation: str = MODULE,
     expect_natural: bool = False,
     expect_samples: int = 1,
+    pools: str = STDLIB,
 ) -> None:
     """The local result file must hold the slices of the requested presentation, and CodeUpdateArena (with the
     requested samples per item) and the natural slice must have run when they were asked for."""
@@ -333,6 +345,9 @@ def verify_eval_result(
     scored = result.get("settings", {}).get("presentation", MODULE)
     if scored != presentation:
         raise StepFailed(f"{path.name} was scored on {scored!r} items, not {presentation!r}")
+    scored_pools = result.get("settings", {}).get("pools", STDLIB)
+    if scored_pools != pools:
+        raise StepFailed(f"{path.name} was scored on the {scored_pools!r} pools, not {pools!r}")
     for name, expected in ((EXTERNAL_EVAL, expect_external), (NATURAL_EVAL, expect_natural)):
         status = result.get("external", {}).get(name, {}).get("status")
         if expected and status != "ok":
@@ -469,10 +484,18 @@ class Experiment:
         self.workspace.mark_done(name, seconds, token)
         self.say(f"done  {name} in {seconds:.0f}s")
 
-    def execute(self, name: str, argv: Sequence[str], *, creates_app: bool = False) -> None:
+    def execute(
+        self,
+        name: str,
+        argv: Sequence[str],
+        *,
+        creates_app: bool = False,
+        environment: Mapping[str, str] = MappingProxyType({}),
+    ) -> None:
         """Run one command; a Modal app-creation rate limit is retried with a growing wait, any other failure raises.
 
-        `creates_app` spaces this launch from the other threads' launches, which is what avoids the rate limit.
+        `creates_app` spaces this launch from the other threads' launches, which is what avoids the rate limit;
+        `environment` is added to the command's own environment.
         """
         log = self.workspace.log_path(name)
         for attempt in range(RATE_LIMIT_RETRIES + 1):
@@ -480,7 +503,7 @@ class Experiment:
                 self._wait_for_launch_slot()
             # The log is appended across attempts and runs, so only what this attempt wrote can show its failure.
             offset = log.stat().st_size if log.is_file() else 0
-            code = self._runner(argv, log)
+            code = self._runner(argv, log, environment)
             if not code:
                 return
             if attempt == RATE_LIMIT_RETRIES or not self._hit_rate_limit(log, offset):
@@ -554,9 +577,14 @@ class Experiment:
                 level,
                 target,
                 settings.train_presentation,
+                settings.train_pools,
             )
             self.step(
-                f"items-d{level}", [target], lambda argv=argv, level=level: self.execute(f"items-d{level}", argv)
+                f"items-d{level}",
+                [target],
+                lambda argv=argv, level=level: self.execute(
+                    f"items-d{level}", argv, environment=self._build_environment(settings.train_pools)
+                ),
             )
             files.append(target)
         return files
@@ -566,21 +594,38 @@ class Experiment:
         for seed in settings.eval_seeds:
             target = self.workspace.path("eval_items", f"eval_s{seed}.jsonl")
             argv = self._build_argv(
-                "eval", settings.eval_n, seed, settings.eval_difficulty, target, settings.eval_presentation
+                "eval",
+                settings.eval_n,
+                seed,
+                settings.eval_difficulty,
+                target,
+                settings.eval_presentation,
+                settings.eval_pools,
             )
             self.step(
-                f"eval-items-s{seed}", [target], lambda argv=argv, seed=seed: self.execute(f"eval-items-s{seed}", argv)
+                f"eval-items-s{seed}",
+                [target],
+                lambda argv=argv, seed=seed: self.execute(
+                    f"eval-items-s{seed}", argv, environment=self._build_environment(settings.eval_pools)
+                ),
             )
             files.append(target)
         return files
 
     @staticmethod
-    def _build_argv(split: str, count: int, seed: int, level: int, target: Path, presentation: str) -> list[str]:
+    def _build_argv(
+        split: str, count: int, seed: int, level: int, target: Path, presentation: str, pools: str
+    ) -> list[str]:
         return [
             sys.executable, "-m", "docs_over_priors.build",
             "--split", split, "--n", str(count), "--seed", str(seed), "--difficulty", str(level),
-            "--presentation", presentation, "--out", str(target),
+            "--presentation", presentation, "--pools", pools, "--out", str(target),
         ]  # fmt: skip
+
+    @staticmethod
+    def _build_environment(pools: str) -> dict[str, str]:
+        # The build runs only our own reference, naive and control solutions; a model's code is scored in a container.
+        return {} if pools == STDLIB else {CONTAINER_MARKER: "1"}
 
     def _sample_and_score(self, item_files: list[Path]) -> None:
         settings, workspace = self.settings, self.workspace
@@ -741,7 +786,7 @@ class Experiment:
         arguments = [
             "--stage", "eval", "--model", settings.model_path(method), "--seeds", " ".join(map(str, settings.eval_seeds)),
             "--n", str(settings.eval_n), "--difficulty", str(settings.eval_difficulty),
-            "--presentation", settings.eval_presentation, "--out", str(target),
+            "--presentation", settings.eval_presentation, "--pools", settings.eval_pools, "--out", str(target),
             "--completions-out", settings.completions_file(method),
         ]  # fmt: skip
         external = [EXTERNAL_EVAL] if settings.cua_n else []
@@ -760,6 +805,7 @@ class Experiment:
             settings.eval_presentation,
             settings.external_natural,
             settings.cua_samples,
+            settings.eval_pools,
         )
 
     def _fetch_completions(self, method: str, target: Path) -> None:
@@ -855,6 +901,18 @@ def build_parser() -> argparse.ArgumentParser:
         choices=PRESENTATION_CHOICES,
         default=MODULE,
         help="item presentation of the eval items; `mixed` reports both slices side by side",
+    )
+    parser.add_argument(
+        "--train-pools",
+        choices=POOL_CHOICES,
+        default=STDLIB,
+        help="base functions of the training items: the standard library, the opt-in numpy pool or both",
+    )
+    parser.add_argument(
+        "--eval-pools",
+        choices=POOL_CHOICES,
+        default=STDLIB,
+        help="base functions of the own eval items; numpy items are scored only in the Modal containers",
     )
     parser.add_argument("--max-per-prompt", type=int, default=2, help="passing completions kept per hard prompt")
     parser.add_argument(

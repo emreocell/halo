@@ -81,6 +81,7 @@ def build_parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--n", type=positive, default=run_eval.DEFAULT_ITEMS)
     evaluate.add_argument("--difficulty", type=int, choices=run_eval.LEVELS, default=3)
     evaluate.add_argument("--presentation", choices=run_eval.PRESENTATION_CHOICES, default=run_eval.MODULE)
+    evaluate.add_argument("--pools", choices=run_eval.POOL_CHOICES, default=run_eval.STDLIB)
     evaluate.add_argument("--max-new-tokens", type=positive, default=run_eval.DEFAULT_MAX_NEW_TOKENS)
     evaluate.add_argument("--temperature", type=nonnegative_number, default=run_eval.DEFAULT_TEMPERATURE)
     evaluate.add_argument("--batch-size", type=positive, default=run_eval.DEFAULT_BATCH_SIZE)
@@ -131,6 +132,8 @@ def eval_arguments(args: argparse.Namespace) -> list[str]:
         str(args.difficulty),
         "--presentation",
         args.presentation,
+        "--pools",
+        args.pools,
         "--max-new-tokens",
         str(args.max_new_tokens),
         "--temperature",

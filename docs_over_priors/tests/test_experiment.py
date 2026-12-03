@@ -2,6 +2,7 @@
 
 import ast
 import json
+import os
 import re
 import runpy
 import sys
@@ -24,6 +25,7 @@ from docs_over_priors.data_pipeline.records import read_jsonl
 from docs_over_priors.data_pipeline.reference_sft import reference_answer
 from docs_over_priors.data_pipeline.stage_inputs import scoring_rows
 from docs_over_priors.eval.run_eval import EXTERNAL_EVALS
+from docs_over_priors.harness.numpy_surface import CONTAINER_MARKER
 from docs_over_priors.harness.scoring import score_response
 from docs_over_priors.modal import experiment as exp
 from docs_over_priors.modal import experiment_report as report
@@ -37,12 +39,16 @@ RATE_LIMIT_TEXT = "App create rate limit exceeded. Please wait and retry."
 
 
 def eval_fixture(
-    offset: float = 0.0, external: str | None = "ok", presentation: str = "module", natural: str | None = None
+    offset: float = 0.0,
+    external: str | None = "ok",
+    presentation: str = "module",
+    natural: str | None = None,
+    pools: str = "stdlib",
 ) -> dict:
     """A result JSON shaped like `run_eval`'s: four slices, the CodeUpdateArena conditions and, if asked, the natural
     slice."""
     result = {
-        "settings": {"presentation": presentation},
+        "settings": {"presentation": presentation, "pools": pools},
         "slices": {name: {"mean": 0.5 + offset, "std": 0.02} for name in SLICE_NAMES},
         "external": {},
     }
@@ -103,6 +109,7 @@ class FakeRunner:
         rate_limit_times: int = 1,
     ):
         self.calls: list[list[str]] = []
+        self.environments: list[dict[str, str]] = []
         self.fail_on, self.external, self.natural = fail_on, external, natural
         self.rate_limit, self.rate_limits_left = rate_limit, rate_limit_times
         self.lock = threading.Lock()
@@ -111,10 +118,11 @@ class FakeRunner:
         self.fetched: list[list[str]] = []
         self.samples_per_prompt = 0
 
-    def __call__(self, argv, log_path: Path) -> int:
+    def __call__(self, argv, log_path: Path, environment) -> int:
         argv = list(argv)
         with self.lock:
             self.calls.append(argv)
+            self.environments.append(dict(environment))
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with log_path.open("a", encoding="utf-8") as log:
             log.write("fake log\n")
@@ -164,6 +172,7 @@ class FakeRunner:
             result = eval_fixture(
                 external=self.external,
                 presentation=option(argv, "--presentation"),
+                pools=option(argv, "--pools"),
                 natural=self.natural if exp.NATURAL_EVAL in requested else None,
             )
             target.write_text(json.dumps(result), encoding="utf-8")
@@ -188,6 +197,10 @@ class FakeRunner:
     def commands(self, needle: str) -> list[list[str]]:
         return [argv for argv in self.calls if needle in " ".join(argv)]
 
+    def environment_of(self, argv: list[str]) -> dict[str, str]:
+        """The extra environment this exact call was launched with."""
+        return self.environments[self.calls.index(argv)]
+
 
 # Every wait of every experiment in a test lands here instead of blocking it.
 experiment_sleeps: list[float] = []
@@ -204,6 +217,9 @@ def modal_eval(monkeypatch, tmp_path):
     image = SimpleNamespace(imports=nullcontext)
     for method in ("entrypoint", "env", "add_local_dir"):
         setattr(image, method, lambda *args, **kwargs: image)
+    # What the script asks of its image, for the tests of what the container sets.
+    image.environment = {}
+    image.env = lambda values: image.environment.update(values) or image
 
     def local_function(**kwargs):
         def decorate(function):
@@ -603,6 +619,158 @@ class TestResume:
         assert experiment.run("eval") == 1
         assert any("run --stages train first" in message for message in messages)
         assert not runner.commands("run_eval.py")
+
+
+def identity_decorator(**kwargs):
+    return lambda function: function
+
+
+def build_calls(runner: FakeRunner, split: str) -> list[list[str]]:
+    return [argv for argv in runner.commands("docs_over_priors.build") if option(argv, "--split") == split]
+
+
+class TestPools:
+    def test_the_standard_library_is_the_default_and_sets_no_marker(self, tmp_path, monkeypatch):
+        monkeypatch.delenv(CONTAINER_MARKER, raising=False)
+        runner = FakeRunner()
+        assert make_experiment(parse(tmp_path), runner)[0].run("all") == 0
+        calls = runner.commands("docs_over_priors.build") + runner.commands("run_eval.py")
+        assert calls and {option(argv, "--pools") for argv in calls} == {"stdlib"}
+        assert all(environment == {} for environment in runner.environments)
+
+    def test_each_pool_option_reaches_its_own_stage(self, tmp_path):
+        runner = FakeRunner()
+        settings = parse(tmp_path, "--train-pools", "numpy", "--eval-pools", "all")
+        assert make_experiment(settings, runner)[0].run("all") == 0
+        assert {option(argv, "--pools") for argv in build_calls(runner, "train")} == {"numpy"}
+        assert {option(argv, "--pools") for argv in build_calls(runner, "eval")} == {"all"}
+        assert {option(argv, "--pools") for argv in runner.commands("run_eval.py")} == {"all"}
+
+    @pytest.mark.parametrize(
+        ("train_pools", "eval_pools"), [("numpy", "stdlib"), ("stdlib", "all"), ("all", "numpy"), ("stdlib", "stdlib")]
+    )
+    def test_the_marker_is_set_for_exactly_the_builds_that_draw_numpy_items(
+        self, tmp_path, monkeypatch, train_pools, eval_pools
+    ):
+        monkeypatch.delenv(CONTAINER_MARKER, raising=False)
+        runner = FakeRunner()
+        settings = parse(tmp_path, "--train-pools", train_pools, "--eval-pools", eval_pools)
+        assert make_experiment(settings, runner)[0].run("all") == 0
+        for split, pools in {"train": train_pools, "eval": eval_pools}.items():
+            builds = build_calls(runner, split)
+            assert builds
+            for argv in builds:
+                assert runner.environment_of(argv) == ({} if pools == "stdlib" else {CONTAINER_MARKER: "1"})
+
+    def test_the_marker_never_reaches_scoring_sampling_or_any_other_command(self, tmp_path, monkeypatch):
+        monkeypatch.delenv(CONTAINER_MARKER, raising=False)
+        runner = FakeRunner()
+        settings = parse(tmp_path, "--train-pools", "all", "--eval-pools", "all")
+        assert make_experiment(settings, runner)[0].run("all") == 0
+        builds = runner.commands("docs_over_priors.build")
+        others = [argv for argv in runner.calls if argv not in builds]
+        # The local pipeline stages and every Modal call, scoring included, keep the bare environment.
+        assert runner.commands("score_batch.py") and runner.commands("sample_vllm.py") and others
+        assert all(runner.environment_of(argv) == {} for argv in others)
+        assert builds and all(runner.environment_of(argv) == {CONTAINER_MARKER: "1"} for argv in builds)
+
+    def test_the_real_runner_adds_the_marker_to_one_subprocess_only(self, tmp_path, monkeypatch):
+        monkeypatch.delenv(CONTAINER_MARKER, raising=False)
+        probe = [sys.executable, "-c", f"import os; print(os.environ.get({CONTAINER_MARKER!r}, 'unset'))"]
+        marked, bare = tmp_path / "marked.log", tmp_path / "bare.log"
+        assert exp.run_subprocess(probe, marked, {CONTAINER_MARKER: "1"}) == 0
+        assert exp.run_subprocess(probe, bare, {}) == 0
+        assert marked.read_text(encoding="utf-8").splitlines()[-1] == "1"
+        assert bare.read_text(encoding="utf-8").splitlines()[-1] == "unset"
+        assert CONTAINER_MARKER not in os.environ
+
+    @pytest.mark.parametrize("option_name", ["train_pools", "eval_pools"])
+    def test_different_pools_are_refused(self, tmp_path, option_name):
+        make_experiment(parse(tmp_path), FakeRunner())[0].run("data")
+        changed = replace(parse(tmp_path), **{option_name: "numpy"})
+        with pytest.raises(exp.ExperimentError, match=option_name):
+            make_experiment(changed, FakeRunner())[0].run("data")
+
+    def test_a_folder_from_before_the_pool_options_continues_as_standard_library(self, tmp_path):
+        make_experiment(parse(tmp_path), FakeRunner())[0].run("data")
+        saved = tmp_path / "unit" / "experiment.json"
+        payload = json.loads(saved.read_text(encoding="utf-8"))
+        for key in ("train_pools", "eval_pools"):
+            del payload["manifest"][key]
+        saved.write_text(json.dumps(payload), encoding="utf-8")
+        runner = FakeRunner()
+        assert make_experiment(parse(tmp_path), runner)[0].run("data") == 0
+        assert not runner.commands("docs_over_priors.build")
+        with pytest.raises(exp.ExperimentError, match="eval_pools"):
+            make_experiment(parse(tmp_path, "--eval-pools", "numpy"), FakeRunner())[0].run("data")
+
+    def test_an_unknown_pool_is_refused(self, tmp_path):
+        with pytest.raises(SystemExit):
+            parse(tmp_path, "--train-pools", "pandas")
+
+    def test_the_pools_change_no_gpu_time_in_the_estimate(self, tmp_path):
+        def estimate(*extra: str) -> list[exp.CostLine]:
+            experiment, _ = make_experiment(parse(tmp_path, *extra), FakeRunner())
+            return experiment.estimate(True, True, True)
+
+        assert estimate("--train-pools", "all", "--eval-pools", "numpy") == estimate()
+
+    def test_a_result_scored_on_other_pools_fails_the_step(self, tmp_path):
+        target = tmp_path / "eval_x.json"
+        target.write_text(json.dumps(eval_fixture(pools="stdlib")), encoding="utf-8")
+        exp.verify_eval_result(target, True)
+        with pytest.raises(exp.StepFailed, match="'stdlib' pools, not 'numpy'"):
+            exp.verify_eval_result(target, True, pools="numpy")
+        # A result from before the pools existed was scored on the standard library.
+        result = json.loads(target.read_text(encoding="utf-8"))
+        del result["settings"]["pools"]
+        target.write_text(json.dumps(result), encoding="utf-8")
+        exp.verify_eval_result(target, True)
+
+    def test_a_wrapper_that_drops_the_pool_flag_fails_the_eval_step(self, tmp_path, monkeypatch):
+        runner = FakeRunner()
+        run_modal = runner.modal
+
+        def drop_pools(argv):
+            if any(arg.endswith("run_eval.py") for arg in argv):
+                Path(option(argv, "--out")).write_text(json.dumps(eval_fixture(pools="stdlib")), encoding="utf-8")
+                return 0
+            return run_modal(argv)
+
+        monkeypatch.setattr(runner, "modal", drop_pools)
+        settings = parse(tmp_path, "--eval-pools", "numpy", methods=("base",))
+        experiment, messages = make_experiment(settings, runner)
+        assert experiment.run("eval") == 1
+        assert any("'stdlib' pools, not 'numpy'" in message for message in messages)
+
+    def test_the_modal_wrapper_forwards_the_pools_and_refuses_an_unknown_one(self, modal_eval, monkeypatch):
+        seen = []
+
+        def remote_eval(model, arguments, submitted_at):
+            seen.append(arguments)
+            return {"returncode": 0, "result": None}
+
+        monkeypatch.setattr(modal_eval["evaluate"], "remote", remote_eval)
+        modal_eval["main"](stage="eval")
+        modal_eval["main"](stage="eval", pools="all")
+        assert [option(arguments, "--pools") for arguments in seen] == ["stdlib", "all"]
+        with pytest.raises(SystemExit, match="--pools"):
+            modal_eval["main"](stage="eval", pools="pandas")
+
+    def test_the_evaluation_image_sets_the_marker(self, modal_eval):
+        assert modal_eval["image"].environment[CONTAINER_MARKER] == "1"
+
+    def test_the_scoring_image_sets_the_marker(self, monkeypatch):
+        environment = {}
+        image = SimpleNamespace(imports=nullcontext)
+        image.pip_install = image.add_local_dir = lambda *args, **kwargs: image
+        image.env = lambda values: environment.update(values) or image
+        modal = ModuleType("modal")
+        modal.App = lambda name: SimpleNamespace(function=identity_decorator, local_entrypoint=identity_decorator)
+        modal.Image = SimpleNamespace(debian_slim=lambda **kwargs: image)
+        monkeypatch.setitem(sys.modules, "modal", modal)
+        runpy.run_path(str(REPO_ROOT / "docs_over_priors/modal/score_batch.py"))
+        assert environment == {CONTAINER_MARKER: "1"}
 
 
 class TestStageSelection:

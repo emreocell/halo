@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
+from docs_over_priors.build.splits import STDLIB
 from docs_over_priors.catalog.in_place import MODULE
 from docs_over_priors.modal.experiment_errors import ExperimentError
 
@@ -18,6 +19,8 @@ FORBIDDEN_DIRECTORY = "_keys"
 MANIFEST_DEFAULTS = {
     "train_presentation": MODULE,
     "eval_presentation": MODULE,
+    "train_pools": STDLIB,
+    "eval_pools": STDLIB,
     "external_natural": False,
     "cua_samples": 1,
     "train_overrides": [],

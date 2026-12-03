@@ -16,6 +16,7 @@ from docs_over_priors.eval.breakdown import Rate
 from docs_over_priors.eval.hf_generation import Completion, RenderingError
 from docs_over_priors.eval.run_eval import Settings
 from docs_over_priors.general_tasks import chat_prompt, load_tasks
+from docs_over_priors.harness.numpy_surface import CONTAINER_MARKER
 
 SEEN_FAMILY = "rename"
 UNSEEN_FAMILY = "semantic_tweak"
@@ -66,8 +67,10 @@ def rows_by_seed():
     return {seed: make_rows(SEEN_FAMILY, seed) + make_rows(UNSEEN_FAMILY, seed) for seed in (1, 2)}
 
 
-def stub_build_rows(rows_by_seed):
-    def build(split, n, seed, workers, difficulty, controls, presentation="module"):
+def stub_build_rows(rows_by_seed, calls=None):
+    def build(split, n, seed, workers, difficulty, controls, presentation="module", pools="stdlib"):
+        if calls is not None:
+            calls.append((seed, presentation, pools))
         stats = {family: FamilyStats(attempts=1, accepted=1) for family in (SEEN_FAMILY, UNSEEN_FAMILY)}
         return rows_by_seed[seed], stats
 
@@ -433,6 +436,7 @@ def test_default_output_path_is_outside_the_repository_and_named_after_the_model
         ["--temperature", "0.3"],
         ["--difficulty", "2"],
         ["--presentation", "in_place"],
+        ["--pools", "numpy"],
         ["--batch-size", "1"],
         ["--cua-n", "7"],
         ["--cua-data", "local.jsonl"],
@@ -449,6 +453,136 @@ def test_default_output_path_distinguishes_evaluation_arguments(changed):
         base += ["--external", "natural"]
     original = run_eval.default_output_path(run_eval.parse_args(base))
     assert original != run_eval.default_output_path(run_eval.parse_args([*base, *changed]))
+
+
+def pooled_row(pool, presentation, *, control, passed):
+    return {
+        "family": "rename",
+        "control": control,
+        "family_seen": True,
+        "primary_family_seen": True,
+        "presentation": presentation,
+        "pool": pool,
+        "outcomes": [passed],
+    }
+
+
+def test_the_pool_defaults_to_the_standard_library_and_is_validated():
+    assert run_eval.parse_args(["--model", "m"]).pools == "stdlib"
+    assert run_eval.parse_args(["--model", "m", "--pools", "all"]).pools == "all"
+    with pytest.raises(SystemExit):
+        run_eval.parse_args(["--model", "m", "--pools", "pandas"])
+
+
+def test_a_standard_library_run_adds_no_pool_slice():
+    scored = {0: [pooled_row("stdlib", "module", control=False, passed=True)]}
+    assert set(run_eval.summarize(scored)["slices"]) == set(run_eval.SLICES) | set(run_eval.LEGACY_SLICE_NAMES)
+    assert set(run_eval.summarize(scored, "stdlib", "mixed")["slices"]) == set(run_eval.SLICES) | set(
+        run_eval.LEGACY_SLICE_NAMES
+    )
+
+
+def test_pool_slices_split_the_rows_by_pool_and_control():
+    scored = {
+        0: [
+            pooled_row("stdlib", "module", control=False, passed=True),
+            pooled_row("stdlib", "module", control=False, passed=True),
+            pooled_row("numpy", "module", control=False, passed=False),
+            pooled_row("stdlib", "module", control=True, passed=False),
+            pooled_row("numpy", "module", control=True, passed=True),
+        ]
+    }
+    slices = run_eval.summarize(scored, "all", "module")["slices"]
+    assert (slices["mutated_stdlib"]["passed"], slices["mutated_stdlib"]["total"]) == ([2], [2])
+    assert (slices["mutated_numpy"]["passed"], slices["mutated_numpy"]["total"]) == ([0], [1])
+    assert (slices["control_stdlib"]["passed"], slices["control_stdlib"]["total"]) == ([0], [1])
+    assert (slices["control_numpy"]["passed"], slices["control_numpy"]["total"]) == ([1], [1])
+    assert slices["mutated"]["total"] == [3] and slices["control"]["total"] == [2]
+    assert not any(name.endswith(("_module", "_in_place")) and "_numpy_" in name for name in slices)
+    only_numpy = run_eval.summarize(scored, "numpy", "module")["slices"]
+    assert "mutated_numpy" in only_numpy and "mutated_stdlib" not in only_numpy
+
+
+def test_a_mixed_run_adds_a_slice_per_pool_and_presentation():
+    scored = {
+        0: [
+            pooled_row("numpy", "module", control=False, passed=True),
+            pooled_row("numpy", "in_place", control=False, passed=False),
+            pooled_row("numpy", "in_place", control=False, passed=False),
+            pooled_row("stdlib", "in_place", control=True, passed=True),
+            pooled_row("stdlib", "module", control=False, passed=True),
+        ]
+    }
+    slices = run_eval.summarize(scored, "all", "mixed")["slices"]
+    assert slices["mutated_numpy_module"]["total"] == [1] and slices["mutated_numpy_module"]["mean"] == 1.0
+    assert slices["mutated_numpy_in_place"]["total"] == [2] and slices["mutated_numpy_in_place"]["mean"] == 0.0
+    assert slices["control_stdlib_in_place"]["total"] == [1]
+    assert slices["mutated_stdlib_module"]["total"] == [1] and slices["mutated_stdlib_in_place"]["total"] == [0]
+    assert slices["mutated_numpy"]["total"] == [3]
+    assert {"mutated_module", "mutated_in_place", "control_in_place"} <= set(slices)
+
+
+def test_a_row_is_labelled_with_the_pool_its_suite_imports():
+    row = {**make_rows(SEEN_FAMILY, 1)[0]}
+    runaway = Completion("x" * (run_eval.MAX_RESPONSE_CHARS + 1), 1, False)
+    assert run_eval.score_row(row, 1, runaway)["pool"] == "stdlib"
+    numpy_row = {**row, "tests": {**row["tests"], "imports": ["numpy"]}}
+    assert run_eval.score_row(numpy_row, 1, runaway)["pool"] == "numpy"
+
+
+def test_the_pools_reach_the_item_builder_and_the_result(tmp_path, rows_by_seed, monkeypatch):
+    monkeypatch.setenv(CONTAINER_MARKER, "1")
+    calls = []
+    answers = scripted_answers(rows_by_seed, lambda row: row["reference_solution"])
+    out = tmp_path / "pools.json"
+    argv = ["--model", "m", "--seeds", "1", "2", "--n", "8", "--pools", "all", "--presentation", "mixed"]
+    code = run_eval.main(
+        [*argv, "--out", str(out)],
+        load_generator=lambda settings: ScriptedGenerator(answers),
+        build_rows=stub_build_rows(rows_by_seed, calls),
+    )
+    result = json.loads(out.read_text(encoding="utf-8"))
+    assert code == 0 and calls == [(1, "mixed", "all"), (2, "mixed", "all")]
+    assert result["settings"]["pools"] == "all"
+    assert result["slices"]["mutated_stdlib"]["total"] == result["slices"]["mutated"]["total"]
+    assert result["slices"]["mutated_numpy"]["total"] == [0, 0]
+    assert "mutated_numpy_in_place" in result["slices"]
+
+
+def test_the_default_run_records_the_standard_library_and_keeps_its_slices(tmp_path, rows_by_seed):
+    code, result = run_main(tmp_path, rows_by_seed, "default")
+    assert code == 0 and result["settings"]["pools"] == "stdlib"
+    assert not any("numpy" in name for name in result["slices"])
+
+
+def test_a_numpy_eval_outside_a_marked_container_stops_before_building_or_generating(
+    tmp_path, rows_by_seed, monkeypatch
+):
+    monkeypatch.delenv(CONTAINER_MARKER, raising=False)
+    built, loaded = [], []
+
+    def load_generator(settings):
+        loaded.append(settings)
+        return ScriptedGenerator({})
+
+    for pools in ("numpy", "all"):
+        with pytest.raises(RuntimeError, match=CONTAINER_MARKER):
+            run_eval.main(
+                ["--model", "m", "--seeds", "1", "--n", "8", "--pools", pools, "--out", str(tmp_path / "x.json")],
+                load_generator=load_generator,
+                build_rows=stub_build_rows(rows_by_seed, built),
+            )
+    assert built == [] and loaded == [] and not (tmp_path / "x.json").exists()
+
+
+def test_a_marker_that_is_not_one_still_refuses_numpy_items(tmp_path, rows_by_seed, monkeypatch):
+    monkeypatch.setenv(CONTAINER_MARKER, "0")
+    with pytest.raises(RuntimeError, match=CONTAINER_MARKER):
+        run_eval.main(
+            ["--model", "m", "--seeds", "1", "--n", "8", "--pools", "numpy"],
+            load_generator=lambda settings: ScriptedGenerator({}),
+            build_rows=stub_build_rows(rows_by_seed),
+        )
 
 
 def test_each_seed_builds_its_own_eval_block_deterministically():
