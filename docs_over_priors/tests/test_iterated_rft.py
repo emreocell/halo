@@ -464,9 +464,10 @@ class TestCost:
         with pytest.raises(exp.ExperimentError, match="eval timeout"):
             parse(tmp_path, "--eval-timeout", "36000")
 
-    def test_the_external_timings_cover_every_external_eval_but_code_update_arena(self):
-        assert set(rft.HF_EVAL_SECONDS_PER_EXTERNAL) == set(EXTERNAL_EVALS) - {exp.EXTERNAL_EVAL}
-        assert set(rft.RECIPE_EXTERNAL) == set(EXTERNAL_EVALS)
+    def test_the_external_timings_cover_every_recipe_external_eval_but_code_update_arena(self):
+        # Side-effect benchmarks (mbpp_test, gsm8k, ...) are registered evals the recipe does not run.
+        assert set(rft.RECIPE_EXTERNAL) <= set(EXTERNAL_EVALS)
+        assert set(rft.HF_EVAL_SECONDS_PER_EXTERNAL) == set(rft.RECIPE_EXTERNAL) - {exp.EXTERNAL_EVAL}
 
     def test_the_summary_prices_the_finished_stages(self, tmp_path):
         settings = parse(tmp_path)
