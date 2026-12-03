@@ -30,6 +30,7 @@ from docs_over_priors.eval.cua_program import MAX_DETAIL_CHARS, ProgramLimits, c
 from docs_over_priors.eval.cua_program import RAN as RAN
 from docs_over_priors.eval.cua_program import STAGE_ERROR as STAGE_ERROR
 from docs_over_priors.eval.cua_program import ProgramRun as ProgramRun
+from docs_over_priors.eval.settings import ANSWER_INSTRUCTIONS, NO_INSTRUCTION, append_answer_instruction
 
 DATASET_URL = "https://huggingface.co/datasets/leo-liuzy/CodeUpdateArena/resolve/main/arena-ungrouped.jsonl"
 DATASET_FILE = "arena-ungrouped.jsonl"
@@ -116,6 +117,7 @@ class Options:
     count: int
     max_new_tokens: int
     samples: int = 1
+    answer_instruction: str = NO_INSTRUCTION
 
 
 @dataclass(frozen=True)
@@ -162,7 +164,14 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 
 def options_from_args(args: argparse.Namespace) -> Options:
     cache_dir = args.cua_cache_dir or Path(tempfile.gettempdir()) / "docs_over_priors_external"
-    return Options(args.cua_data, cache_dir, args.cua_n, args.cua_max_new_tokens, args.cua_samples)
+    return Options(
+        args.cua_data,
+        cache_dir,
+        args.cua_n,
+        args.cua_max_new_tokens,
+        args.cua_samples,
+        getattr(args, "answer_instruction", NO_INSTRUCTION),
+    )
 
 
 def load_rows(options: Options) -> tuple[list[dict], str]:
@@ -214,8 +223,9 @@ def select_rows(rows: list[dict], count: int) -> list[dict]:
     return [ordered[index] for index in chosen]
 
 
-def build_messages(row: dict, documented: bool) -> list[dict[str, str]]:
-    """The chat prompt of one task; with `documented`, the update's text precedes the task."""
+def build_messages(row: dict, documented: bool, answer_instruction: str = NO_INSTRUCTION) -> list[dict[str, str]]:
+    """The chat prompt of one task; with `documented`, the update's text precedes the task, and a named
+    `answer_instruction` ends the user turn."""
     update = row["update"]
     task = (
         f"Task:\n{row['problem'].strip()}\n\nImplement this function:\n{row['solution_signature'].strip()}\n\n"
@@ -227,7 +237,8 @@ def build_messages(row: dict, documented: bool) -> list[dict[str, str]]:
             f"Signature after the update:\n{update['signature'].strip()}\n\n"
         )
         task = notes + task
-    return [{"role": "system", "content": SYSTEM_MESSAGE}, {"role": "user", "content": task}]
+    messages = [{"role": "system", "content": SYSTEM_MESSAGE}, {"role": "user", "content": task}]
+    return append_answer_instruction(messages, answer_instruction)
 
 
 def extract_solution(text: str) -> str | None:
@@ -638,6 +649,10 @@ def run(
         "status": "ok",
         "dataset": {"url": DATASET_URL, "sha256": digest, "rows": len(rows), "sampled": len(sampled)},
         "libraries": modules,
+        "answer_instruction": {
+            "name": options.answer_instruction,
+            "text": ANSWER_INSTRUCTIONS[options.answer_instruction],
+        },
         "references": summarize_references(sampled, checks),
         "conditions": {},
     }
@@ -647,7 +662,7 @@ def run(
     sampled_scores: dict[str, dict[str, list[CandidateScore]]] = {}
     ids = [row["prog_syn_id"] for row in scorable]
     for condition, documented in (("documented", True), ("undocumented", False)):
-        prompts = [build_messages(row, documented) for row in scorable]
+        prompts = [build_messages(row, documented, options.answer_instruction) for row in scorable]
         by_sample = []
         for sample in range(options.samples):
             # The seed is what makes samples differ; sample 0 keeps the seed of a single-sample run.

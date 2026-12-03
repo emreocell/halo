@@ -37,15 +37,18 @@ from docs_over_priors.catalog import LEVELS
 from docs_over_priors.catalog.in_place import MODULE, PRESENTATIONS
 from docs_over_priors.catalog.prompts import SYSTEM_MESSAGE
 from docs_over_priors.data_pipeline.jsonl import write_jsonl
-from docs_over_priors.eval import code_update_arena, general_slice, gsm8k, humaneval, mbpp_test
+from docs_over_priors.eval import code_update_arena, faithqa, general_slice, gsm8k, humaneval, mbpp_test
 from docs_over_priors.eval.breakdown import Rate, pooled
 from docs_over_priors.eval.hf_generation import Completion, HfGenerator, RenderingError
 from docs_over_priors.eval.settings import (
+    ANSWER_INSTRUCTIONS,
     DEFAULT_BATCH_SIZE,
     DEFAULT_ITEMS,
     DEFAULT_MAX_NEW_TOKENS,
     DEFAULT_SEEDS,
     DEFAULT_TEMPERATURE,
+    NO_INSTRUCTION,
+    append_answer_instruction,
 )
 from docs_over_priors.harness.sandbox import require_container
 from docs_over_priors.harness.scoring import score_response
@@ -58,7 +61,10 @@ EXTERNAL_EVALS = {
     humaneval.NAME: humaneval,
     mbpp_test.NAME: mbpp_test,
     gsm8k.NAME: gsm8k,
+    faithqa.NAME: faithqa,
 }
+# The externals whose prompts take `--answer-instruction`; the others are refused rather than silently unchanged.
+INSTRUCTED_EXTERNALS = frozenset({"code_update_arena"})
 EXTERNAL_UNAVAILABLE_EXIT_CODE = 3
 MAIN_STAGE = "main"
 PENDING, COMPLETED, FAILED = "pending", "completed", "failed"
@@ -144,6 +150,7 @@ class Settings:
     pools: str = STDLIB
     adapter: Path | None = None
     adapter_name: str | None = None
+    answer_instruction: str = NO_INSTRUCTION
 
 
 def _log(message: str) -> None:
@@ -212,6 +219,13 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="base functions of the eval items: the standard library, the opt-in numpy pool (needs the locked "
         "sandbox container) or both",
     )
+    parser.add_argument(
+        "--answer-instruction",
+        choices=list(ANSWER_INSTRUCTIONS),
+        default=NO_INSTRUCTION,
+        help="append a fixed sentence to the user turn of the synthetic items and of code_update_arena (the sentence "
+        "is recorded in the result); every other part of the prompt and the decoding stay as they are",
+    )
     parser.add_argument("--out", type=Path, default=None, help="result JSON (default: a file in the system temp dir)")
     parser.add_argument(
         "--completions-out", type=Path, default=None, help="optional JSONL with every scored row and its answer"
@@ -231,12 +245,18 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     humaneval.add_arguments(parser)
     mbpp_test.add_arguments(parser)
     gsm8k.add_arguments(parser)
+    faithqa.add_arguments(parser)
     args = parser.parse_args(argv)
+    uninstructed = [name for name in args.external if name not in INSTRUCTED_EXTERNALS]
+    if args.answer_instruction != NO_INSTRUCTION and uninstructed:
+        parser.error(f"--answer-instruction does not apply to --external {', '.join(uninstructed)}")
     if args.external_only and not args.external:
         parser.error("--external-only needs --external")
     if not 1 <= args.gsm8k_n <= gsm8k.DATASET.size:
         parser.error(f"--gsm8k-n must be between 1 and {gsm8k.DATASET.size}")
-    if min(args.mbpp_test_max_new_tokens, args.gsm8k_max_new_tokens) < 1:
+    if not 1 <= args.faithqa_n <= faithqa.POOL_SIZE:
+        parser.error(f"--faithqa-n must be between 1 and {faithqa.POOL_SIZE}")
+    if min(args.mbpp_test_max_new_tokens, args.gsm8k_max_new_tokens, args.faithqa_max_new_tokens) < 1:
         parser.error("external token limits must be positive")
     if len(set(args.seeds)) != len(args.seeds) or min(args.seeds) < 0:
         parser.error("--seeds must be distinct non-negative integers")
@@ -520,7 +540,8 @@ def run_evaluation(settings: Settings, generator: Generator, item_sets: dict) ->
     timing = {"generation_seconds": 0.0, "scoring_seconds": 0.0}
     for seed, (rows, _) in item_sets.items():
         started = time.monotonic()
-        completions = generator([row["prompt"] for row in rows], seed, settings.max_new_tokens)
+        prompts = [append_answer_instruction(row["prompt"], settings.answer_instruction) for row in rows]
+        completions = generator(prompts, seed, settings.max_new_tokens)
         generated = time.monotonic()
         scored[seed] = score_rows(rows, seed, completions, settings.workers)
         timing["generation_seconds"] += generated - started
@@ -540,6 +561,10 @@ def run_evaluation(settings: Settings, generator: Generator, item_sets: dict) ->
             "presentation": settings.presentation,
             "pools": settings.pools,
             "adapter": settings.adapter_name,
+            "answer_instruction": {
+                "name": settings.answer_instruction,
+                "text": ANSWER_INSTRUCTIONS[settings.answer_instruction],
+            },
         },
         **summarize(scored, settings.pools, settings.presentation),
         "hygiene": summarize_hygiene(scored),
@@ -564,6 +589,7 @@ def main(argv: list[str] | None = None, *, load_generator=load_hf_generator, bui
         pools=args.pools,
         adapter=args.adapter,
         adapter_name=args.adapter_label or (None if args.adapter is None else str(args.adapter)),
+        answer_instruction=args.answer_instruction,
     )
     if mbpp_test.NAME in args.external:
         require_container("MBPP test items")

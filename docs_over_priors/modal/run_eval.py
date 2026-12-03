@@ -33,15 +33,17 @@ from pathlib import Path
 import modal
 
 from docs_over_priors.build.splits import POOL_CHOICES, STDLIB
-from docs_over_priors.eval import gsm8k
+from docs_over_priors.eval import faithqa, gsm8k
 from docs_over_priors.eval.code_update_arena import DEFAULT_ITEMS as DEFAULT_CUA_ITEMS
 from docs_over_priors.eval.run_eval import EXTERNAL_EVALS
 from docs_over_priors.eval.settings import (
+    ANSWER_INSTRUCTIONS,
     DEFAULT_BATCH_SIZE,
     DEFAULT_ITEMS,
     DEFAULT_MAX_NEW_TOKENS,
     DEFAULT_SEEDS,
     DEFAULT_TEMPERATURE,
+    NO_INSTRUCTION,
 )
 from docs_over_priors.harness.numpy_surface import CONTAINER_MARKER
 from docs_over_priors.hf_jobs.stages import ARTIFACT_URI, validate_artifact
@@ -284,6 +286,8 @@ def main(
     adapter: str = "",
     external_only: bool = False,
     gsm8k_n: int = gsm8k.DATASET.size,
+    faithqa_n: int = faithqa.DEFAULT_ROWS,
+    answer_instruction: str = NO_INSTRUCTION,
     bounded: bool = False,
 ) -> None:
     """`out` is a local path (outside the repository) that receives the full result JSON of an eval stage.
@@ -296,6 +300,8 @@ def main(
         raise SystemExit(f"--presentation must be one of {', '.join(PRESENTATIONS)}")
     if pools not in POOL_CHOICES:
         raise SystemExit(f"--pools must be one of {', '.join(POOL_CHOICES)}")
+    if answer_instruction not in ANSWER_INSTRUCTIONS:
+        raise SystemExit(f"--answer-instruction must be one of {', '.join(ANSWER_INSTRUCTIONS)}")
     if stage == "probe":
         result = probe.remote(target)
     elif stage == "download":
@@ -326,6 +332,10 @@ def main(
             str(cua_samples),
         ]
         arguments += external_arguments(external)
+        if answer_instruction != NO_INSTRUCTION:
+            arguments += ["--answer-instruction", answer_instruction]
+        if faithqa_n != faithqa.DEFAULT_ROWS:
+            arguments += ["--faithqa-n", str(faithqa_n)]
         if external_only:
             if not external:
                 raise ValueError("--external-only needs --external")
