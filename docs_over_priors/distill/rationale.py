@@ -21,7 +21,9 @@ SYSTEM_MESSAGE = (
     "You write the rationale comment that opens a verified Python answer. Reply with ONLY one or two Python comment "
     f"lines: each starts with '# ', is at most {MAX_COMMENT_CHARS} characters, and contains no code and no code fence. "
     "State what the prompt's documentation changed (or 'no change relevant' when the task needs no documentation) "
-    "and how the code follows it. Example: `# Docs: dumps now takes (indent, obj); call follows the new order.`"
+    "and how the code follows it; aim for under 110 characters per line. Do not deliberate at length: think for at "
+    "most three short sentences, then write the lines. "
+    "Example: `# Docs: dumps now takes (indent, obj); call follows the new order.`"
 )
 
 
