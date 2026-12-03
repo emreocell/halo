@@ -34,7 +34,8 @@ INPUT_USD_PER_MILLION = 0.7
 OUTPUT_USD_PER_MILLION = 2.1
 BUDGET_USD = 1.0
 TEMPERATURE = 0.8
-MAX_TOKENS = 3000
+# Reasoning models spend most of the budget thinking before the JSON answer.
+MAX_TOKENS = 16000
 REQUEST_TIMEOUT_SECONDS = 180
 RETRIES = 3
 RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
@@ -146,6 +147,18 @@ def _request(model: str, key: str, topic: str, difficulty: str) -> dict:
     raise AssertionError("unreachable")
 
 
+def answer_text(content: object) -> object:
+    """The answer of a reply: a plain string as is, or the text chunks of a reasoning model's chunk list without its
+    thinking chunks; anything else is returned unchanged so parsing rejects it."""
+    if not isinstance(content, list):
+        return content
+    return "".join(
+        chunk["text"]
+        for chunk in content
+        if isinstance(chunk, dict) and chunk.get("type") == "text" and "text" in chunk
+    )
+
+
 def cost_usd(usage: dict) -> float:
     return (
         usage.get("prompt_tokens", 0) * INPUT_USD_PER_MILLION
@@ -176,7 +189,7 @@ def run_generate(args: argparse.Namespace) -> None:
             "difficulty": difficulty,
             "model": reply.get("model", args.model),
             "usage": usage,
-            "content": reply["choices"][0]["message"]["content"],
+            "content": answer_text(reply["choices"][0]["message"]["content"]),
         }
 
     with ThreadPoolExecutor(max_workers=args.workers) as executor:

@@ -194,3 +194,13 @@ def test_generate_without_a_key_stops_before_any_request(monkeypatch, tmp_path: 
     with pytest.raises(SystemExit):
         api_tasks.main(["generate", "--out-dir", str(tmp_path)])
     assert not list(tmp_path.iterdir())
+
+
+def test_answer_text_drops_thinking_chunks_and_keeps_plain_strings():
+    thinking = {"type": "thinking", "thinking": [{"type": "text", "text": "plan {not json"}]}
+    assert (
+        api_tasks.answer_text([thinking, {"type": "text", "text": '{"a": '}, {"type": "text", "text": "1}"}])
+        == '{"a": 1}'
+    )
+    assert api_tasks.answer_text([thinking]) == ""
+    assert api_tasks.answer_text('{"a": 1}') == '{"a": 1}'
