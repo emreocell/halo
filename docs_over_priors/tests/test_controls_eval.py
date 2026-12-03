@@ -203,6 +203,15 @@ def test_the_sample_is_seeded_even_over_both_files_and_independent_of_row_order(
         faithqa.select_rows({"squad": [{**row_of(0), "question": " "}]}, 1)
 
 
+def test_repeated_ids_get_distinct_record_keys_in_file_order():
+    rows = [row_of(1, faithful="A"), row_of(0), row_of(1, faithful="B"), row_of(1, faithful="C")]
+    keyed = faithqa.unique_keys(sorted(rows, key=lambda row: row["id"]), "squad")
+    assert [row["key"] for row in keyed] == ["squad-000", "squad-001", "squad-001#2", "squad-001#3"]
+    assert [row["faithful_answer"] for row in keyed][1:] == ["A", "B", "C"]
+    picked = faithqa.select_rows({"squad": rows}, 4)
+    assert len({row["key"] for row in picked}) == 4
+
+
 def test_the_prompt_holds_the_modified_context_and_the_question_only():
     original = row_of(0) | {"original_context": "ORIGINAL TEXT", "original_entity": "Apella"}
     messages = faithqa.build_messages(original)

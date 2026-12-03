@@ -89,6 +89,18 @@ def load_source(source: Source) -> list[dict]:
     return rows
 
 
+def unique_keys(ordered: list[dict], source: str) -> list[dict]:
+    """The rows tagged with `source` and a `key` that is their id, `#n` appended to its n-th repeat (TriviaQA repeats
+    ids), counted in file order."""
+    seen: Counter[str] = Counter()
+    keyed = []
+    for row in ordered:
+        seen[row["id"]] += 1
+        suffix = f"#{seen[row['id']]}" if seen[row["id"]] > 1 else ""
+        keyed.append({**row, "source": source, "key": f"{row['id']}{suffix}"})
+    return keyed
+
+
 def select_rows(pools: dict[str, list[dict]], count: int) -> list[dict]:
     """A fixed-seed sample of `count` rows, an even share from each file (the first files take the odd rows), each
     tagged with its file's name as `source`, in file order and then id order."""
@@ -97,9 +109,9 @@ def select_rows(pools: dict[str, list[dict]], count: int) -> list[dict]:
     for (name, rows), share in zip(pools.items(), shares, strict=True):
         if share > len(rows):
             raise ValueError(f"cannot take {share} rows from {len(rows)} {name} rows")
-        ordered = sorted(rows, key=lambda row: row["id"])
+        ordered = unique_keys(sorted(rows, key=lambda row: row["id"]), name)
         picked = random.Random(f"{SUBSET_SEED}-{name}").sample(range(len(ordered)), share)
-        chosen += [{**ordered[index], "source": name} for index in sorted(picked)]
+        chosen += [ordered[index] for index in sorted(picked)]
     for row in chosen:
         missing = [field for field in REQUIRED_FIELDS if not str(row.get(field, "")).strip()]
         if missing:
@@ -172,7 +184,7 @@ def run(
             record(
                 {
                     "benchmark": NAME,
-                    "id": f"faithqa-{row['source']}-{row['id']}",
+                    "id": f"faithqa-{row['source']}-{row['key']}",
                     "sample": 0,
                     "source": row["source"],
                     "status": verdict,
