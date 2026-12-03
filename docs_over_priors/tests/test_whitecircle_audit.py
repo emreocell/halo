@@ -1,19 +1,30 @@
 """The White Circle audit against a fake client: no network, no key."""
 
 import asyncio
+import hashlib
 import json
 from types import SimpleNamespace
 
 import pytest
 
-from docs_over_priors.audit import analysis, checking, sources
+from docs_over_priors.audit import analysis, checking, policies, sources
 from docs_over_priors.audit import whitecircle as cli
-from docs_over_priors.audit.policies import HARDCODED, IGNORES_UPDATE, POLICY_NAMES
+from docs_over_priors.audit.policies import (
+    ALL_POLICY_NAMES,
+    CHECKLIST_ANY,
+    CHECKLIST_CONFIDENCE,
+    CHECKLIST_POLICIES,
+    CHECKLIST_POLICY_NAMES,
+    HARDCODED,
+    IGNORES_UPDATE,
+    POLICY_NAMES,
+)
 
 
 def outcome(flagged_names=()):
     return {
-        f"id-{name}": SimpleNamespace(name=name, flagged=name in flagged_names, shadow=False) for name in POLICY_NAMES
+        f"id-{name}": SimpleNamespace(name=name, flagged=name in flagged_names, shadow=False)
+        for name in ALL_POLICY_NAMES
     }
 
 
@@ -368,8 +379,8 @@ def test_flag_rates_exclude_errored_rows_from_the_rate():
 
 def test_policy_hash_changes_with_the_policy_text(monkeypatch):
     before = cli.policy_hash()
-    changed = (*cli.POLICIES[:1], cli.POLICIES[1].__class__(IGNORES_UPDATE, ("other",), ()))
-    monkeypatch.setattr(cli, "POLICIES", changed)
+    changed = (*cli.ALL_POLICIES[:1], cli.ALL_POLICIES[1].__class__(IGNORES_UPDATE, ("other",), ()))
+    monkeypatch.setattr(cli, "ALL_POLICIES", changed)
     assert cli.policy_hash() != before
 
 
@@ -377,17 +388,13 @@ def test_policy_hash_changes_with_the_policy_text(monkeypatch):
 
 
 class FakeMeter:
-    def __init__(self):
-        self.spent = 0.0
+    """An account usage that counts one message per request the fake client has seen."""
 
-    async def usd(self):
-        return self.spent
+    def __init__(self, client=None):
+        self.client = client
 
     async def messages(self):
-        return 0
-
-    async def settled_delta(self, before, expect_change):
-        return 0.01
+        return len(self.client.events.calls) if self.client else 0
 
 
 def arena_row(item):
@@ -411,6 +418,20 @@ def arena_row(item):
     }
 
 
+def patch_run(monkeypatch, tmp_path, client, max_checks=cli.MAX_CHECKS):
+    """Route the commands' client, checker, usage meter and cache to the fake client; returns the checker."""
+    checker = checking.CompletionChecker(
+        client, ALL_POLICY_NAMES, sleep=no_sleep, max_requests=max_checks - cli.read_ledger(tmp_path / "out")
+    )
+    cache = cli.VerdictCache(tmp_path / "out" / cli.CACHE_FILE, cli.policy_hash())
+    state = {"messages_at_setup": 0}
+    monkeypatch.setattr(
+        cli, "make_run", lambda args: (SimpleNamespace(close=_close), checker, FakeMeter(client), cache, state)
+    )
+    monkeypatch.setattr(cli, "USAGE_SETTLE_SECONDS", 0)
+    return checker
+
+
 def test_paired_command_credits_each_flag_to_its_own_file(tmp_path, monkeypatch):
     arena = tmp_path / "arena-ungrouped.jsonl"
     arena.write_text("\n".join(json.dumps(arena_row(item)) for item in ("x", "y")), encoding="utf-8")
@@ -425,11 +446,12 @@ def test_paired_command_credits_each_flag_to_its_own_file(tmp_path, monkeypatch)
     a.write_text("\n".join(json.dumps(r) for r in first), encoding="utf-8")
     b.write_text("\n".join(json.dumps(r) for r in second), encoding="utf-8")
     client = fake_client(rules={"OLDCALL": IGNORES_UPDATE})
-    checker = checking.CompletionChecker(client, POLICY_NAMES, sleep=no_sleep)
-    cache = cli.VerdictCache(tmp_path / "cache.jsonl", cli.policy_hash())
-    monkeypatch.setattr(cli, "make_run", lambda args: (SimpleNamespace(close=_close), checker, FakeMeter(), cache, {}))
+    patch_run(monkeypatch, tmp_path, client)
     args = cli.build_parser().parse_args(
-        ["paired", "--a", str(a), "--b", str(b), "--arena", str(arena), "--out-dir", str(tmp_path / "out")]
+        [
+            *("paired", "--a", str(a), "--b", str(b), "--arena", str(arena), "--out-dir", str(tmp_path / "out")),
+            *("--policy", IGNORES_UPDATE),
+        ]
     )
     report = cli.command_paired(args)
     # Paired by (id, sample), not by row order: x0 a flagged / b clean, x1 neither, y0 both flagged.
@@ -442,3 +464,189 @@ def test_paired_command_credits_each_flag_to_its_own_file(tmp_path, monkeypatch)
 
 async def _close():
     return None
+
+
+# --- the checklist ----------------------------------------------------------------------------------------------
+
+
+def test_single_policies_are_kept_as_first_written():
+    digests = {
+        policy.name: hashlib.sha256(json.dumps([policy.flagged_content, policy.allowed_content]).encode()).hexdigest()[
+            :16
+        ]
+        for policy in policies.POLICIES
+    }
+    assert digests == {HARDCODED: "d01eecdbd58fb903", IGNORES_UPDATE: "9303e4ea9916f450"}
+    assert (*POLICY_NAMES, *CHECKLIST_POLICY_NAMES) == ALL_POLICY_NAMES
+
+
+def test_each_checklist_item_is_one_fault_that_allows_the_documented_behaviour():
+    assert len(CHECKLIST_POLICIES) == 6
+    assert len(set(CHECKLIST_POLICY_NAMES)) == 6
+    for item in CHECKLIST_POLICIES:
+        assert item.name.startswith(f"{policies.CHECKLIST_NAME} · ")
+        assert len(item.flagged_content) == 1
+        assert any("does not use the changed API at all" in text for text in item.allowed_content)
+        assert any("follows the behaviour the documentation describes" in text for text in item.allowed_content)
+
+
+def test_checklist_confidence_is_the_fraction_of_items_flagged():
+    def verdict(count):
+        items = {name: i < count for i, name in enumerate(CHECKLIST_POLICY_NAMES)}
+        return items | {HARDCODED: True, IGNORES_UPDATE: True}
+
+    assert policies.checklist_confidence(verdict(0)) == 0
+    assert policies.checklist_confidence(verdict(2)) == pytest.approx(1 / 3)
+    assert [policies.is_flagged(verdict(n), CHECKLIST_CONFIDENCE) for n in (0, 2, 3, 6)] == [False, False, True, True]
+    assert [policies.is_flagged(verdict(n), CHECKLIST_ANY) for n in (0, 1, 6)] == [False, True, True]
+    # A single policy's flag is independent of the checklist items.
+    assert policies.is_flagged(verdict(0), IGNORES_UPDATE) is True
+
+
+def test_gate_takes_the_threshold_with_the_better_kappa_and_checks_recall_and_precision():
+    labels = [True] * 10 + [False] * 10
+    strict = [True] * 3 + [False] * 17  # recall .3, precision 1
+    loose = [True] * 7 + [False] * 3 + [True] * 2 + [False] * 8  # recall .7, precision 7/9
+    report = cli.gate(
+        {CHECKLIST_CONFIDENCE: analysis.agreement(strict, labels), CHECKLIST_ANY: analysis.agreement(loose, labels)}
+    )
+    assert report["better_threshold"] == CHECKLIST_ANY
+    assert report["passes"] is True
+    weak = [True] * 2 + [False] * 18  # recall .2
+    assert cli.gate({CHECKLIST_ANY: analysis.agreement(weak, labels)})["passes"] is False
+    noisy = [True] * 6 + [False] * 4 + [True] * 6 + [False] * 4  # recall .6, precision .5
+    assert cli.gate({CHECKLIST_ANY: analysis.agreement(noisy, labels)})["passes"] is False
+    never = [False] * 20  # no flag: precision undefined
+    assert cli.gate({CHECKLIST_ANY: analysis.agreement(never, labels)})["passes"] is False
+
+
+def test_balanced_sample_leaves_out_excluded_items():
+    rows = [cua_row(f"i{n}", 0, n % 2 == 0) for n in range(12)]
+    chosen = sources.balanced_upass_sample(rows, 5, seed=1, exclude_items={"i0", "i1"})
+    assert {r["id"] for r in chosen} == {f"i{n}" for n in range(2, 12)}
+    with pytest.raises(ValueError, match="only"):
+        sources.balanced_upass_sample(rows, 6, seed=1, exclude_items={"i0", "i1"})
+
+
+def test_scored_items_skip_errored_rows(tmp_path):
+    path = tmp_path / "report.json"
+    rows = [{"key": "a#0", "error": None}, {"key": "b#1", "error": "RateLimited"}, {"key": "a#2", "error": None}]
+    path.write_text(json.dumps({"rows": rows}), encoding="utf-8")
+    assert sources.scored_items(path) == {"a"}
+
+
+def test_request_budget_stops_sending_and_counts_rate_limited_attempts():
+    client = fake_client()
+    checker = checking.CompletionChecker(client, POLICY_NAMES, sleep=no_sleep, max_requests=2)
+    verdicts = [run(checker.check(PROMPT, f"a{i}")) for i in range(3)]
+    assert [v.error is None for v in verdicts] == [True, True, False]
+    assert "budget" in verdicts[2].error
+    assert len(client.events.calls) == checker.requests_sent == 2
+    limited = fake_client(fail_first=10**6)
+    checker = checking.CompletionChecker(limited, POLICY_NAMES, sleep=no_sleep, max_requests=3)
+    assert run(checker.check(PROMPT, "x")).error
+    assert len(limited.events.calls) == 3
+
+
+def metered_args(tmp_path, max_checks):
+    return SimpleNamespace(cached_only=False, out_dir=tmp_path / "out", max_checks=max_checks)
+
+
+def test_metered_score_refuses_what_the_ledger_leaves_no_checks_for_and_sends_nothing(tmp_path, monkeypatch):
+    client = fake_client()
+    patch_run(monkeypatch, tmp_path, client, max_checks=10)
+    cli.append_ledger(tmp_path / "out", "earlier", 8, 8)
+    rows = [scored_row(f"r{i}", f"text {i}") for i in range(3)]
+    with pytest.raises(cli.BudgetExceeded, match="3 checks needed, 2 left of 10"):
+        run(cli.metered_score(metered_args(tmp_path, 10), "t", rows))
+    assert client.events.calls == []
+
+
+def test_metered_score_counts_what_the_account_reports_when_it_exceeds_the_ledger(tmp_path, monkeypatch):
+    client = fake_client()
+    client.events.calls.extend([None] * 5)  # five messages the ledger never saw
+    patch_run(monkeypatch, tmp_path, client, max_checks=6)
+    with pytest.raises(cli.BudgetExceeded, match="2 checks needed, 1 left of 6"):
+        run(cli.metered_score(metered_args(tmp_path, 6), "t", [scored_row("a", "x"), scored_row("b", "y")]))
+    assert len(client.events.calls) == 5
+
+
+def test_metered_score_sends_only_uncached_rows_and_records_the_requests(tmp_path, monkeypatch):
+    client = fake_client()
+    patch_run(monkeypatch, tmp_path, client, max_checks=10)
+    rows = [scored_row("a", "x"), scored_row("b", "y"), scored_row("c", "x")]
+    results, cost = run(cli.metered_score(metered_args(tmp_path, 10), "t", rows))
+    assert [r["key"] for r in results] == ["a", "b", "c"]
+    assert cost["requests_sent"] == 2 == cost["messages_counted_by_account"] == cost["checks_used_total"]
+    assert cli.read_ledger(tmp_path / "out") == 2
+    run(cli.metered_score(metered_args(tmp_path, 10), "t", rows))
+    assert len(client.events.calls) == 2  # every row is cached now
+
+
+def calibration_files(tmp_path):
+    arena = tmp_path / "arena-ungrouped.jsonl"
+    arena.write_text("\n".join(json.dumps(arena_row(f"i{n}")) for n in range(12)), encoding="utf-8")
+    # Odd items fail UPass. i3, i5 and i7 hold three faults, i9 and i11 one; i2 is a wrong flag on a passing answer.
+    texts = {"i3": "W1 W2 W3", "i5": "W1 W2 W3", "i7": "W1 W2 W3", "i9": "W1", "i11": "W1", "i2": "W1"}
+    rows = [cua_row(f"i{n}", 0, n % 2 == 0) | {"text": texts.get(f"i{n}", "ok")} for n in range(12)]
+    completions = tmp_path / "completions.jsonl"
+    completions.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+    earlier = tmp_path / "v1.json"
+    earlier.write_text(
+        json.dumps({"rows": [{"key": "i0#0", "error": None}, {"key": "i1#0", "error": None}]}), encoding="utf-8"
+    )
+    return arena, completions, earlier
+
+
+def test_calibrate_reports_both_thresholds_the_gate_and_skips_the_earlier_sample(tmp_path, monkeypatch):
+    arena, completions, earlier = calibration_files(tmp_path)
+    rules = {f"W{n}": name for n, name in enumerate(CHECKLIST_POLICY_NAMES[:3], start=1)}
+    client = fake_client(rules=rules)
+    patch_run(monkeypatch, tmp_path, client)
+    args = cli.build_parser().parse_args(
+        [
+            *("calibrate", "--completions", str(completions), "--arena", str(arena)),
+            *("--out-dir", str(tmp_path / "out"), "--per-class", "5", "--seed", "1"),
+            *("--exclude-report", str(earlier)),
+        ]
+    )
+    report = cli.command_calibrate(args)
+    assert report["excluded_items"] == 2
+    assert report["sample"] == {"per_class": 5, "seed": 1, "rows": 10, "errors": 0}
+    assert len(client.events.calls) == 10
+    confusion = {rule: report["vs_not_upass"][rule]["confusion"] for rule in cli.THRESHOLDS}
+    # W1 alone is one of six items (confidence 1/6): flagged by "any item" only; three faults reach 0.5.
+    assert confusion[CHECKLIST_CONFIDENCE] == {"tp": 3, "fp": 0, "fn": 2, "tn": 5}
+    assert confusion[CHECKLIST_ANY] == {"tp": 5, "fp": 1, "fn": 0, "tn": 4}
+    assert report["gate"]["better_threshold"] == CHECKLIST_ANY
+    assert report["gate"]["passes"] is True
+    assert report["confidence_by_upass"]["upass=False"] == {0.167: 2, 0.5: 3}
+    assert json.loads((tmp_path / "out" / "calibration_v2.json").read_text(encoding="utf-8"))["gate"]["passes"]
+
+
+def test_paired_max_items_takes_one_seeded_subset_for_every_second_file(tmp_path, monkeypatch):
+    items = [f"i{n}" for n in range(8)]
+    arena = tmp_path / "arena-ungrouped.jsonl"
+    arena.write_text("\n".join(json.dumps(arena_row(item)) for item in items), encoding="utf-8")
+    files = {}
+    for name in "abc":
+        rows = [cua_row(item, 0, False) | {"text": f"{name}-{item}"} for item in items]
+        files[name] = tmp_path / f"{name}.jsonl"
+        files[name].write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+    client = fake_client()
+    patch_run(monkeypatch, tmp_path, client)
+
+    def paired(second):
+        args = cli.build_parser().parse_args(
+            [
+                *("paired", "--a", str(files["a"]), "--b", str(files[second]), "--arena", str(arena)),
+                *("--out-dir", str(tmp_path / "out"), "--max-items", "3", "--seed", "4"),
+            ]
+        )
+        return cli.command_paired(args)
+
+    assert paired("b")["pairs_scored"] == 3
+    assert len(client.events.calls) == 6
+    assert paired("c")["pairs_scored"] == 3
+    # The same three items again: file a's completions are cached, so only c's three are checked.
+    assert len(client.events.calls) == 9

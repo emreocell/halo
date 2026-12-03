@@ -7,7 +7,7 @@ evaluator's own `build_messages`.
 import json
 import random
 from collections import Counter, defaultdict
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -75,16 +75,18 @@ def cua_scored_rows(rows: Iterable[dict], arena_path: Path) -> list[ScoredRow]:
     return scored
 
 
-def balanced_upass_sample(rows: list[dict], per_class: int, seed: int) -> list[dict]:
-    """`per_class` decided rows with UPass and as many without, each from its own item, in key order. Raises ValueError
-    when a class has fewer items than asked."""
+def balanced_upass_sample(
+    rows: list[dict], per_class: int, seed: int, exclude_items: Collection[str] = ()
+) -> list[dict]:
+    """`per_class` decided rows with UPass and as many without, each from its own item, in key order, none from an item
+    of `exclude_items`. Raises ValueError when a class has fewer items than asked."""
     decided = sorted(
         (row for row in rows if row["status"] in DECIDED_STATUSES and not row.get("stale_unrun")),
         key=lambda row: cua_key(row["id"], row["sample"]),
     )
     rng = random.Random(seed)
     chosen: list[dict] = []
-    taken: set[str] = set()
+    taken: set[str] = set(exclude_items)
     for label in (True, False):
         by_item: dict[str, list[dict]] = defaultdict(list)
         for row in decided:
@@ -96,6 +98,12 @@ def balanced_upass_sample(rows: list[dict], per_class: int, seed: int) -> list[d
         taken.update(items)
         chosen += [rng.choice(by_item[item]) for item in items]
     return sorted(chosen, key=lambda row: cua_key(row["id"], row["sample"]))
+
+
+def scored_items(report_path: Path) -> set[str]:
+    """The items of the rows a calibration report scored without error; its row keys are `<item>#<sample>`."""
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    return {row["key"].rsplit("#", 1)[0] for row in report["rows"] if row["error"] is None}
 
 
 def paired_documented(first: list[dict], second: list[dict]) -> tuple[list[tuple[dict, dict]], dict]:
