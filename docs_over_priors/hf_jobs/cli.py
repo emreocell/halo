@@ -67,7 +67,7 @@ def validate_override_argument(value: str) -> str:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="stage", required=True)
-    train = subparsers.add_parser("train", help="Train SFT or offline GRPO LoRA")
+    train = subparsers.add_parser("train", help="Train SFT, offline GRPO or DPO LoRA")
     train.add_argument("--config-name", choices=CONFIG_NAMES, default="sft_reference")
     train.add_argument("--dataset-path", type=Path)
     train.add_argument("--max-steps", type=nonnegative, default=0)

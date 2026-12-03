@@ -20,6 +20,9 @@ RECIPES = {
         ("OfflineGRPOScriptArguments", "OfflineGRPOConfig"),
         "grpo",
     ),
+    "dpo_prior": Recipe(
+        "preference/dpo", "scripts.training.preference.dpo", ("DPOScriptArguments", "DPOConfig"), "dpo"
+    ),
 }
 
 
