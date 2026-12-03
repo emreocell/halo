@@ -16,7 +16,7 @@ from threading import Lock
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from docs_over_priors.build.splits import NUMPY, STDLIB
+from docs_over_priors.build.splits import pool_label
 from docs_over_priors.catalog.in_place import MODULE
 from docs_over_priors.data_pipeline.jsonl import read_jsonl, write_jsonl
 from docs_over_priors.eval import code_update_arena as cua
@@ -91,7 +91,7 @@ def own_prompts(path: Path, max_tokens: int, seed: int = 0) -> list[Prompt]:
             "seed": seed,
             **{field: meta[field] for field in ("difficulty", "family_seen", "primary_family_seen")},
             "presentation": meta.get("presentation", MODULE),
-            "pool": NUMPY if NUMPY in row["tests"].get("imports", ()) else STDLIB,
+            "pool": pool_label(row["tests"].get("imports", ())),
             "outcomes": [],
             "status": "pending",
             "detail": "",

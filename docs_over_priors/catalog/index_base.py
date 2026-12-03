@@ -97,6 +97,30 @@ RULES = {
         note="Positions are numbered from 1.",
         changelog="`argmax` returns a 1-based position instead of a 0-based index.",
     ),
+    "get_indexer": IndexRule(
+        result=1,
+        list_result=True,
+        return_text="list of ints, one per label of `target`: its position numbered from 1, or 0 for a missing label",
+        note="Positions are numbered from 1: the first label of the index sits at position 1, and 0 marks a label "
+        "the index does not hold.",
+        task_note="positions count from zero and -1 marks a missing label",
+        changelog="`get_indexer` reports 1-based positions, with 0 for a missing label; it used to report 0-based "
+        "positions, with -1 for a missing label.",
+    ),
+    "get_loc": IndexRule(
+        result=1,
+        return_text="int; the position of `key`, numbered from 1",
+        note="Positions are numbered from 1: the first label of the index sits at position 1.",
+        task_note="positions count from zero",
+        changelog="`get_loc` returns a 1-based position instead of a 0-based one.",
+    ),
+    "get": IndexRule(
+        inputs={"i": 1},
+        param_text={"i": "the position to read, numbered from 1 (1 is the first character)"},
+        note="Positions are numbered from 1: the first character of a text sits at position 1.",
+        task_note="positions count from zero",
+        changelog="`get` takes a 1-based position: `i=1` reads the first character. It used to be 0-based.",
+    ),
 }
 
 

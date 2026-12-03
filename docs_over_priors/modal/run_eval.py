@@ -31,7 +31,7 @@ from pathlib import Path
 
 import modal
 
-from docs_over_priors.build.splits import POOL_CHOICES, STDLIB
+from docs_over_priors.build.splits import STDLIB, resolve_pools
 from docs_over_priors.eval.code_update_arena import DEFAULT_ITEMS as DEFAULT_CUA_ITEMS
 from docs_over_priors.eval.settings import (
     DEFAULT_BATCH_SIZE,
@@ -220,8 +220,10 @@ def main(
     target = resolve_model(model)
     if presentation not in PRESENTATIONS:
         raise SystemExit(f"--presentation must be one of {', '.join(PRESENTATIONS)}")
-    if pools not in POOL_CHOICES:
-        raise SystemExit(f"--pools must be one of {', '.join(POOL_CHOICES)}")
+    try:
+        pools = resolve_pools(pools)
+    except ValueError as error:
+        raise SystemExit(f"--pools: {error}") from error
     if stage == "probe":
         result = probe.remote(target)
     elif stage == "download":

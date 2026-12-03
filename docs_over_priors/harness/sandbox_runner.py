@@ -23,6 +23,7 @@ import types
 import warnings
 
 import numpy_surface
+import pandas_surface
 import wire
 
 try:
@@ -107,6 +108,7 @@ FRAME_ATTRIBUTES = frozenset({"ag_frame", "cr_frame", "f_back", "gi_frame", "tb_
 # where the AST screen cannot see them (`string.Formatter().get_field("0.__class__", ...)`).
 HIDDEN_NAMES = frozenset({"Formatter", "ForwardRef", "attrgetter", "get_type_hints", "methodcaller"})
 FACADE_PATCHES = "_FACADE_PATCHES"
+CLASS_PATCHES = "_CLASS_PATCHES"
 
 
 class DiscardSink(io.TextIOBase):
@@ -138,39 +140,62 @@ def isolate_stdio():
     return result_fd
 
 
-def preload(allowed_imports, numpy_request):
-    """Import everything candidate code may import, then run NumPy's first-use work, before the audit hook arms.
+def preload(allowed_imports, numpy_request, pandas_request):
+    """Import everything candidate code may import, then run NumPy's and pandas' first-use work and harden pandas,
+    before the audit hook arms.
 
-    NumPy lives outside the child's interpreter paths, so its directory is on `sys.path` only while this runs; once
-    the hook is armed no import happens at all. Warnings are dropped: writing one imports `linecache` helpers.
+    NumPy and pandas live outside the child's interpreter paths, so their directories are on `sys.path` only while
+    this runs; once the hook is armed no import happens at all. Warnings are dropped: writing one imports `linecache`
+    helpers.
     """
-    if numpy_request is not None:
-        sys.path.insert(0, numpy_request["directory"])
+    directories = list(dict.fromkeys(request["directory"] for request in (numpy_request, pandas_request) if request))
+    if directories:
+        sys.path[:0] = directories
         warnings.simplefilter("ignore")
     for name in (*sorted(allowed_imports - {"lib_api"}), *SUPPORT_MODULES):
         importlib.import_module(name)
     if numpy_request is not None:
         numpy_surface.warm_up(sys.modules[numpy_surface.PACKAGE])
-        sys.path.remove(numpy_request["directory"])
+    if pandas_request is not None:
+        pandas_surface.warm_up(sys.modules[pandas_surface.PACKAGE])
+        pandas_surface.harden(sys.modules)
+    for directory in directories:
+        sys.path.remove(directory)
 
 
-def array_types():
-    """The NumPy array and scalar types when NumPy was imported, else nothing; their values cross the wire as lists."""
-    module = sys.modules.get(numpy_surface.PACKAGE)
-    return () if module is None else (module.ndarray, module.generic)
+def result_types():
+    """The `plainify` types of the loaded NumPy and pandas modules: arrays cross the wire as lists, tables in their
+    plain form."""
+    return wire.result_types(sys.modules.get(numpy_surface.PACKAGE), sys.modules.get(pandas_surface.PACKAGE))
 
 
 def load_shim(source):
-    """Run the trusted, generated shim as `lib_api` before the audit hook arms and return its facade patches.
+    """Run the trusted, generated shim as `lib_api` before the audit hook arms; return its facade and class patches.
 
     An in-place shim maps an allowed module's name to the attributes it adds or
     replaces and those it hides; the real module stays as released, so the
-    standard library's own callers of a patched function are unaffected.
+    standard library's own callers of a patched function are unaffected. Methods
+    have no module view to patch, so a shim that updates one maps the module to
+    the dotted path of its class (`DataFrame`, `Series.str`) and that to the
+    methods it adds and hides; `apply_class_patches` sets them on the real class.
     """
     module = types.ModuleType("lib_api")
     exec(compile(source, "lib_api.py", "exec"), module.__dict__)
     sys.modules["lib_api"] = module
-    return module.__dict__.get(FACADE_PATCHES, {})
+    return module.__dict__.get(FACADE_PATCHES, {}), module.__dict__.get(CLASS_PATCHES, {})
+
+
+def apply_class_patches(class_patches):
+    """Put each patched method on its real class and make each hidden one read as missing; before the hook arms."""
+    for module, classes in class_patches.items():
+        for path, (added, hidden) in classes.items():
+            owner = sys.modules[module]
+            for part in path.split("."):
+                owner = getattr(owner, part)
+            for name, method in added.items():
+                setattr(owner, name, method)
+            for name in hidden:
+                setattr(owner, name, pandas_surface.Absent(name))
 
 
 def arm_audit_hook():
@@ -251,7 +276,11 @@ def build_namespace(allowed, patches, allowlists):
                 raise ImportError(f"import of {name!r} is not allowed")
             return None
         root = name.partition(".")[0]
-        if level or root not in allowed or name not in sys.modules:
+        # pandas is reachable only as its top-level facade. NumPy's C code imports its own submodules through the
+        # running frame's `__import__` (`ndarray.ctypes` loads `numpy._core._internal`), so numpy submodules stay
+        # importable here and only the screen refuses them in candidate code.
+        submodule = root == pandas_surface.PACKAGE and name != root
+        if level or root not in allowed or name not in sys.modules or submodule:
             raise ImportError(f"import of {name!r} is not allowed")
         return facade(name if fromlist else root)
 
@@ -269,23 +298,24 @@ def describe_error(error):
     return text[:MAX_ERROR_CHARS]
 
 
-def run_calls(solve, calls, result_arrays):
+def run_calls(solve, calls, conversions):
     """One `["ok", value]` or `["error", text]` per call; a raising call does not stop the others."""
+    array_types, table_types = conversions
     outcomes = []
     for call in calls:
         try:
-            outcomes.append(["ok", wire.encode(wire.plainify(solve(*wire.decode(call)), result_arrays))])
+            outcomes.append(["ok", wire.encode(wire.plainify(solve(*wire.decode(call)), array_types, table_types))])
         except BaseException as error:  # aqg: top-level boundary - candidate code may raise anything
             outcomes.append(["error", describe_error(error)])
     return outcomes
 
 
-def execute(request, patches, result_arrays):
-    numpy_request = request["numpy"]
+def execute(request, patches, conversions):
     allowlists = {}
-    if numpy_request is not None:
-        added = patches.get(numpy_surface.PACKAGE, ({}, ()))[0]
-        allowlists[numpy_surface.PACKAGE] = frozenset(numpy_request["names"]) | frozenset(added)
+    for package in (numpy_surface.PACKAGE, pandas_surface.PACKAGE):
+        if request[package] is not None:
+            added = patches.get(package, ({}, ()))[0]
+            allowlists[package] = frozenset(request[package]["names"]) | frozenset(added)
     namespace = build_namespace(frozenset(request["allowed_imports"]), patches, allowlists)
     try:
         code = compile(request["candidate"], "candidate.py", "exec")
@@ -300,7 +330,7 @@ def execute(request, patches, result_arrays):
     solve = namespace.get(entry_point)
     if not callable(solve):
         return {"status": "no_solve", "detail": f"candidate does not define a callable {entry_point}"}
-    return {"status": "ran", "outcomes": run_calls(solve, request["calls"], result_arrays)}
+    return {"status": "ran", "outcomes": run_calls(solve, request["calls"], conversions)}
 
 
 def report(fd, nonce, payload):
@@ -314,10 +344,11 @@ def main():
     nonce = request.pop("nonce")
     apply_posix_limits(request["memory_bytes"], request["cpu_seconds"])
     result_fd = isolate_stdio()
-    preload(frozenset(request["allowed_imports"]), request["numpy"])
-    patches = load_shim(request["shim"])
+    preload(frozenset(request["allowed_imports"]), request["numpy"], request["pandas"])
+    patches, class_patches = load_shim(request["shim"])
+    apply_class_patches(class_patches)
     try:
-        payload = execute(request, patches, array_types())
+        payload = execute(request, patches, result_types())
     except BaseException as error:  # aqg: top-level boundary - e.g. a result that cannot be serialized
         payload = {"status": "load_error", "detail": describe_error(error)}
     report(result_fd, nonce, payload)

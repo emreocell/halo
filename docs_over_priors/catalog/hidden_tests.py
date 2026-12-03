@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from docs_over_priors.catalog.plan import Plan
 from docs_over_priors.catalog.plan_cases import build_oracles, draw_arguments, evaluate_plan, project_arguments
 from docs_over_priors.harness.expectations import Case, Suite, matches
-from docs_over_priors.pool import NUMPY_LIBRARY
+from docs_over_priors.pool import NUMPY_LIBRARY, PANDAS_LIBRARY
 
 CASES_PER_ITEM = 6
 MAX_DRAWS = 200
@@ -30,6 +30,13 @@ class Suites:
     mutated: Suite
     control: Suite | None
     differing: int
+
+
+def suite_imports(libraries: set[str]) -> tuple[str, ...]:
+    """The opt-in modules a suite over functions of `libraries` lists; pandas brings numpy, which it is built on."""
+    if PANDAS_LIBRARY in libraries:
+        return (NUMPY_LIBRARY, PANDAS_LIBRARY)
+    return (NUMPY_LIBRARY,) if NUMPY_LIBRARY in libraries else ()
 
 
 def build_suites(plan: Plan, rng: random.Random) -> Suites:
@@ -65,7 +72,7 @@ def build_suites(plan: Plan, rng: random.Random) -> Suites:
         raise ValueError(f"case generators produced fewer than {CASES_PER_ITEM} distinct valid cases")
     if not separating:
         raise ValueError("no case separates the documented behaviour from the original one")
-    imports = (NUMPY_LIBRARY,) if any(step.function.library == NUMPY_LIBRARY for step in plan.steps) else ()
+    imports = suite_imports({step.function.library for step in plan.steps})
     mutated = Suite(tuple(case for case, _ in chosen), imports=imports)
     control_cases = tuple(Case(case.args, control) for case, control in chosen if control is not _OUTSIDE)
     control_suite = Suite(control_cases, imports=imports) if len(control_cases) == CASES_PER_ITEM else None

@@ -4,6 +4,7 @@ The child reports values without knowing the expected answers. Its Python guards
 require a container or sandbox for isolation during evaluation.
 """
 
+import importlib.metadata
 import importlib.util
 import json
 import math
@@ -16,7 +17,7 @@ from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 
-from docs_over_priors.harness import numpy_surface, wire
+from docs_over_priors.harness import numpy_surface, pandas_surface, wire
 from docs_over_priors.harness.containment import IS_WINDOWS, run_contained_process, unframe_result
 from docs_over_priors.harness.containment import CappedReader as CappedReader
 from docs_over_priors.harness.expectations import DEFAULT_ENTRY_POINT
@@ -82,12 +83,14 @@ def run_in_sandbox(
 ) -> SandboxResult:
     """Call the candidate's `entry_point(*args)` once per entry of `calls` in a fresh, contained subprocess.
 
-    `imports` names the opt-in modules (`OPT_IN_IMPORTS`) the candidate may import besides `ALLOWED_IMPORTS`.
-    This does not screen the source: callers that handle model output run
-    `find_violations` first (see `scoring`).
+    `imports` names the opt-in modules (`OPT_IN_IMPORTS`) the candidate may import besides `ALLOWED_IMPORTS`;
+    pandas comes only with numpy, which it is built on. This does not screen the source: callers that handle model
+    output run `find_violations` first (see `scoring`).
     """
     if not set(imports) <= OPT_IN_IMPORTS:
         raise ValueError(f"imports {imports!r} are not opt-in modules")
+    if pandas_surface.PACKAGE in imports and numpy_surface.PACKAGE not in imports:
+        raise ValueError(f"imports {imports!r} name pandas without numpy, which pandas items import too")
     if numpy_surface.PACKAGE in imports:
         require_container()
     nonce = secrets.token_hex(16)
@@ -101,6 +104,7 @@ def run_in_sandbox(
         "cpu_seconds": limits.cpu_seconds,
         "allowed_imports": sorted(ALLOWED_IMPORTS | set(imports)),
         "numpy": _numpy_request(imports),
+        "pandas": _pandas_request(imports),
     }
     payload = (json.dumps(request) + "\n").encode("utf-8")
     started = time.monotonic()
@@ -112,7 +116,8 @@ def run_in_sandbox(
 
 
 def require_container() -> None:
-    """Refuse to run where the outer boundary is not a locked container; the child's own guards are not enough for numpy."""
+    """Refuse to run where the outer boundary is not a locked container; the child's own guards are not enough for
+    numpy and pandas items."""
     if os.environ.get(numpy_surface.CONTAINER_MARKER) != "1":
         raise RuntimeError(
             "numpy items run only inside the locked sandbox container (no network, read-only root filesystem, no "
@@ -121,19 +126,43 @@ def require_container() -> None:
         )
 
 
+def _package_directory(package: str) -> str:
+    spec = importlib.util.find_spec(package)
+    if spec is None or not spec.submodule_search_locations:
+        raise RuntimeError(f"{package} is not installed, but the item needs it")
+    return str(Path(next(iter(spec.submodule_search_locations))).parent)
+
+
 @cache
 def numpy_directory() -> str:
     """The directory holding the host's `numpy` package; the child starts with no site directories of its own."""
-    spec = importlib.util.find_spec(numpy_surface.PACKAGE)
-    if spec is None or not spec.submodule_search_locations:
-        raise RuntimeError("numpy is not installed, but the item needs it")
-    return str(Path(next(iter(spec.submodule_search_locations))).parent)
+    return _package_directory(numpy_surface.PACKAGE)
+
+
+@cache
+def pandas_directory() -> str:
+    """The directory holding the host's `pandas` package; raises RuntimeError unless it is the pinned release, since
+    expected values were computed with that one."""
+    directory = _package_directory(pandas_surface.PACKAGE)
+    installed = importlib.metadata.version(pandas_surface.PACKAGE)
+    if installed != pandas_surface.VERSION:
+        raise RuntimeError(
+            f"pandas {installed} is installed, but pandas items are built and scored with pandas "
+            f"{pandas_surface.VERSION}; install pandas=={pandas_surface.VERSION}"
+        )
+    return directory
 
 
 def _numpy_request(imports: tuple[str, ...]) -> dict | None:
     if numpy_surface.PACKAGE not in imports:
         return None
     return {"directory": numpy_directory(), "names": sorted(numpy_surface.ALLOWED_NAMES)}
+
+
+def _pandas_request(imports: tuple[str, ...]) -> dict | None:
+    if pandas_surface.PACKAGE not in imports:
+        return None
+    return {"directory": pandas_directory(), "names": sorted(pandas_surface.ALLOWED_NAMES)}
 
 
 def _clean_environment(numpy: bool = False) -> dict[str, str]:

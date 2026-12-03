@@ -2,21 +2,27 @@
 
 Every fourth eligible function by name goes to eval for families seen in training.
 Held-out families go entirely to eval. Presentation filters apply after the assignment. Each pool draws its
-hold-out from its own eligible functions, so selecting the numpy pool never moves a standard-library pair.
+hold-out from its own eligible functions, so selecting an opt-in pool never moves a pair of another pool.
 """
 
+import argparse
 from functools import cache
 
 from docs_over_priors.catalog import FAMILIES
 from docs_over_priors.catalog.in_place import IN_PLACE, MODULE, is_in_place_function
-from docs_over_priors.pool import NUMPY_POOL, POOL, PoolFunction
+from docs_over_priors.pool import NUMPY_POOL, PANDAS_POOL, POOL, PoolFunction
 
 SPLITS = ("train", "eval")
 STDLIB = "stdlib"
 NUMPY = "numpy"
+PANDAS = "pandas"
+# `all` keeps the meaning it had before pandas existed (the standard library and numpy), so past runs and goldens
+# stay as they were; pandas joins a selection only by name: `pandas`, or a comma list such as `stdlib,numpy,pandas`.
 BOTH_POOLS = "all"
-POOL_CHOICES = (STDLIB, NUMPY, BOTH_POOLS)
-POOLS = {STDLIB: (POOL,), NUMPY: (NUMPY_POOL,), BOTH_POOLS: (POOL, NUMPY_POOL)}
+EVERY_POOL = f"{STDLIB},{NUMPY},{PANDAS}"
+POOL_NAMES = (STDLIB, NUMPY, PANDAS)
+POOL_CHOICES = (STDLIB, NUMPY, PANDAS, BOTH_POOLS)
+POOLS = {STDLIB: (POOL,), NUMPY: (NUMPY_POOL,), PANDAS: (PANDAS_POOL,), BOTH_POOLS: (POOL, NUMPY_POOL)}
 FAMILY_ORDER = tuple(FAMILIES)
 SPLIT_FAMILIES = {
     "train": tuple(name for name, family in FAMILIES.items() if family.seen_in_training),
@@ -28,17 +34,51 @@ SEEDS_PER_RUN = 100_000
 SEEDS_PER_FAMILY = 3_000
 
 
+def resolve_pools(text: str) -> str:
+    """The canonical selection of `text`: one of `POOL_CHOICES` or a comma list of `POOL_NAMES`, in that order; a list
+    that names the standard library and numpy alone is `all`. Raises ValueError on anything else."""
+    if text in POOLS:
+        return text
+    names = [name.strip() for name in text.split(",")]
+    if not names or any(name not in POOL_NAMES for name in names) or len(set(names)) != len(names):
+        raise ValueError(f"unknown pools {text!r}; expected one of {POOL_CHOICES} or a comma list of {POOL_NAMES}")
+    canonical = ",".join(name for name in POOL_NAMES if name in names)
+    return BOTH_POOLS if canonical == f"{STDLIB},{NUMPY}" else canonical
+
+
+def pool_argument(text: str) -> str:
+    """`resolve_pools` as an argparse `type`, which reports an ArgumentTypeError with its message."""
+    try:
+        return resolve_pools(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+
+
+def pool_selection(pools: str) -> tuple[tuple[PoolFunction, ...], ...]:
+    """The pools a canonical selection draws from, in `POOL_NAMES` order."""
+    if pools in POOLS:
+        return POOLS[pools]
+    if pools != resolve_pools(pools):
+        raise ValueError(f"unknown pools {pools!r}; expected one of {POOL_CHOICES} or a canonical comma list")
+    return tuple(pool for name in pools.split(",") for pool in POOLS[name])
+
+
+def pool_label(imports) -> str:
+    """The pool an item belongs to, read from the opt-in imports of its suite."""
+    if PANDAS in imports:
+        return PANDAS
+    return NUMPY if NUMPY in imports else STDLIB
+
+
 def split_functions(
     family_name: str, split: str, presentation: str = MODULE, pools: str = STDLIB
 ) -> tuple[PoolFunction, ...]:
     """The pool functions `family_name` may use in `split`, `presentation` and `pools`, ordered by pool then name."""
     if split not in SPLITS:
         raise ValueError(f"unknown split {split!r}; expected one of {SPLITS}")
-    if pools not in POOLS:
-        raise ValueError(f"unknown pools {pools!r}; expected one of {POOL_CHOICES}")
     family = FAMILIES[family_name]
     chosen: list[PoolFunction] = []
-    for pool in POOLS[pools]:
+    for pool in pool_selection(pools):
         eligible = [function for function in pool if family.is_eligible(function)]
         if not family.seen_in_training:
             chosen += eligible if split == "eval" else []

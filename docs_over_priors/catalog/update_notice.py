@@ -1,4 +1,4 @@
-"""Render the update notice of an in-place item: one section per real standard-library function the item uses.
+"""Render the update notice of an in-place item: one section per real library function or method the item uses.
 
 A changed function's section gives the update's description, a rationale, the new
 signature and the docstring of the updated function; an unchanged one (a control
@@ -41,6 +41,15 @@ NUMPY = Wording(
     "No change: the signature and behavior are those of the released NumPy.",
     "NumPy",
 )
+PANDAS = Wording(
+    "pandas update notice",
+    "The update below is installed in the Python environment the code runs in. It changes pandas in place: import "
+    "`pandas` as usual; there is no separate package.",
+    "No update is installed for the functions below: they behave exactly as in the released pandas.",
+    "No change: the signature and behavior are those of the released pandas.",
+    "pandas",
+)
+WORDINGS = {"numpy": NUMPY, "pandas": PANDAS}
 # The patched function exposes only the parameters the pool function has (no `key`, `flags` or `hi`).
 COMPLETE_SIGNATURE = "The signature is complete: the updated function accepts no other parameters."
 RATIONALES = {
@@ -91,8 +100,8 @@ class Update:
 def render_notice(updates: list[Update], style: str, rng: random.Random) -> str:
     """The whole notice, its docstrings in one documentation style."""
     changed = any(update.family for update in updates)
-    uses_numpy = any(IN_PLACE_TARGETS[update.entry.function.name].module == "numpy" for update in updates)
-    wording = NUMPY if uses_numpy else STANDARD_LIBRARY
+    # An item draws all its functions from one pool, so its first function names the library being updated.
+    wording = WORDINGS.get(IN_PLACE_TARGETS[updates[0].entry.function.name].module, STANDARD_LIBRARY)
     sections = [_section(update, style, rng, wording) for update in updates]
     return "\n\n".join([wording.title, wording.intro if changed else wording.control_intro, *sections])
 
@@ -100,9 +109,9 @@ def render_notice(updates: list[Update], style: str, rng: random.Random) -> str:
 def _section(update: Update, style: str, rng: random.Random, wording: Wording) -> str:
     entry = update.entry
     target = IN_PLACE_TARGETS[entry.function.name]
-    original = f"{target.module}.{target.attribute}"
-    current = f"{target.module}.{entry.view.name}"
-    docstring = textwrap.indent(STYLES[style](function_doc(entry, [], True, target.module)), "    ")
+    original = f"{target.owner}.{target.attribute}"
+    current = f"{target.owner}.{entry.view.name}"
+    docstring = textwrap.indent(STYLES[style](function_doc(entry, [], True, target.owner)), "    ")
     if not update.family:
         return "\n".join(
             [f"=== {original} ===", "Update description:", f"    {wording.unchanged}", "Docstring:", docstring]

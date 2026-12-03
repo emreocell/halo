@@ -161,8 +161,8 @@ def generate_dataset(
     batches, but acceptance is decided in seed order, so the result does not depend
     on `workers`. Statistics count only the attempts up to the last accepted row of
     each family. `presentation` is one of `PRESENTATION_CHOICES`; under `in_place`
-    only the families with in-place functions in the split take part. `pools` is one of `POOL_CHOICES`:
-    the standard library (default), numpy or both.
+    only the families with in-place functions in the split take part. `pools` is a selection `resolve_pools`
+    returns: the standard library (default), an opt-in pool, `all` (the standard library and numpy) or a comma list.
     """
     if presentation not in PRESENTATION_CHOICES:
         raise ValueError(f"unknown presentation {presentation!r}; expected one of {PRESENTATION_CHOICES}")

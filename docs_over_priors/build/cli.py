@@ -7,7 +7,7 @@ from collections import Counter
 from pathlib import Path
 
 from docs_over_priors.build.generation import PRESENTATION_CHOICES, FamilyStats, generate_dataset
-from docs_over_priors.build.splits import POOL_CHOICES, SPLITS, STDLIB
+from docs_over_priors.build.splits import POOL_CHOICES, POOL_NAMES, SPLITS, STDLIB, pool_argument
 from docs_over_priors.catalog import LEVELS
 from docs_over_priors.catalog.in_place import MODULE
 from docs_over_priors.data_pipeline.jsonl import write_jsonl as write_jsonl
@@ -41,9 +41,10 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--pools",
-        choices=POOL_CHOICES,
+        type=pool_argument,
         default=STDLIB,
-        help="base functions to draw from: the standard library (default), the opt-in numpy pool, or both",
+        help=f"base functions to draw from: one of {', '.join(POOL_CHOICES)} (`all` is the standard library and "
+        f"numpy), or a comma list of {', '.join(POOL_NAMES)} such as `stdlib,numpy,pandas`",
     )
     args = parser.parse_args(argv)
     if args.n < 0 or args.workers < 1:

@@ -41,11 +41,20 @@ class Call:
     args: tuple[str, ...]
     after: tuple[str, ...] = ()
 
-    def render(self, binding: Mapping[str, str], target: str, owner: str = LIB_API) -> list[str]:
-        """Statements that call the function as an attribute of the imported module `owner`."""
+    def render(self, binding: Mapping[str, str], target: str, owner: str = LIB_API, receiver: str = "") -> list[str]:
+        """Statements that call the function as an attribute of the imported module `owner`.
+
+        With a `receiver` (a class path under `owner`, such as `Series.str`) the function is a method, called on the
+        first argument, which already holds the object, through the accessor the path names (`values.str`).
+        """
         names = {**binding, "result": target}
-        arguments = ", ".join(fill(arg, names) for arg in self.args)
-        return [f"{target} = {owner}.{self.name}({arguments})", *(fill(line, names) for line in self.after)]
+        filled = [fill(arg, names) for arg in self.args]
+        callee = f"{owner}.{self.name}"
+        if receiver:
+            accessor = receiver.partition(".")[2]
+            callee = f"{filled.pop(0)}{f'.{accessor}' if accessor else ''}.{self.name}"
+        arguments = ", ".join(filled)
+        return [f"{target} = {callee}({arguments})", *(fill(line, names) for line in self.after)]
 
 
 def fill(template: str, names: Mapping[str, str]) -> str:

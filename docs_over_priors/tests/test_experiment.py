@@ -706,7 +706,7 @@ class TestPools:
 
     def test_an_unknown_pool_is_refused(self, tmp_path):
         with pytest.raises(SystemExit):
-            parse(tmp_path, "--train-pools", "pandas")
+            parse(tmp_path, "--train-pools", "torch")
 
     def test_the_pools_change_no_gpu_time_in_the_estimate(self, tmp_path):
         def estimate(*extra: str) -> list[exp.CostLine]:
@@ -764,7 +764,7 @@ class TestPools:
         modal_eval["main"](stage="eval", pools="all")
         assert [option(arguments, "--pools") for arguments in seen] == ["stdlib", "all"]
         with pytest.raises(SystemExit, match="--pools"):
-            modal_eval["main"](stage="eval", pools="pandas")
+            modal_eval["main"](stage="eval", pools="torch")
 
     def test_the_evaluation_image_sets_the_marker(self, modal_eval):
         assert modal_eval["image"].environment[CONTAINER_MARKER] == "1"

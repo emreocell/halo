@@ -146,7 +146,7 @@ def test_a_suite_cannot_open_any_other_module(imports):
 def test_the_sandbox_refuses_unknown_opt_in_modules():
     with pytest.raises(ValueError, match="not opt-in modules"):
         run_in_sandbox("def solve():\n    return 1\n", "", [[]], imports=("os",))
-    assert sorted(OPT_IN_IMPORTS) == ["numpy"]
+    assert sorted(OPT_IN_IMPORTS) == ["numpy", "pandas"]
 
 
 def test_an_item_that_needs_numpy_fails_loudly_where_numpy_is_missing(monkeypatch):
