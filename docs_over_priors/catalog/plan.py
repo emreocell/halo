@@ -38,6 +38,7 @@ class PlannedStep:
     solve-side variable that holds it, and `target` names the variable receiving the
     step's value. `carried` is the parameter fed by the previous step, if any;
     `clause` is the step's task wording and `mode` is `domain` or `library`.
+    `extra_args` and `alias` adjust the rendered call: an added keyword argument, a second documented name.
     """
 
     family: MutationFamily
@@ -48,6 +49,8 @@ class PlannedStep:
     carried: str | None
     clause: str
     mode: str
+    extra_args: tuple[str, ...] = ()
+    alias: str = ""
 
     def expected(self) -> Callable:
         """The behaviour the task asks of this step, host-side, as a function of the solve-side arguments."""
@@ -58,8 +61,12 @@ class PlannedStep:
 
     def call(self, naive: bool) -> Call:
         if self.mode == LIBRARY:
-            return Call(self.mutation.view.name, refs(required_names(self.function)))
-        return self.mutation.naive_call if naive else self.mutation.reference_call
+            call = Call(self.mutation.view.name, refs(required_names(self.function)))
+        else:
+            call = self.mutation.naive_call if naive else self.mutation.reference_call
+        if not self.extra_args and not self.alias:
+            return call
+        return dataclasses.replace(call, name=self.alias or call.name, args=(*call.args, *self.extra_args))
 
 
 @dataclass(frozen=True)

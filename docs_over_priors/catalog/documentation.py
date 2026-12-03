@@ -6,6 +6,7 @@ signature, the parameter and return descriptions and the entry's notes.
 
 import copy
 import random
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from docs_over_priors.catalog.doc_styles import STYLES, FunctionDoc
@@ -50,15 +51,19 @@ class DocEntry:
     view: ApiView
     mutation: Mutation | None = None
     example: str = ""
+    notes: tuple[str, ...] = ()
 
 
-def usage_example(function: PoolFunction, rng: random.Random) -> str:
-    """A short `call -> result` line for an unchanged function, or an empty string when none fits."""
+def usage_example(function: PoolFunction, rng: random.Random, defaults: Mapping[str, object] | None = None) -> str:
+    """A short `call -> result` line for an unchanged function, or an empty string when none fits.
+
+    `defaults` overrides the defaults of optional parameters, as a documented default change does.
+    """
     original = function.load()
     for _ in range(EXAMPLE_TRIES):
         args = function.case(rng)
         call = f"lib_api.{function.name}({', '.join(repr(arg) for arg in args)})"
-        line = f"{call} -> {original(*copy.deepcopy(args))!r}"
+        line = f"{call} -> {original(*copy.deepcopy(args), **(defaults or {}))!r}"
         if len(line) <= MAX_EXAMPLE_CHARS + 2 * len(function.name):
             return line
     return ""
@@ -85,11 +90,11 @@ def render_doc(
             lines += ["", changes_title.format(version=version), *(f"  * {bullet}" for bullet in bullets)]
     lines += ["", reference_title]
     render = STYLES[style]
-    blocks = [render(function_doc(entry, _see_also(entry, entries), band)) for entry in entries]
+    blocks = [render(function_doc(entry, related_names(entry, entries), band)) for entry in entries]
     return "\n".join(lines) + "\n" + "\n\n".join(blocks)
 
 
-def _see_also(entry: DocEntry, entries: list[DocEntry]) -> list[str]:
+def related_names(entry: DocEntry, entries: list[DocEntry]) -> list[str]:
     related = [
         other.view.name for other in entries if other is not entry and other.function.library == entry.function.library
     ]
@@ -107,6 +112,7 @@ def function_doc(entry: DocEntry, see_also: list[str], band: bool, owner: str = 
         annotations.extend(("Note", note) for note in mutation.doc_notes)
         if band:
             annotations.extend(("Note", note) for note in mutation.band_notes)
+    annotations.extend(("Note", note) for note in entry.notes)
     if entry.example:
         annotations.append(("Example", entry.example))
     if see_also:

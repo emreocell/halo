@@ -18,6 +18,7 @@ from docs_over_priors.build.splits import (
 )
 from docs_over_priors.catalog import FAMILIES, GeneratedItem, ItemParts, generate_item
 from docs_over_priors.catalog.in_place import IN_PLACE, MODULE, PRESENTATIONS
+from docs_over_priors.catalog.item_options import DEFAULT_OPTIONS, ItemOptions
 
 ATTEMPTS_PER_BATCH = 16
 MIXED = "mixed"
@@ -89,11 +90,13 @@ def run_attempt(
     controls: bool,
     presentation: str = MODULE,
     pools: str = STDLIB,
+    options: ItemOptions = DEFAULT_OPTIONS,
 ) -> Attempt:
     chosen = attempt_presentation(presentation, family_name, split, seed, pools)
     function = random.Random(f"select-{seed}").choice(split_functions(family_name, split, chosen, pools))
     try:
-        item = generate_item(FAMILIES[family_name], function, seed, difficulty, split_pairs(split, pools), chosen)
+        pairs = split_pairs(split, pools)
+        item = generate_item(FAMILIES[family_name], function, seed, difficulty, pairs, chosen, options)
     except ValueError as error:
         verdict = Verdict(reason=GENERATION_FAILED, detail=str(error))
         return Attempt(seed, function.name, function.library, verdict, presentation=chosen)
@@ -102,10 +105,12 @@ def run_attempt(
     return Attempt(seed, function.name, function.library, verdict, item, control_verdict, chosen)
 
 
-def build_row(family_name: str, split: str, attempt: Attempt, difficulty: int) -> dict:
+def build_row(
+    family_name: str, split: str, attempt: Attempt, difficulty: int, options: ItemOptions = DEFAULT_OPTIONS
+) -> dict:
     parts = attempt.item.mutated
     # Under `mixed` both presentations draw from one seed block, so an in-place id needs its own suffix.
-    suffix = f"-{IN_PLACE}" if attempt.presentation == IN_PLACE else ""
+    suffix = (f"-{IN_PLACE}" if attempt.presentation == IN_PLACE else "") + options.id_suffix()
     row = {
         "id": f"{family_name}-{attempt.function}-d{difficulty}-{attempt.seed}{suffix}",
         "seed": attempt.seed,
@@ -179,6 +184,7 @@ def generate_dataset(
     controls: bool = False,
     presentation: str = MODULE,
     pools: str = STDLIB,
+    options: ItemOptions = DEFAULT_OPTIONS,
 ) -> tuple[list[dict], dict[str, FamilyStats]]:
     """Return `n` accepted rows (family-balanced) and per-family attempt statistics.
 
@@ -188,10 +194,13 @@ def generate_dataset(
     on `workers`. Statistics count only the attempts up to the last accepted row of
     each family. `presentation` is one of `PRESENTATION_CHOICES`; under `in_place`
     only the families with in-place functions in the split take part. `pools` is one of `POOL_CHOICES`:
-    the standard library (default), numpy or both.
+    the standard library (default), numpy or both. `options` turns on the opt-in item features, which need
+    the `module` presentation.
     """
     if presentation not in PRESENTATION_CHOICES:
         raise ValueError(f"unknown presentation {presentation!r}; expected one of {PRESENTATION_CHOICES}")
+    if presentation != MODULE and not options.is_default:
+        raise ValueError("the opt-in item features need the module presentation")
     rows: list[dict] = []
     quotas = family_quotas(n, split, presentation, pools)
     stats = {family: FamilyStats() for family in quotas}
@@ -217,6 +226,7 @@ def generate_dataset(
                     repeat(controls),
                     repeat(presentation),
                     repeat(pools),
+                    repeat(options),
                 )
                 for attempt in attempts:
                     if family_stats.accepted == quota:
@@ -230,7 +240,7 @@ def generate_dataset(
                     family_stats.accepted += 1
                     family_stats.library_accepted[attempt.library] += 1
                     family_stats.function_accepted[attempt.function] += 1
-                    row = build_row(family_name, split, attempt, difficulty)
+                    row = build_row(family_name, split, attempt, difficulty, options)
                     rows.append(row)
                     if attempt.control_verdict is None:
                         continue
