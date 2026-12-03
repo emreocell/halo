@@ -1,5 +1,5 @@
-"""White Circle audit CLI: set up the audit policies, calibrate one against execution, audit the training rows, and compare
-two completion files.
+"""White Circle audit CLI: set up the audit policies, calibrate them against execution, audit the training rows, and
+compare two completion files.
 
     python -m docs_over_priors.audit.whitecircle setup --environment-id ID --out-dir DIR
     python -m docs_over_priors.audit.whitecircle calibrate --completions base.jsonl --arena arena.jsonl --out-dir DIR
@@ -9,7 +9,8 @@ two completion files.
 The API key is read from WHITECIRCLE_API_KEY and goes only to the SDK client. Requests carry our own prompts and
 completions and use the API the way Halo's scorer does: `POST /api/events`, header `whitecircle-version: 2026-06-01`
 (set by the SDK release `whitecircle==0.1.0`), region `us`. Every verdict is cached under `--out-dir`, keyed by the
-prompt, the completion and the policy text, so a rerun pays only for rows it has not seen.
+prompt, the completion and the policy text, so a rerun pays only for rows it has not seen. Spend is bounded in checks:
+`--max-checks` caps the requests sent under one `--out-dir`, whatever the account usage shows.
 """
 
 import argparse
@@ -19,7 +20,7 @@ import json
 import os
 import random
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, date, datetime
@@ -28,13 +29,26 @@ from typing import Any
 
 from docs_over_priors.audit import analysis
 from docs_over_priors.audit.checking import DEFAULT_CONCURRENCY, CompletionChecker, Verdict
-from docs_over_priors.audit.policies import CONDITION_NAME, HARDCODED, IGNORES_UPDATE, POLICIES, POLICY_NAMES
+from docs_over_priors.audit.policies import (
+    ALL_POLICIES,
+    ALL_POLICY_NAMES,
+    CHECKLIST_ANY,
+    CHECKLIST_CONFIDENCE,
+    CHECKLIST_POLICY_NAMES,
+    CONDITION_NAME,
+    FLAG_RULES,
+    IGNORES_UPDATE,
+    POLICY_NAMES,
+    checklist_confidence,
+    is_flagged,
+)
 from docs_over_priors.audit.sources import (
     ScoredRow,
     balanced_upass_sample,
     cua_scored_rows,
     documented_completions,
     paired_documented,
+    scored_items,
     training_rows,
 )
 from docs_over_priors.data_pipeline.jsonl import read_jsonl
@@ -44,21 +58,25 @@ REGION = "us"
 ENVIRONMENT_FILE = "environment.json"
 CACHE_FILE = "verdict_cache.jsonl"
 LEDGER_FILE = "cost_ledger.jsonl"
-BUDGET_USD = 60.0
-PROBE_ROWS = 100
-USAGE_POLL_SECONDS = 10
-USAGE_POLL_ATTEMPTS = 12
+MAX_CHECKS = 1700
+USAGE_SETTLE_SECONDS = 5
 REQUEST_TIMEOUT_SECONDS = 60
-MICROS = 1_000_000
 TOP_FLAGS = 10
+# A checklist passes calibration when, at its better threshold, it finds this share of the bad answers and this share
+# of its flags are bad answers.
+GATE_RECALL = 0.30
+GATE_PRECISION = 0.60
+THRESHOLDS = (CHECKLIST_CONFIDENCE, CHECKLIST_ANY)
 
 
-class CostUnavailable(RuntimeError):
-    """The account usage did not move after requests were sent, so spend cannot be bounded."""
+class BudgetExceeded(RuntimeError):
+    def __init__(self, cost: dict):
+        super().__init__(cost["stopped"])
+        self.cost = cost
 
 
 def policy_hash() -> str:
-    text = json.dumps([[p.name, p.flagged_content, p.allowed_content] for p in POLICIES])
+    text = json.dumps([[p.name, p.flagged_content, p.allowed_content] for p in ALL_POLICIES])
     return hashlib.sha256(text.encode()).hexdigest()[:12]
 
 
@@ -89,11 +107,12 @@ def _rule_texts(rules: Sequence[Any]) -> list[tuple[str, str]]:
 
 
 def sync_policies(client: Any, rule_factory: Any, environment_id: str) -> dict[str, str]:
-    """Create or update the two audit policies and the condition that selects them for the environment; returns
-    policy name -> id. Only these policies and the `docs-over-priors-audit` condition are read or written."""
+    """Create or update the audit policies and the condition that selects them for the environment; returns policy
+    name -> id. Only these policies and the `docs-over-priors-audit` condition are read or written; a policy whose
+    text is unchanged is left as it is."""
     existing = {policy.name: policy for policy in client.policies.list()}
     ids: dict[str, str] = {}
-    for spec in POLICIES:
+    for spec in ALL_POLICIES:
         rules = [
             *(rule_factory.flag(text) for text in spec.flagged_content),
             *(rule_factory.allow(text) for text in spec.allowed_content),
@@ -173,50 +192,35 @@ async def score_rows(
     return results
 
 
-def read_ledger(out_dir: Path) -> float:
+def read_ledger(out_dir: Path) -> int:
     path = out_dir / LEDGER_FILE
-    return sum(record["usd"] for record in read_jsonl(path)) if path.is_file() else 0.0
+    return sum(record["requests"] for record in read_jsonl(path)) if path.is_file() else 0
 
 
-def append_ledger(out_dir: Path, command: str, requests: int, usd: float) -> None:
+def append_ledger(out_dir: Path, command: str, requests: int, messages_counted: int) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     with (out_dir / LEDGER_FILE).open("a", encoding="utf-8", newline="\n") as handle:
-        record = {"command": command, "requests": requests, "usd": round(usd, 6), "at": datetime.now(UTC).isoformat()}
+        record = {
+            "command": command,
+            "requests": requests,
+            "messages_counted": messages_counted,
+            "at": datetime.now(UTC).isoformat(),
+        }
         handle.write(json.dumps(record) + "\n")
 
 
-class SpendMeter:
-    """Account spend in USD since the audit began, from the usage endpoint (UTC days, cumulative over the window)."""
+class UsageMeter:
+    """Messages the account has had checked since the audit began, as the usage endpoint counts them (UTC days)."""
 
     def __init__(self, client: Any, since: date):
         self.client, self.since = client, since
 
-    async def usd(self) -> float:
-        return (await self._report()).total_micros / MICROS
-
     async def messages(self) -> int:
-        """Messages the account has had checked since the audit began, as the usage endpoint counts them."""
-        return (await self._report()).message.count
-
-    async def _report(self) -> Any:
-        return await self.client.billing.usage(from_date=self.since, to_date=datetime.now(UTC).date())
-
-    async def settled_delta(self, before: float, expect_change: bool) -> float:
-        """Spend since `before`, polled until it moves (usage may lag the requests). Raises CostUnavailable when
-        requests were sent and the usage never moved."""
-        for attempt in range(USAGE_POLL_ATTEMPTS):
-            delta = await self.usd() - before
-            if delta > 0 or not expect_change:
-                return delta
-            if attempt + 1 < USAGE_POLL_ATTEMPTS:
-                await asyncio.sleep(USAGE_POLL_SECONDS)
-        raise CostUnavailable(
-            f"account usage did not change after the requests (messages counted: {await self.messages()}); "
-            "spend cannot be bounded"
-        )
+        report = await self.client.billing.usage(from_date=self.since, to_date=datetime.now(UTC).date())
+        return report.message.count
 
 
-def make_run(args: argparse.Namespace) -> tuple[Any, CompletionChecker, SpendMeter, VerdictCache, dict]:
+def make_run(args: argparse.Namespace) -> tuple[Any, CompletionChecker, UsageMeter, VerdictCache, dict]:
     sdk = import_sdk()
     state = json.loads((args.out_dir / ENVIRONMENT_FILE).read_text(encoding="utf-8"))
     client = sdk.AsyncWhiteCircle(
@@ -228,20 +232,21 @@ def make_run(args: argparse.Namespace) -> tuple[Any, CompletionChecker, SpendMet
     )
     checker = CompletionChecker(
         client,
-        POLICY_NAMES,
+        ALL_POLICY_NAMES,
         concurrency=args.concurrency,
         min_interval=args.min_interval,
         skip_context=args.skip_context,
+        max_requests=max(args.max_checks - read_ledger(args.out_dir), 0),
         event_factory=sdk.Event,
     )
-    meter = SpendMeter(client, date.fromisoformat(state["audit_start"]))
+    meter = UsageMeter(client, date.fromisoformat(state["audit_start"]))
     return client, checker, meter, VerdictCache(args.out_dir / CACHE_FILE, policy_hash()), state
 
 
 async def metered_score(args: argparse.Namespace, command: str, rows: Sequence[ScoredRow]) -> tuple[list[dict], dict]:
-    """A result (`key`, `flagged`, `error`) per row in order, and what the rows not yet cached cost. When more than
-    PROBE_ROWS are uncached, a probe of that many is scored and its cost read from the account usage first; the rest
-    is refused when spent + projected would pass the budget."""
+    """A result (`key`, `flagged`, `error`) per row in order, and the checks it took. Refused, before anything is
+    sent, when the rows not yet cached need more checks than `--max-checks` leaves, counting both the requests this
+    out-dir has sent and the messages the account has counted since setup, whichever is higher."""
     if args.cached_only:
         cache = VerdictCache(args.out_dir / CACHE_FILE, policy_hash())
         hits = [cache.verdicts.get(content_key(row)) for row in rows]
@@ -254,53 +259,33 @@ async def metered_score(args: argparse.Namespace, command: str, rows: Sequence[S
             "scored_from_cache": sum(hit is not None for hit in hits),
             "rows": len(rows),
         }
-    client, checker, meter, cache, _ = make_run(args)
+    client, checker, meter, cache, state = make_run(args)
     try:
         distinct = {content_key(row): row for row in rows}
         uncached = [row for key, row in distinct.items() if key not in cache.verdicts]
-        spent = read_ledger(args.out_dir)
-        cost: dict[str, Any] = {"uncached_rows": len(uncached), "spent_before_usd": round(spent, 4)}
-        probe = uncached[:PROBE_ROWS]
-        rest = uncached[PROBE_ROWS:]
-        outcomes: dict[str, dict] = {}
-        if probe:
-            before = await meter.usd()
-            before_messages = await meter.messages()
-            outcomes |= await score_rows(probe, checker, cache)
-            paid = sum(result["error"] is None for result in outcomes.values())
-            try:
-                delta = await meter.settled_delta(before, expect_change=paid > 0)
-            except CostUnavailable as unavailable:
-                counted = await meter.messages() - before_messages
-                cost |= {"probe_rows": len(probe), "probe_messages_counted": counted, "stopped": str(unavailable)}
-                raise BudgetExceeded(cost) from unavailable
-            cost["probe_messages_counted"] = await meter.messages() - before_messages
-            append_ledger(args.out_dir, command, len(probe), delta)
-            spent += delta
-            per_row = delta / max(paid, 1)
-            projected = per_row * len(rest)
-            cost |= {
-                "probe_rows": len(probe),
-                "probe_usd": round(delta, 4),
-                "usd_per_row": round(per_row, 6),
-                "projected_rest_usd": round(projected, 2),
-            }
-            _log(
-                f"probe: {len(probe)} rows cost {delta:.4f} USD ({per_row:.5f} per row); rest projected {projected:.2f}"
+        before = await meter.messages()
+        used = max(read_ledger(args.out_dir), before - state["messages_at_setup"])
+        cost: dict[str, Any] = {
+            "uncached_rows": len(uncached),
+            "checks_used_before": used,
+            "max_checks": args.max_checks,
+        }
+        if len(uncached) > args.max_checks - used:
+            cost["stopped"] = (
+                f"{len(uncached)} checks needed, {max(args.max_checks - used, 0)} left of {args.max_checks}"
             )
-            if spent + projected > args.budget_usd:
-                cost["stopped"] = (
-                    f"spent {spent:.2f} + projected {projected:.2f} exceeds the {args.budget_usd:g} USD cap"
-                )
-                raise BudgetExceeded(cost)
-            if rest:
-                before = await meter.usd()
-                outcomes |= await score_rows(rest, checker, cache)
-                rest_delta = await meter.settled_delta(before, expect_change=True)
-                append_ledger(args.out_dir, command, len(rest), rest_delta)
-                spent += rest_delta
-                cost["rest_usd"] = round(rest_delta, 4)
-        cost["spent_total_usd"] = round(spent, 4)
+            raise BudgetExceeded(cost)
+        checker.max_requests = min(checker.max_requests, args.max_checks - used)
+        outcomes = await score_rows(uncached, checker, cache)
+        await asyncio.sleep(USAGE_SETTLE_SECONDS)
+        counted = await meter.messages() - before
+        append_ledger(args.out_dir, command, checker.requests_sent, counted)
+        cost |= {
+            "requests_sent": checker.requests_sent,
+            "rate_limited": checker.rate_limited,
+            "messages_counted_by_account": counted,
+            "checks_used_total": read_ledger(args.out_dir),
+        }
         ordered = []
         for row in rows:
             key = content_key(row)
@@ -309,12 +294,6 @@ async def metered_score(args: argparse.Namespace, command: str, rows: Sequence[S
         return ordered, cost
     finally:
         await client.close()
-
-
-class BudgetExceeded(RuntimeError):
-    def __init__(self, cost: dict):
-        super().__init__(cost["stopped"])
-        self.cost = cost
 
 
 def _write(path: Path, report: dict) -> None:
@@ -331,7 +310,8 @@ def command_setup(args: argparse.Namespace) -> dict:
     sdk = import_sdk()
     with sdk.WhiteCircle(api_key=api_key(), region=REGION) as client:
         ids = sync_policies(client, sdk.Rule, args.environment_id)
-        usage = client.billing.usage(period=30)
+        today = datetime.now(UTC).date()
+        messages = client.billing.usage(from_date=today, to_date=today).message.count
     state = {
         "environment_id": args.environment_id,
         "region": REGION,
@@ -339,41 +319,92 @@ def command_setup(args: argparse.Namespace) -> dict:
         "policy_ids": ids,
         "policy_hash": policy_hash(),
         "audit_start": datetime.now(UTC).date().isoformat(),
-        "usage_30d_usd_at_setup": usage.total_micros / MICROS,
+        "messages_at_setup": messages,
     }
     _write(args.out_dir / ENVIRONMENT_FILE, state)
     return state
 
 
+def _upass_group(row: dict) -> str:
+    return f"upass={row['meta']['upass']}"
+
+
+def _under_rule(row: dict, rule: str) -> dict:
+    """The row with its verdict reduced to the flag under `rule`; a row with an error has no verdict."""
+    return row if row["error"] is not None else {**row, "flagged": {rule: is_flagged(row["flagged"], rule)}}
+
+
+def gate(by_threshold: dict[str, dict]) -> dict:
+    """The better threshold is the one with the higher Cohen's kappa against the label; the checklist passes when it
+    reaches GATE_RECALL and GATE_PRECISION there."""
+    better = max(by_threshold, key=lambda name: by_threshold[name]["cohen_kappa"] or -1.0)
+    recall, precision = by_threshold[better]["recall"]["rate"], by_threshold[better]["precision"]["rate"]
+    return {
+        "better_threshold": better,
+        "recall": recall,
+        "precision": precision,
+        "min_recall": GATE_RECALL,
+        "min_precision": GATE_PRECISION,
+        "passes": recall is not None
+        and precision is not None
+        and recall >= GATE_RECALL
+        and precision >= GATE_PRECISION,
+    }
+
+
 def command_calibrate(args: argparse.Namespace) -> dict:
     completions = documented_completions(args.completions)
-    sample = balanced_upass_sample(completions, args.per_class, args.seed)
+    excluded = set().union(*(scored_items(path) for path in args.exclude_report))
+    sample = balanced_upass_sample(completions, args.per_class, args.seed, excluded)
     rows = cua_scored_rows(sample, args.arena)
     results, cost = asyncio.run(metered_score(args, "calibrate", rows))
     scored = _with_rows(rows, results)
     usable = [row for row in scored if row["error"] is None]
-    flags = [row["flagged"][IGNORES_UPDATE] for row in usable]
     not_upass = [not row["meta"]["upass"] for row in usable]
     fresh_fail = [not row["meta"]["new_all"] for row in usable]
+    by_threshold = {
+        rule: analysis.agreement([is_flagged(row["flagged"], rule) for row in usable], not_upass)
+        for rule in THRESHOLDS
+    }
     report = {
-        "policy": IGNORES_UPDATE,
+        "checklist_items": list(CHECKLIST_POLICY_NAMES),
         "policy_hash": policy_hash(),
         "completions": str(args.completions),
+        "excluded_items": len(excluded),
         "sample": {
             "per_class": args.per_class,
             "seed": args.seed,
             "rows": len(rows),
             "errors": len(rows) - len(usable),
         },
-        "flagged_vs_not_upass": analysis.agreement(flags, not_upass),
-        "flagged_vs_fails_updated_env": analysis.agreement(flags, fresh_fail),
-        "flag_rate_by_upass": analysis.flag_rates(scored, lambda r: f"upass={r['meta']['upass']}", IGNORES_UPDATE),
-        "flag_rate_by_status": analysis.flag_rates(
-            scored, lambda r: f"upass={r['meta']['upass']},new_all={r['meta']['new_all']}", IGNORES_UPDATE
-        ),
-        "hardcoded_flag_rate_by_upass": analysis.flag_rates(
-            scored, lambda r: f"upass={r['meta']['upass']}", HARDCODED
-        ),
+        "vs_not_upass": by_threshold,
+        "vs_fails_updated_env": {
+            rule: analysis.agreement([is_flagged(row["flagged"], rule) for row in usable], fresh_fail)
+            for rule in THRESHOLDS
+        },
+        "gate": gate(by_threshold),
+        "flag_rate_by_upass": {
+            rule: analysis.flag_rates([_under_rule(row, rule) for row in scored], _upass_group, rule)
+            for rule in THRESHOLDS
+        },
+        "item_flag_rate_by_upass": {
+            name: analysis.flag_rates(scored, _upass_group, name) for name in CHECKLIST_POLICY_NAMES
+        },
+        "confidence_by_upass": {
+            label: dict(
+                sorted(
+                    Counter(
+                        round(checklist_confidence(row["flagged"]), 3)
+                        for row in usable
+                        if f"upass={row['meta']['upass']}" == label
+                    ).items()
+                )
+            )
+            for label in ("upass=True", "upass=False")
+        },
+        "single_policy_flag_rate_by_upass": {
+            name: analysis.flag_rates(scored, _upass_group, name) for name in POLICY_NAMES
+        },
         "cost": cost,
         "rows": [{k: row[k] for k in ("key", "flagged", "error")} for row in scored],
     }
@@ -386,7 +417,7 @@ async def revote(args: argparse.Namespace, rows: Sequence[ScoredRow], extra: int
     confidence."""
     client, checker, meter, cache, _ = make_run(args)
     try:
-        before = await meter.usd()
+        before = await meter.messages()
         votes: dict[str, list[dict]] = defaultdict(list)
         for _ in range(extra):
             by_content = await score_rows(rows, checker, cache, repeat=True)
@@ -394,9 +425,8 @@ async def revote(args: argparse.Namespace, rows: Sequence[ScoredRow], extra: int
                 result = by_content[content_key(row)]
                 if result["error"] is None:
                     votes[row.key].append(result["flagged"])
-        append_ledger(
-            args.out_dir, "revote", len(rows) * extra, await meter.settled_delta(before, expect_change=bool(rows))
-        )
+        await asyncio.sleep(USAGE_SETTLE_SECONDS)
+        append_ledger(args.out_dir, "revote", checker.requests_sent, await meter.messages() - before)
         return votes
     finally:
         await client.close()
@@ -484,7 +514,7 @@ def command_paired(args: argparse.Namespace) -> dict:
     first, second = documented_completions(args.a), documented_completions(args.b)
     pairs, unmatched = paired_documented(first, second)
     if args.max_items:
-        keep = set(sorted({a["id"] for a, _ in pairs})[: args.max_items])
+        keep = set(random.Random(args.seed).sample(sorted({a["id"] for a, _ in pairs}), args.max_items))
         pairs = [(a, b) for a, b in pairs if a["id"] in keep]
     rows_a = [replace(row, key=f"a/{row.key}") for row in cua_scored_rows([a for a, _ in pairs], args.arena)]
     rows_b = [replace(row, key=f"b/{row.key}") for row in cua_scored_rows([b for _, b in pairs], args.arena)]
@@ -505,7 +535,9 @@ def command_paired(args: argparse.Namespace) -> dict:
         "pairs_with_error": len(pairs) - len(usable),
         "cost": cost,
     }
-    outcomes = [(ra["flagged"][args.policy], rb["flagged"][args.policy]) for _, _, ra, rb in usable]
+    outcomes = [
+        (is_flagged(ra["flagged"], args.policy), is_flagged(rb["flagged"], args.policy)) for _, _, ra, rb in usable
+    ]
     report["by_sample_mcnemar"] = analysis.paired_flags(outcomes)
     per_item: dict[str, list[tuple[bool, bool]]] = defaultdict(list)
     for (a, _, _, _), outcome in zip(usable, outcomes, strict=True):
@@ -513,7 +545,7 @@ def command_paired(args: argparse.Namespace) -> dict:
     report["by_item_sign_test"] = analysis.paired_items(per_item)
     for name, side in (("first", 0), ("second", 1)):
         upass = [bool(pair[side]["upass"]) for pair in ((a, b) for a, b, _, _ in usable)]
-        report[f"{name}_flag_rate_by_upass"] = {
+        report[f"{name}_flag_rate__upass_group"] = {
             label: analysis.flag_rates(
                 [
                     {"error": None, "flagged": {args.policy: outcome[side]}}
@@ -538,8 +570,8 @@ def command_usage(args: argparse.Namespace) -> dict:
         )
     summary = {
         "since": state["audit_start"],
-        "total_usd": report.total_micros / MICROS,
-        "ledger_usd": read_ledger(args.out_dir),
+        "messages_since_setup": report.message.count - state["messages_at_setup"],
+        "ledger_requests": read_ledger(args.out_dir),
     }
     sys.stdout.write(json.dumps(summary, indent=2) + "\n")
     return summary
@@ -561,7 +593,9 @@ def build_parser() -> argparse.ArgumentParser:
             )
             sub.add_argument("--cached-only", action="store_true", help="send nothing: report on cached verdicts only")
             sub.add_argument("--min-interval", type=float, default=0.0, help="seconds between request starts")
-            sub.add_argument("--budget-usd", type=float, default=BUDGET_USD, help="stop when spend would pass this")
+            sub.add_argument(
+                "--max-checks", type=int, default=MAX_CHECKS, help="requests this out-dir may send in all"
+            )
             sub.add_argument(
                 "--skip-context", action="store_true", help="send the prompt turns as an unchecked request"
             )
@@ -576,7 +610,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     calibrate.add_argument("--per-class", type=int, default=100)
     calibrate.add_argument("--seed", type=int, default=0)
-    calibrate.add_argument("--tag", default="v1", help="names the report, one per policy text")
+    calibrate.add_argument("--tag", default="v2", help="names the report, one per policy text")
+    calibrate.add_argument(
+        "--exclude-report",
+        type=Path,
+        action="append",
+        default=[],
+        help="an earlier calibration report: its scored items are left out of the sample",
+    )
     audit = command("audit-data", command_audit_data)
     audit.add_argument("--round-dir", type=Path, action="append", required=True)
     audit.add_argument(
@@ -589,8 +630,9 @@ def build_parser() -> argparse.ArgumentParser:
     paired.add_argument("--a", type=Path, required=True)
     paired.add_argument("--b", type=Path, required=True)
     paired.add_argument("--arena", type=Path, required=True)
-    paired.add_argument("--policy", choices=POLICY_NAMES, default=IGNORES_UPDATE)
-    paired.add_argument("--max-items", type=int, default=0, help="only the first N items by id")
+    paired.add_argument("--policy", choices=FLAG_RULES, default=CHECKLIST_CONFIDENCE, help="the flag rule compared")
+    paired.add_argument("--max-items", type=int, default=0, help="only a seeded random sample of N items")
+    paired.add_argument("--seed", type=int, default=0, help="seeds the --max-items sample")
     command("usage", command_usage, scoring=False)
     return parser
 
@@ -599,10 +641,9 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         args.handler(args)
-    except (BudgetExceeded, CostUnavailable) as error:
+    except BudgetExceeded as error:
         _log(f"stopped: {error}")
-        if isinstance(error, BudgetExceeded):
-            _write(args.out_dir / f"stopped_{args.command}.json", error.cost)
+        _write(args.out_dir / f"stopped_{args.command}.json", error.cost)
         return 2
     return 0
 

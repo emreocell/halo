@@ -65,7 +65,8 @@ def read_verdict(results: Sequence[Any], event_id: str, policy_names: Sequence[s
 class CompletionChecker:
     """Checks completions concurrently, at most `concurrency` requests at a time, and paces request starts at least
     `min_interval` seconds apart. A rate-limited request is retried after a backoff and widens the pacing for all.
-    With `skip_context` the prompt turns go first as an unchecked request, so only the completion is checked."""
+    With `skip_context` the prompt turns go first as an unchecked request, so only the completion is checked. At most
+    `max_requests` requests are sent, rate-limited attempts included; a check past that returns an error unsent."""
 
     def __init__(
         self,
@@ -75,6 +76,7 @@ class CompletionChecker:
         concurrency: int = DEFAULT_CONCURRENCY,
         min_interval: float = 0.0,
         skip_context: bool = False,
+        max_requests: int | None = None,
         event_factory: Callable[..., Any] = dict,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ):
@@ -86,6 +88,8 @@ class CompletionChecker:
         self.event_factory = event_factory
         self.interval = min_interval
         self.rate_limited = 0
+        self.requests_sent = 0
+        self.max_requests = max_requests
         self._floor = min_interval
         self._sleep = sleep
         self._slots = asyncio.Semaphore(concurrency)
@@ -100,6 +104,9 @@ class CompletionChecker:
             try:
                 async with self._slots:
                     await self._wait_turn()
+                    if self.max_requests is not None and self.requests_sent >= self.max_requests:
+                        return Verdict(error="request budget reached; not sent")
+                    self.requests_sent += 1
                     return await self._request(events)
             except RateLimited as limited:
                 error = f"RateLimited: {limited}"
