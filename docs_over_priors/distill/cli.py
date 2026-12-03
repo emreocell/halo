@@ -210,8 +210,20 @@ def run_rationale_annotate(args: argparse.Namespace) -> None:
         raise SystemExit(f"{TEACHERS[rationale.ANNOTATOR].key_env} is not set; start through the key runner")
     rows = read_jsonl(args.dataset)
     numbers = rationale.task_row_numbers(rows, read_jsonl(args.replay))
+    known = {}
+    if args.reuse_dataset or args.reuse_annotations:
+        if not (args.reuse_dataset and args.reuse_annotations):
+            raise SystemExit("--reuse-dataset and --reuse-annotations go together")
+        prior = {int(n): c for n, c in json.loads(args.reuse_annotations.read_text("utf-8")).items()}
+        known = rationale.reuse_comments(rows, numbers, read_jsonl(args.reuse_dataset), prior)
     comments, summary = rationale.annotate(
-        rows, numbers, args.out_dir / "rationale.journal.jsonl", budget=args.budget, key=key, workers=args.workers
+        rows,
+        numbers,
+        args.out_dir / "rationale.journal.jsonl",
+        budget=args.budget,
+        key=key,
+        workers=args.workers,
+        known=known,
     )
     write_json(args.out_dir / ANNOTATIONS, {str(number): comment for number, comment in sorted(comments.items())})
     write_json(args.out_dir / "annotate_report.json", {"rows": len(rows), **summary})
@@ -379,6 +391,10 @@ def build_parser() -> argparse.ArgumentParser:
     annotate.add_argument("--out-dir", type=Path, required=True)
     annotate.add_argument("--budget", type=float, required=True, help="USD cap, journal included")
     annotate.add_argument("--workers", type=int, default=WORKERS)
+    annotate.add_argument(
+        "--reuse-dataset", type=Path, help="an earlier run's dataset; its identical rows keep comments"
+    )
+    annotate.add_argument("--reuse-annotations", type=Path, help="that run's annotations.json")
     annotate.set_defaults(handler=run_rationale_annotate)
 
     stage = commands.add_parser("rationale-stage", help="insert the comments and write the Modal scoring input")

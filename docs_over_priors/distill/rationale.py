@@ -37,6 +37,18 @@ def task_row_numbers(rows: list[dict], replay_rows: list[dict]) -> list[int]:
     return [number for number, row in enumerate(rows) if row_key(row["prompt"]) not in replay]
 
 
+def reuse_comments(
+    rows: list[dict], numbers: list[int], prior_rows: list[dict], prior_comments: dict[int, str]
+) -> dict[int, str]:
+    """Comments of an earlier run for the `numbers` rows whose messages and answer equal a commented prior row."""
+    prior = {row_key(prior_rows[number]["prompt"]): comment for number, comment in prior_comments.items()}
+    return {
+        number: prior[row_key(rows[number]["prompt"])]
+        for number in numbers
+        if row_key(rows[number]["prompt"]) in prior
+    }
+
+
 def annotation_prompt(row: dict) -> list[dict]:
     """The annotator's messages: the task's own system and user text and the verified answer."""
     *task, answer = row["prompt"]
@@ -72,20 +84,25 @@ def annotate(
     budget: float,
     key: str,
     workers: int,
+    known: dict[int, str] | None = None,
     send: Callable | None = None,
     pause: Callable[[float], None] | None = None,
 ) -> tuple[dict[int, str], dict]:
     """Comments by row number and a summary; a row whose reply is not a valid comment is asked once more.
 
-    Rows still without a valid comment are absent from the result, and the caller keeps them unannotated.
+    Rows in `known` keep their comment and are never sent. Rows still without a valid comment are absent from the
+    result, and the caller keeps them unannotated.
     """
     transport = {name: value for name, value in (("send", send), ("pause", pause)) if value is not None}
     prompts = {number: {"id": f"row-{number}", "prompt": annotation_prompt(rows[number])} for number in numbers}
-    comments: dict[int, str] = {}
-    pending = list(numbers)
+    comments = {number: known[number] for number in numbers if number in (known or {})}
+    reused = len(comments)
+    pending = [number for number in numbers if number not in comments]
     first_try = 0
     budget_stop = False
     for attempt in (0, 1):
+        if not pending:
+            break
         summary = query_teacher(
             TEACHERS[ANNOTATOR],
             [prompts[number] for number in pending],
@@ -107,12 +124,13 @@ def annotate(
                 comments[number] = comment
         pending = [number for number in pending if number not in comments]
         if attempt == 0:
-            first_try = len(comments)
+            first_try = len(comments) - reused
         if not pending or budget_stop:
             break
-    cost = sum(row["cost"] for row in latest_requests(journal).values())
+    cost = sum(row["cost"] for row in latest_requests(journal).values()) if journal.exists() else 0
     return comments, {
         "task_rows": len(numbers),
+        "reused": reused,
         "annotated_first_try": first_try,
         "annotated": len(comments),
         "failed_kept_without_comment": len(numbers) - len(comments),
