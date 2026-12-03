@@ -90,7 +90,11 @@ class Workspace:
         file = self.path("experiment.json")
         if file.is_file():
             saved = json.loads(file.read_text(encoding="utf-8"))["manifest"]
-            changed = sorted(key for key in manifest if saved.get(key, MANIFEST_DEFAULTS.get(key)) != manifest[key])
+            changed = sorted(
+                key
+                for key in {*manifest, *saved}
+                if saved.get(key, MANIFEST_DEFAULTS.get(key)) != manifest.get(key, MANIFEST_DEFAULTS.get(key))
+            )
             if changed:
                 raise ExperimentError(
                     f"{self.directory.name} was started with different {', '.join(changed)}; "
