@@ -142,23 +142,28 @@ def test_sample_preflights_merged_model_before_upload_or_compute(tmp_path: Path,
     api.run_job.assert_not_called()
 
 
-def test_sample_downloads_the_pinned_model_before_starting_an_isolated_child(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize("kind", ["model", "adapter"])
+def test_sample_downloads_the_pinned_checkpoint_before_starting_an_isolated_child(tmp_path: Path, monkeypatch, kind):
     repo, prefix, revision = "owner/data", "runs/sample-123456789abc", "revision"
-    model = "runs/merge-123456789abc/outputs/model"
-    model_path = tmp_path / "input" / model
+    checkpoint = f"runs/previous-123456789abc/outputs/{kind}"
+    checkpoint_path = tmp_path / "input" / checkpoint
+    checkpoint_path.mkdir(parents=True)
+    if kind == "adapter":
+        for name in worker.ADAPTER_FILES:
+            (checkpoint_path / name).touch()
     prompts, output = tmp_path / "prompts.jsonl", tmp_path / "outputs"
     fetch_input = Mock(return_value=prompts)
-    fetch_directory = Mock(return_value=model_path)
+    fetch_directory = Mock(return_value=checkpoint_path)
     run = Mock()
     monkeypatch.setenv("HF_TOKEN", "test-fixture")
     monkeypatch.setattr(worker, "fetch_input", fetch_input)
     monkeypatch.setattr(worker, "fetch_directory", fetch_directory)
     monkeypatch.setattr(worker.subprocess, "run", run)
 
-    worker.sample(tmp_path, output, {"model": model, "arguments": ["--num-samples", "4"]}, repo, prefix, revision)
+    worker.sample(tmp_path, output, {kind: checkpoint, "arguments": ["--num-samples", "4"]}, repo, prefix, revision)
 
     fetch_input.assert_called_once_with(repo, prefix, revision, "input.jsonl")
-    fetch_directory.assert_called_once_with(repo, revision, model, tmp_path / "input")
+    fetch_directory.assert_called_once_with(repo, revision, checkpoint, tmp_path / "input")
     assert run.call_args.args[0] == [
         sys.executable,
         "-m",
@@ -167,8 +172,8 @@ def test_sample_downloads_the_pinned_model_before_starting_an_isolated_child(tmp
         str(output / "completions.jsonl"),
         "--num-samples",
         "4",
-        "--model",
-        str(model_path),
+        f"--{kind}",
+        str(checkpoint_path),
     ]
     assert "HF_TOKEN" not in run.call_args.kwargs["env"]
     assert run.call_args.kwargs["check"] is True
@@ -420,21 +425,20 @@ def test_eval_refuses_an_incomplete_adapter_before_running_the_evaluator(tmp_pat
         )
 
 
-def test_submit_requires_the_adapter_config_in_the_workspace(tmp_path: Path):
+@pytest.mark.parametrize("stage", ["eval", "sample"])
+def test_submit_requires_the_adapter_config_in_the_workspace(tmp_path: Path, stage):
     api = create_autospec(hub.HfApi, instance=True)
     api.list_jobs_hardware.return_value = [SimpleNamespace(name="l40sx1", unit_label="minute", unit_cost_usd=0.01)]
     api.repo_info.return_value = SimpleNamespace(private=True)
     api.file_exists.return_value = False
-    args = launcher.build_parser().parse_args(
-        [
-            "eval",
-            "--out",
-            str(tmp_path / "eval.json"),
-            "--adapter",
-            f"hf://datasets/owner/halo-dop-work/{ADAPTER_PATH}",
-        ]
-    )
+    arguments = [stage, "--adapter", f"hf://datasets/owner/halo-dop-work/{ADAPTER_PATH}"]
+    if stage == "sample":
+        source = tmp_path / "prompts.jsonl"
+        source.touch()
+        arguments += ["--input-path", str(source)]
+    args = launcher.build_parser().parse_args(arguments)
     request = launcher.build_request(args, "owner", "a1b2c3d4e5f6")
     with pytest.raises(ValueError, match=f"Missing workspace artifact: {ADAPTER_PATH}/adapter_config.json"):
         launcher.submit(api, request)
     api.create_commit.assert_not_called()
+    api.run_job.assert_not_called()

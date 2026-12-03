@@ -106,6 +106,7 @@ def build_parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--completions-out", type=Path)
     sample = subparsers.add_parser("sample", help="Sample BF16 Ministral completions with vLLM")
     sample.add_argument("--model", default="base", help="base or model URI printed by merge")
+    sample.add_argument("--adapter", help="Adapter URI printed by train (requires --model base)")
     sample.add_argument("--input-path", "--dataset-path", type=Path)
     sample.add_argument("--num-prompts", type=nonnegative, default=0)
     sample.add_argument("--num-samples", type=positive, default=4)
@@ -203,6 +204,8 @@ def build_request(args: argparse.Namespace, account: str, run_id: str) -> Reques
         if args.completions_out is not None:
             downloads["completions.jsonl"] = args.completions_out
     elif stage == "sample":
+        if args.adapter and args.model != "base":
+            raise ValueError("--adapter requires --model base")
         model = None if args.model == "base" else validate_artifact(args.model, repo_id, "model")
         if args.temperature == 0 and args.num_samples != 1:
             raise ValueError("Greedy vLLM sampling requires --num-samples 1")
@@ -212,6 +215,7 @@ def build_request(args: argparse.Namespace, account: str, run_id: str) -> Reques
             raise ValueError(f"Merged Ministral models require --max-model-len at most {MERGED_MODEL_CONTEXT}")
         options = {
             "model": model,
+            "adapter": validate_artifact(args.adapter, repo_id, "adapter") if args.adapter else None,
             "arguments": [
                 "--num-prompts",
                 str(args.num_prompts),
