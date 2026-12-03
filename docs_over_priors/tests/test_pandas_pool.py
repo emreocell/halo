@@ -24,6 +24,7 @@ from docs_over_priors.catalog.in_place import (
     is_method,
 )
 from docs_over_priors.catalog.mutation import original_view
+from docs_over_priors.catalog.shim import ShimEntry, render_in_place_shim
 from docs_over_priors.data_pipeline.jsonl import read_jsonl
 from docs_over_priors.data_pipeline.leakage import LeakageError, check_train_items
 from docs_over_priors.harness import wire
@@ -32,6 +33,7 @@ from docs_over_priors.harness.numpy_surface import CONTAINER_MARKER
 from docs_over_priors.harness.pandas_surface import ALLOWED_NAMES
 from docs_over_priors.harness.sandbox import RAN, SandboxLimits, run_in_sandbox
 from docs_over_priors.harness.scoring import score_code
+from docs_over_priors.harness.screening import ALLOWED_IMPORTS, find_violations
 from docs_over_priors.pool import NUMPY_POOL, PANDAS_BY_NAME, PANDAS_LIBRARY, PANDAS_POOL, POOL, pool_of
 
 pd = pytest.importorskip("pandas")
@@ -406,6 +408,112 @@ def test_pandas_internals_keep_the_released_methods_while_the_candidate_sees_the
             False,
         ],
     ), updated
+
+
+# The object an updated method runs on and the arguments of the call, as the update reads them; each call tells the
+# update from the released method.
+BYPASS_CALLS = {
+    "shift": ("pd.Series([1.0, 2.0, 3.0, 4.0])", ""),
+    "rank": ("pd.Series([3, 1, 2])", ""),
+    "mask": ("pd.Series([1, 2, 3])", "obj > 1, obj < 3"),
+    "replace": ("pd.Series([1, 2, 3])", "1, 2"),
+    "fillna": ("pd.DataFrame({'a': [None, None, 1.0]})", "0"),
+    "value_counts": ("pd.Series(['x', 'y', 'x', None])", ""),
+    "cummax": ("pd.Series([1.0, None, 3.0, 2.0])", ""),
+}
+BYPASS_UPDATES = [
+    *(("rename", name) for name in BYPASS_CALLS),
+    ("arg_order", "mask"),
+    ("arg_order", "replace"),
+    *(("default_flip", name) for name in ("shift", "rank", "fillna", "value_counts", "cummax")),
+]
+SUITE_IMPORTS = ("numpy", "pandas")
+PANDAS_IMPORTS = ALLOWED_IMPORTS | set(SUITE_IMPORTS)
+BYPASS_LIMITS = SandboxLimits(timeout_seconds=60.0)
+
+
+def bypass_routes(name: str, args: str) -> list[str]:
+    """Calls that reach the released `name` without reading it off `obj`: a sibling class sharing the base
+    implementation, a `super` object over the instance or the class, the base class from `mro()` defining it, and a
+    `super` object over the instance handed to an unbound method as its receiver."""
+    receiver = PANDAS_IN_PLACE_TARGETS[name].receiver
+    sibling = "DataFrame" if receiver == "Series" else "Series"
+    base = next(index for index, kind in enumerate(getattr(pd, receiver).mro()) if index and name in vars(kind))
+    rest = f", {args}" if args else ""
+    routes = [
+        f"pd.{sibling}.{name}(obj{rest})",
+        f"super(pd.{receiver}, obj).{name}({args})",
+        f"super(pd.{receiver}, pd.{receiver}).{name}(obj{rest})",
+        f"pd.{receiver}.mro()[{base}].{name}(obj{rest})",
+        f"pd.{sibling}.{name}(super(pd.{receiver}, obj){rest})",
+        f"pd.{receiver}.mro()[{base}].{name}(super(pd.{receiver}, obj){rest})",
+    ]
+    if not args:
+        routes += [f"pd.{sibling}.{name}(self=obj)", f"pd.{sibling}.{name}(self=super(pd.{receiver}, obj))"]
+    if name == "value_counts":
+        routes.append(f"pd.Index.value_counts(obj{rest})")
+    return routes
+
+
+def routes_code(built: str, calls: list[str]) -> str:
+    """A `solve(index)` returning the value of `calls[index]` on the object `built`."""
+    return (
+        "import pandas as pd\n\n\ndef solve(index):\n"
+        f"    obj = {built}\n"
+        f"    calls = [{', '.join(f'lambda: {call}' for call in calls)}]\n"
+        "    return calls[index]()\n"
+    )
+
+
+@pytest.mark.parametrize(("family", "name"), BYPASS_UPDATES, ids=lambda value: value)
+def test_a_released_method_reached_through_another_class_runs_the_update(family, name):
+    function = PANDAS_BY_NAME[name]
+    mutation = FAMILIES[family].mutate(function, random.Random(0))
+    shim = render_in_place_shim([ShimEntry(function, mutation.view, mutation.shim_body)])
+    built, args = BYPASS_CALLS[name]
+    routes = bypass_routes(name, args)
+    code = routes_code(built, [f"obj.{mutation.view.name}({args})", *routes])
+    assert not find_violations(code, PANDAS_IMPORTS), find_violations(code, PANDAS_IMPORTS)
+    indices = [[index] for index in range(len(routes) + 1)]
+    result = run_in_sandbox(code, shim, indices, BYPASS_LIMITS, imports=SUITE_IMPORTS)
+    assert result.status == RAN, result
+    updated, *routed = result.outcomes
+    assert updated.ok, updated
+    if mutation.view.name != name:
+        hidden = f"AttributeError: {PANDAS_IN_PLACE_TARGETS[name].receiver!r} object has no attribute {name!r}"
+        leaks = [(route, outcome) for route, outcome in zip(routes, routed, strict=True) if outcome.error != hidden]
+    else:
+        released = plain(eval(f"obj.{name}({args})", {"obj": eval(built, {"pd": pd}), "pd": pd}))  # noqa: S307
+        assert not matches(updated.value, released), (updated, released)
+        leaks = [
+            (route, outcome)
+            for route, outcome in zip(routes, routed, strict=True)
+            if not (outcome.ok and matches(outcome.value, updated.value))
+        ]
+    assert leaks == [], (updated, leaks)
+
+
+def test_a_routed_method_stays_released_for_an_object_its_update_does_not_cover():
+    entries = []
+    for name in ("rank", "fillna"):
+        function = PANDAS_BY_NAME[name]
+        entries.append(ShimEntry(function, FAMILIES["default_flip"].mutate(function, random.Random(0)).view))
+    calls = [
+        "pd.Series.mro()[3].rank(obj)",
+        "super(pd.DataFrame, obj).rank()",
+        "pd.Series.fillna(obj['a'], 0)",
+        "super(pd.Series, obj['a']).fillna(0)",
+        "pd.Series.mro()[3].fillna(obj, 0)",
+    ]
+    code = routes_code("pd.DataFrame({'a': [None, None, 1.0, 3.0]})", calls)
+    indices = [[index] for index in range(len(calls))]
+    result = run_in_sandbox(code, render_in_place_shim(entries), indices, BYPASS_LIMITS, imports=SUITE_IMPORTS)
+    assert result.status == RAN, result
+    ranks = {"columns": ["a"], "index": [0, 1, 2, 3], "data": [[math.nan, math.nan, 1.0, 2.0]]}
+    filled = {"index": [0, 1, 2, 3], "values": [0.0, 0.0, 1.0, 3.0]}
+    updated = {"columns": ["a"], "index": [0, 1, 2, 3], "data": [[0.0, math.nan, 1.0, 3.0]]}
+    for call, outcome, expected in zip(calls, result.outcomes, [ranks, ranks, filled, filled, updated], strict=True):
+        assert outcome.ok and matches(outcome.value, expected), (call, outcome, expected)
 
 
 def test_the_build_command_writes_pandas_rows_and_reports_per_function(tmp_path, capsys):

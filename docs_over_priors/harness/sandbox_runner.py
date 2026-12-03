@@ -195,6 +195,11 @@ class MethodPatches:
     `mask`) keep its released behaviour. Candidate code reads every patched name through `lookup`: `compile_candidate`
     rewrites each `x.name` it holds, `hasattr` asks the same, and the dispatching methods refuse the names (see
     `pandas_surface.harden`), since pandas would look them up on the released class.
+
+    pandas defines most patched methods on a base class siblings share (`Series.shift` is `NDFrame.shift`, which
+    `DataFrame` inherits too), so a released implementation is also reachable off a sibling class, a base class from
+    `mro()` or a `super` object. Whatever such a read returns is routed by the object the method runs on: an
+    instance of a patched class gets the update, anything else the released method.
     """
 
     def __init__(self, class_patches):
@@ -212,15 +217,61 @@ class MethodPatches:
 
     def lookup(self, obj, name):
         """`obj.name` as candidate code sees it: a patched method bound to an instance of its class or plain on the
-        class, AttributeError for a hidden one, and the usual attribute for anything else."""
-        is_class = isinstance(obj, type)
-        for owner, method in self.owners.get(name, ()):
-            if issubclass(obj, owner) if is_class else isinstance(obj, owner):
+        class, AttributeError for a hidden one, and the usual attribute for anything else.
+
+        Any other method read under a patched name, off something other than a patched class or an instance of one,
+        is routed (see the class docstring): bound to an instance of a patched class (`super(Series, s).shift`) it is
+        the update, and unbound (`DataFrame.rank`, a base from `mro()`) it decides on the object it is called with.
+        """
+        if name not in self.names:
+            return getattr(obj, name)
+        if isinstance(obj, type):
+            for owner, method in self.owners[name]:
+                if issubclass(obj, owner):
+                    if method is None:
+                        raise AttributeError(f"{obj.__name__!r} object has no attribute {name!r}")
+                    return method
+        else:
+            updated = self._bound_update(obj, name)
+            if updated is not None:
+                return updated
+        value = getattr(obj, name)
+        if isinstance(value, type) or not callable(value):
+            return value
+        if isinstance(value, types.MethodType | types.BuiltinMethodType):
+            return self._bound_update(value.__self__, name) or value
+        return self._routed(value, name)
+
+    def _bound_update(self, target, name):
+        """The update of `name` bound to `target` when `target` is an instance of a class that patches it, None when
+        it is not; AttributeError when that class hides the name.
+
+        A `super` object stands for the object it is bound to: it fails `isinstance` yet hands a released method
+        every class attribute of that object, so it would otherwise run the released method on it.
+        """
+        while isinstance(target, super):
+            target = target.__self__
+        for owner, method in self.owners[name]:
+            if isinstance(target, owner):
                 if method is None:
-                    kind = obj if is_class else type(obj)
-                    raise AttributeError(f"{kind.__name__!r} object has no attribute {name!r}")
-                return method if is_class else types.MethodType(method, obj)
-        return getattr(obj, name)
+                    raise AttributeError(f"{type(target).__name__!r} object has no attribute {name!r}")
+                return types.MethodType(method, target)
+        return None
+
+    def _routed(self, released, name):
+        """`released`, an unbound callable read under the patched `name`, made to run the update when the object it
+        is called with (first positional argument, or `self=`) is an instance of a patched class."""
+
+        def routed(*args, **kwargs):
+            updated = self._bound_update(args[0] if args else kwargs.get("self"), name)
+            if updated is None:
+                return released(*args, **kwargs)
+            if args:
+                return updated(*args[1:], **kwargs)
+            return updated(**{key: value for key, value in kwargs.items() if key != "self"})
+
+        routed.__name__ = routed.__qualname__ = name
+        return routed
 
     def has(self, obj, name):
         """`hasattr` over `lookup`."""
