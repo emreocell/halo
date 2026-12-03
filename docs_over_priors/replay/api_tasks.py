@@ -185,8 +185,7 @@ def run_generate(args: argparse.Namespace) -> None:
             reply = _request(args.model, key, topic, difficulty)
         except RuntimeError as error:
             # One lost request must not discard the replies already paid for.
-            sys.stderr.write(f"skipped job {index}: {error}
-")
+            sys.stderr.write(f"skipped job {index}: {error}\n")
             return None
         usage = reply.get("usage", {})
         spent += cost_usd(usage)
