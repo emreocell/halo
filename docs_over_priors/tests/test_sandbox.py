@@ -520,3 +520,104 @@ def test_syntax_error_is_reported():
 
 def test_missing_solve_is_reported():
     assert score_code("import lib_api\n", SHIM, BLOCKED).status == "no_solve"
+
+
+def test_datetime_strptime_works_in_the_sandbox():
+    code = (
+        "import datetime\n\n\n"
+        "def solve(text):\n    return datetime.datetime.strptime(text, '%Y-%m-%d').date().isoformat()\n"
+    )
+    tests = suite_to_data(Suite((Case(("2024-01-02",), "2024-01-02"), Case(("1999-12-31",), "1999-12-31"))))
+    assert score_code(code, SHIM, tests, FAST).passed
+
+
+def test_datetime_strftime_and_timetuple_work_in_the_sandbox():
+    code = (
+        "import datetime\n\n\n"
+        "def solve():\n    day = datetime.date(2024, 1, 2)\n"
+        "    return [day.strftime('%A %j'), day.timetuple().tm_yday, datetime.date.today().year > 2000]\n"
+    )
+    result = run_in_sandbox(code, SHIM, [[]], FAST)
+    assert returned(result) == ["Tuesday 002", 2, True]
+
+
+@pytest.mark.parametrize("statement", ["import _strptime", "import time", "from _strptime import _strptime_time"])
+def test_a_candidate_still_cannot_import_the_modules_cpython_imports_for_it(statement):
+    code = f"{statement}\n\n\ndef solve():\n    return 'blocked'\n"
+    result = run_in_sandbox(code, SHIM, [[]], FAST)
+    assert result.status == "load_error"
+    assert "is not allowed" in result.detail
+
+
+def test_calling_dunder_import_by_hand_gets_no_private_module():
+    # The C-level exemption needs the candidate's own namespace; even with it, no module object comes back.
+    refused = "__import__('_strptime', None, None, [], 0)"
+    assert returned(run_attack(f"return {refused}")) == "blocked"
+    handed_back = "__import__('_strptime', attack.__globals__, None, [], 0)"
+    assert returned(run_attack(f"return {handed_back}")) is None
+    for statement_shape in ("None", "('_strptime_time',)"):
+        shaped = f"__import__('_strptime', attack.__globals__, None, {statement_shape}, 0)"
+        assert returned(run_attack(f"return {shaped}")) == "blocked"
+
+
+# Calls every public callable of every allowed module, and the public methods of a few datetime and calendar
+# objects, with harmless arguments. Whatever they raise is fine; a refused import is the failure being hunted.
+PROBE = """
+{imports}
+
+MODULES = [{modules}]
+OBJECTS = [
+    datetime.date(2024, 1, 2),
+    datetime.datetime(2024, 1, 2, 3, 4, 5),
+    datetime.datetime(2024, 1, 2, tzinfo=datetime.timezone.utc),
+    datetime.time(1, 2, 3),
+    calendar.HTMLCalendar(),
+    calendar.TextCalendar(),
+]
+ARGUMENTS = [(), (1,), (1.5,), ('2024-01-02',), ('2024-01-02', '%Y-%m-%d'), ([3, 1, 2],), (1, 2), (2024, 1, 2)]
+SKIPPED = ('main', 'count', 'cycle', 'repeat')
+
+
+def refused_import(error):
+    text = str(error)
+    return 'import of' in text or 'import is not allowed' in text
+
+
+def try_call(function, label, refused, calls):
+    for arguments in ARGUMENTS:
+        try:
+            function(*arguments)
+        except BaseException as error:
+            if refused_import(error):
+                refused.append(label)
+        calls.append(label)
+
+
+def solve():
+    refused, calls = [], []
+    for module in MODULES:
+        for name in dir(module):
+            value = module.__dict__[name]
+            if callable(value) and name not in SKIPPED:
+                try_call(value, module.__name__ + '.' + name, refused, calls)
+    for instance in OBJECTS:
+        for name in dir(instance):
+            if not name.startswith('_') and name not in SKIPPED:
+                try_call(instance.__getattribute__(name), type(instance).__name__ + '.' + name, refused, calls)
+        for spec in ('%A %B %j %c %x %X %Z %z', ''):
+            try:
+                format(instance, spec)
+            except BaseException as error:
+                if refused_import(error):
+                    refused.append('format ' + type(instance).__name__)
+    return [sorted(set(refused)), len(calls)]
+"""
+
+
+def test_no_public_callable_of_an_allowed_module_hits_a_refused_lazy_import():
+    modules = sorted(ALLOWED_IMPORTS - {"lib_api", "__future__"})
+    source = PROBE.format(imports="\n".join(f"import {name}" for name in modules), modules=", ".join(modules))
+    result = run_in_sandbox(source, SHIM, [[]], SandboxLimits(timeout_seconds=30.0))
+    refused, calls = returned(result)
+    assert refused == []
+    assert calls > 1000  # the probe walked the surface instead of stopping early

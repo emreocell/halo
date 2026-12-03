@@ -34,6 +34,9 @@ MAX_ERROR_CHARS = 300
 # Loaded before the audit hook arms: afterwards no module may be imported at all, so
 # lazy imports inside the allowed modules must already be satisfied.
 SUPPORT_MODULES = ("_strptime", "time", "collections.abc", "json.decoder", "json.encoder", "json.scanner")
+# Private modules that C code of the allowed modules imports on first use (see `guarded_import`). Preloaded above, never
+# importable by a candidate's own import statement.
+C_LAZY_IMPORTS = frozenset({"_strptime", "time"})
 
 REMOVED_BUILTINS = frozenset(
     {
@@ -236,8 +239,17 @@ def build_facades(allowed, patches, allowlists):
 
 def build_namespace(allowed, patches, allowlists):
     facade = build_facades(allowed, patches, allowlists)
+    namespace = {"__name__": "candidate"}
 
     def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
+        # CPython's C code imports `_strptime` and `time` for datetime's strptime/strftime/timetuple through
+        # PyImport_Import, which calls the running frame's `__import__` (here: this one, with the candidate's namespace
+        # as globals and an empty list as fromlist, a shape no import statement produces). It discards the return
+        # value and reads `sys.modules`, so the candidate gets no module object back from this branch.
+        if globals is namespace and not level and isinstance(fromlist, list) and name in C_LAZY_IMPORTS:
+            if name not in sys.modules:
+                raise ImportError(f"import of {name!r} is not allowed")
+            return None
         root = name.partition(".")[0]
         if level or root not in allowed or name not in sys.modules:
             raise ImportError(f"import of {name!r} is not allowed")
@@ -245,7 +257,8 @@ def build_namespace(allowed, patches, allowlists):
 
     safe_builtins = {name: value for name, value in vars(builtins).items() if name not in REMOVED_BUILTINS}
     safe_builtins["__import__"] = guarded_import
-    return {"__name__": "candidate", "__builtins__": safe_builtins}
+    namespace["__builtins__"] = safe_builtins
+    return namespace
 
 
 def describe_error(error):
