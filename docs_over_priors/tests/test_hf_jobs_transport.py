@@ -285,3 +285,76 @@ def test_main_reports_unreachable_hub_with_failure_status(tmp_path: Path, fake_c
     monkeypatch.setattr(launcher.sys, "argv", ["hf_jobs", "merge", "--job-id", "job1"])
     assert launcher.main() == 1
     assert "--job-id job1" in capsys.readouterr().err
+
+
+ADAPTER_PATH = "runs/sft_reference-a1b2c3d4e5f6/outputs/adapter"
+
+
+def run_eval_stage(tmp_path: Path, monkeypatch, options: dict, adapter_files=worker.ADAPTER_FILES) -> list[str]:
+    commands = []
+
+    def fake_fetch(repo_id, revision, path, work):
+        directory = work / path
+        directory.mkdir(parents=True)
+        for name in adapter_files:
+            (directory / name).touch()
+        return directory
+
+    monkeypatch.setattr(worker, "fetch_directory", fake_fetch)
+    monkeypatch.setattr(
+        worker.subprocess, "run", lambda command, **kwargs: commands.append(command) or Mock(returncode=0)
+    )
+    (tmp_path / "outputs").mkdir()
+    worker.evaluate(tmp_path, tmp_path / "outputs", options, "owner/work", "revision")
+    return commands[0]
+
+
+def eval_options(**extra) -> dict:
+    return {
+        "model": worker.BASE_MODEL,
+        "workspace_model": False,
+        "adapter": None,
+        "arguments": ["--n", "8"],
+        "save_completions": False,
+        **extra,
+    }
+
+
+def test_eval_hands_a_downloaded_adapter_and_its_uri_to_the_evaluator(tmp_path: Path, monkeypatch):
+    command = run_eval_stage(tmp_path, monkeypatch, eval_options(adapter=ADAPTER_PATH))
+    adapter_dir = tmp_path / "input" / ADAPTER_PATH
+    assert command[command.index("--model") + 1] == worker.BASE_MODEL
+    assert command[command.index("--adapter") + 1] == str(adapter_dir)
+    assert command[command.index("--adapter-label") + 1] == f"hf://datasets/owner/work/{ADAPTER_PATH}"
+
+
+def test_eval_without_an_adapter_passes_no_adapter_flags(tmp_path: Path, monkeypatch):
+    command = run_eval_stage(tmp_path, monkeypatch, eval_options())
+    assert "--adapter" not in command and "--adapter-label" not in command
+
+
+def test_eval_refuses_an_incomplete_adapter_before_running_the_evaluator(tmp_path: Path, monkeypatch):
+    with pytest.raises(FileNotFoundError, match="complete LoRA checkpoint"):
+        run_eval_stage(
+            tmp_path, monkeypatch, eval_options(adapter=ADAPTER_PATH), adapter_files=("adapter_config.json",)
+        )
+
+
+def test_submit_requires_the_adapter_config_in_the_workspace(tmp_path: Path):
+    api = create_autospec(hub.HfApi, instance=True)
+    api.list_jobs_hardware.return_value = [SimpleNamespace(name="l40sx1", unit_label="minute", unit_cost_usd=0.01)]
+    api.repo_info.return_value = SimpleNamespace(private=True)
+    api.file_exists.return_value = False
+    args = launcher.build_parser().parse_args(
+        [
+            "eval",
+            "--out",
+            str(tmp_path / "eval.json"),
+            "--adapter",
+            f"hf://datasets/owner/halo-dop-work/{ADAPTER_PATH}",
+        ]
+    )
+    request = launcher.build_request(args, "owner", "a1b2c3d4e5f6")
+    with pytest.raises(ValueError, match=f"Missing workspace artifact: {ADAPTER_PATH}/adapter_config.json"):
+        launcher.submit(api, request)
+    api.create_commit.assert_not_called()

@@ -1059,3 +1059,87 @@ def test_humaneval_samples_need_sampling():
     with pytest.raises(SystemExit):
         run_eval.parse_args(["--model", "m", "--humaneval-samples", "2", "--temperature", "0"])
     assert run_eval.parse_args(["--model", "m", "--humaneval-samples", "2"]).humaneval_samples == 2
+
+
+# ---- adapter evaluation ---------------------------------------------------------------------------------------------
+
+
+def write_adapter(directory, base="scripted/model"):
+    directory.mkdir()
+    (directory / "adapter_config.json").write_text(json.dumps({"base_model_name_or_path": base}), encoding="utf-8")
+    return directory
+
+
+def adapter_main(tmp_path, rows_by_seed, argv):
+    loaded = []
+    answers = scripted_answers(rows_by_seed, lambda row: row["reference_solution"])
+    out = tmp_path / "result.json"
+
+    def load_generator(settings):
+        loaded.append(settings)
+        return ScriptedGenerator(answers)
+
+    code = run_eval.main(
+        ["--model", "scripted/model", "--seeds", "1", "--n", "8", *argv, "--out", str(out)],
+        load_generator=load_generator,
+        build_rows=stub_build_rows(rows_by_seed),
+    )
+    return code, loaded[0], json.loads(out.read_text(encoding="utf-8"))["settings"]
+
+
+def test_an_adapter_run_records_the_base_model_and_the_adapter_in_the_result(tmp_path, rows_by_seed):
+    adapter = write_adapter(tmp_path / "adapter")
+    code, loaded, settings = adapter_main(tmp_path, rows_by_seed, ["--adapter", str(adapter)])
+    assert code == 0 and loaded.adapter == adapter
+    assert settings["model"] == "scripted/model" and settings["adapter"] == str(adapter)
+
+
+def test_the_adapter_label_replaces_the_local_path_in_the_result_only(tmp_path, rows_by_seed):
+    adapter = write_adapter(tmp_path / "adapter")
+    uri = "hf://datasets/owner/halo-dop-work/runs/sft_reference-a1b2c3d4e5f6/outputs/adapter"
+    _, loaded, settings = adapter_main(tmp_path, rows_by_seed, ["--adapter", str(adapter), "--adapter-label", uri])
+    assert loaded.adapter == adapter
+    assert settings["adapter"] == uri
+
+
+def test_a_run_without_an_adapter_records_none_and_passes_none_to_the_loader(tmp_path, rows_by_seed):
+    _, loaded, settings = adapter_main(tmp_path, rows_by_seed, [])
+    assert loaded.adapter is None
+    assert settings["adapter"] is None
+
+
+def test_the_report_header_names_the_adapter_only_when_there_is_one():
+    assert run_eval.adapter_suffix({"model": "m", "adapter": None}) == ""
+    assert run_eval.adapter_suffix({"model": "m"}) == ""
+    assert run_eval.adapter_suffix({"model": "m", "adapter": "a"}) == " adapter=a"
+
+
+def test_an_adapter_is_refused_on_any_model_but_its_base(tmp_path, capsys):
+    adapter = write_adapter(tmp_path / "adapter", base="scripted/model")
+    with pytest.raises(SystemExit):
+        run_eval.parse_args(["--model", "/work/input/runs/sft-a1b2c3d4e5f6/outputs/model", "--adapter", str(adapter)])
+    assert "so --model must name that base" in capsys.readouterr().err
+    assert run_eval.parse_args(["--model", "scripted/model", "--adapter", str(adapter)]).adapter == adapter
+
+
+def test_an_adapter_directory_without_its_config_is_refused(tmp_path, capsys):
+    (tmp_path / "empty").mkdir()
+    with pytest.raises(SystemExit):
+        run_eval.parse_args(["--model", "m", "--adapter", str(tmp_path / "empty")])
+    assert "adapter_config.json" in capsys.readouterr().err
+
+
+def test_an_adapter_label_needs_an_adapter(capsys):
+    with pytest.raises(SystemExit):
+        run_eval.parse_args(["--model", "m", "--adapter-label", "hf://datasets/x/y"])
+    assert "--adapter-label needs --adapter" in capsys.readouterr().err
+
+
+def test_the_default_output_path_tells_adapters_apart(tmp_path):
+    first, second = write_adapter(tmp_path / "one"), write_adapter(tmp_path / "two")
+    paths = {
+        run_eval.default_output_path(run_eval.parse_args(["--model", "scripted/model", "--adapter", str(adapter)]))
+        for adapter in (first, second)
+    }
+    paths.add(run_eval.default_output_path(run_eval.parse_args(["--model", "scripted/model"])))
+    assert len(paths) == 3

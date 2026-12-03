@@ -3,6 +3,7 @@
 import time
 from dataclasses import dataclass
 from importlib import import_module
+from pathlib import Path
 
 # The Hub chat template of Ministral 3 renders a dated default system prompt when a conversation has no system
 # message of its own. These phrases belong to that default text and never to an item's explicit one.
@@ -65,10 +66,44 @@ def sampling_arguments(temperature: float, max_new_tokens: int, pad_token_id: in
     return {**settings, "do_sample": False}
 
 
-class HfGenerator:
-    """Batched transformers `generate` in bfloat16 on one device, from a Hub id or a local Mistral3 directory."""
+def merge_adapter(model, adapter_dir: Path, base_model: str):
+    """Fold the saved LoRA adapter at `adapter_dir` into `model` in memory, with Halo's own adapter loading.
 
-    def __init__(self, model: str, temperature: float, max_new_tokens: int, batch_size: int):
+    `model` is the checkpoint `base_model` names, loaded as the class the adapter's keys address: an adapter that
+    addresses another class (Halo would retry it as text-only) is refused instead of applied to nothing.
+    """
+    # Halo's adapter code imports peft, which only an adapter evaluation needs.
+    adapter_merge = import_module("halo.checkpoint.tools.adapter_merge")
+    adapter_dir = str(adapter_dir)
+
+    def hand_over_loaded(path: str, *, excuse_task_head: bool, text_only: bool = False, revision: str | None = None):
+        if text_only:
+            raise ValueError(f"the adapter at {adapter_dir} does not address the loaded {type(model).__name__}")
+        return model
+
+    base = adapter_merge.load_base_for_adapter(
+        adapter_dir, base_model, hand_over_loaded, excuse_task_head=False, log=lambda message: None
+    )
+    peft_model = adapter_merge.apply_adapter(
+        adapter_dir, base.model, adapter_processor=None, base_processor=None, log=lambda message: None
+    )
+    # A merge that must untie the embedding pair would differ from the merged checkpoint the merge stage writes.
+    tied = import_module("halo.models.peft_adapters").adapted_tied_embeddings(peft_model)
+    if tied:
+        raise ValueError(f"the adapter at {adapter_dir} adapts a tied embedding pair ({sorted(tied)}); use merge")
+    return peft_model.merge_and_unload()
+
+
+class HfGenerator:
+    """Batched transformers `generate` in bfloat16 on one device, from a Hub id or a local Mistral3 directory.
+
+    With `adapter`, `model` is the base and the LoRA adapter directory is merged into it in memory after loading, so
+    generation runs on the same weights a merged checkpoint holds.
+    """
+
+    def __init__(
+        self, model: str, temperature: float, max_new_tokens: int, batch_size: int, adapter: Path | None = None
+    ):
         # Require the inference stack only when loading a model.
         torch = import_module("torch")
         transformers = import_module("transformers")
@@ -83,6 +118,8 @@ class HfGenerator:
         self._model = transformers.AutoModelForImageTextToText.from_pretrained(
             model, dtype=torch.bfloat16, device_map=self._device, attn_implementation="sdpa"
         )
+        if adapter is not None:
+            self._model = merge_adapter(self._model, adapter, model)
         self._model.eval()
         self._eos_ids = self._resolve_eos_ids()
         self._seconds = 0.0
