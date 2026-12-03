@@ -36,7 +36,8 @@ BUDGET_USD = 1.0
 TEMPERATURE = 0.8
 # Reasoning models spend most of the budget thinking before the JSON answer.
 MAX_TOKENS = 16000
-REQUEST_TIMEOUT_SECONDS = 180
+# A reasoning reply of 16k tokens can take several minutes.
+REQUEST_TIMEOUT_SECONDS = 900
 RETRIES = 3
 RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 MIN_CASES, MAX_CASES = 6, 10
@@ -180,7 +181,13 @@ def run_generate(args: argparse.Namespace) -> None:
         index, topic, difficulty = job
         if spent >= args.budget:
             return None
-        reply = _request(args.model, key, topic, difficulty)
+        try:
+            reply = _request(args.model, key, topic, difficulty)
+        except RuntimeError as error:
+            # One lost request must not discard the replies already paid for.
+            sys.stderr.write(f"skipped job {index}: {error}
+")
+            return None
         usage = reply.get("usage", {})
         spent += cost_usd(usage)
         return {
