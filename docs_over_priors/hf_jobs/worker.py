@@ -15,6 +15,8 @@ from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 from docs_over_priors.harness.numpy_surface import CONTAINER_MARKER
 from docs_over_priors.hf_jobs.bootstrap import PR_SET_DUMPABLE
 from docs_over_priors.hf_jobs.stages import BASE_MODEL, HALO_WORKSPACE
+from docs_over_priors.recipes import require_recipe
+from docs_over_priors.training_overrides import build_override_flags, validate_overrides
 
 ADAPTER_FILES = ("trainer_state.json", "adapter_config.json", "adapter_model.safetensors")
 
@@ -121,10 +123,11 @@ def latest_adapter(output: Path) -> Path:
 
 def train(root: Path, destination: Path, options: dict, dataset: Path) -> None:
     config = load_training_config(root, options, dataset)
-    method = "grpo/offline" if options["config_name"] == "grpo_offline" else "sft"
+    recipe = require_recipe(options["config_name"])
+    overrides = validate_overrides(options["overrides"])
     started = monotonic()
     subprocess.run(
-        ["halo", "launch", method, str(config), "-n", "1"],
+        ["halo", "launch", recipe.launch_method, str(config), "-n", "1", *build_override_flags(overrides)],
         cwd=HALO_WORKSPACE,
         env=stage_environment(root),
         check=True,
@@ -137,6 +140,7 @@ def train(root: Path, destination: Path, options: dict, dataset: Path) -> None:
             "wall_seconds": round(monotonic() - started, 1),
             "checkpoint": adapter.name,
             "config": options["config_name"],
+            "overrides": list(overrides),
         },
     )
 

@@ -48,6 +48,8 @@ from docs_over_priors.modal.replay_datasets import (
     SUPERVISED_DATASETS,
     finalize_datasets,
 )
+from docs_over_priors.recipes import require_recipe
+from docs_over_priors.training_overrides import validate_overrides
 
 HACKATHON_ROOT = Path.home() / "Desktop" / "emre" / "hackathon"
 DEFAULT_RESULTS_ROOT = HACKATHON_ROOT / "_results"
@@ -86,14 +88,17 @@ class Method:
     config: str | None
     dataset: str | None
     needs_samples: bool
-    objective: str = "sft"
+
+    @property
+    def objective(self) -> str:
+        return require_recipe(self.config).objective
 
 
 METHODS = {
     "base": Method(None, None, False),
     "ref": Method("sft_reference", REFERENCE_SFT_FILE, False),
     "rft": Method("sft_rft", REJECTION_SFT_FILE, True),
-    "grpo": Method("grpo_offline", OFFLINE_GRPO_FILE, True, "grpo"),
+    "grpo": Method("grpo_offline", OFFLINE_GRPO_FILE, True),
 }
 Runner = Callable[[Sequence[str], Path], int]
 
@@ -123,6 +128,7 @@ class Settings:
     cua_samples: int = 1
     attempt: int = 1
     train_timeout: int = 2400
+    train_overrides: tuple[str, ...] = ()
     assume_yes: bool = False
     modal_scripts: Path | None = None
 
@@ -173,6 +179,7 @@ class Settings:
             "eval_presentation": self.eval_presentation,
             "external_natural": self.external_natural,
             "cua_samples": self.cua_samples,
+            "train_overrides": list(self.train_overrides),
         }
 
 
@@ -206,6 +213,10 @@ def settings_from_args(args: argparse.Namespace) -> Settings:
         if failed:
             raise ExperimentError(message)
     validate_name(args.name)
+    try:
+        train_overrides = validate_overrides(args.train_override)
+    except ValueError as error:
+        raise ExperimentError(f"--train-override: {error}") from None
     return Settings(
         name=args.name,
         results_dir=validate_results_dir(args.results_root, args.name),
@@ -230,6 +241,7 @@ def settings_from_args(args: argparse.Namespace) -> Settings:
         cua_samples=args.cua_samples,
         attempt=args.attempt,
         train_timeout=args.train_timeout,
+        train_overrides=train_overrides,
         assume_yes=args.yes,
         modal_scripts=args.modal_scripts.resolve() if args.modal_scripts else None,
     )
@@ -720,7 +732,9 @@ class Experiment:
             "--dataset-path", settings.dataset_volume_path(spec.dataset),
             "--output-name", settings.output_name(method), "--timeout", str(settings.train_timeout),
         )  # fmt: skip
-        return [*argv, "--max-steps", str(settings.max_steps)] if settings.max_steps else argv
+        if settings.max_steps:
+            argv = [*argv, "--max-steps", str(settings.max_steps)]
+        return [*argv, "--overrides", ",".join(settings.train_overrides)] if settings.train_overrides else argv
 
     def _evaluate(self, method: str, target: Path) -> None:
         settings = self.settings
@@ -761,7 +775,12 @@ class Experiment:
         gpu_names = {"sample", *(f"{kind}-{method}" for kind in ("train", "eval") for method in METHODS)}
         gpu_steps = {name: seconds for name, seconds in timings.items() if name in gpu_names}
         spend = sum(CostLine(name, seconds).usd for name, seconds in gpu_steps.items())
-        summary = {"step_seconds": timings, "gpu_step_seconds": gpu_steps, "approx_gpu_usd": round(spend, 2)}
+        summary = {
+            "train_overrides": list(self.settings.train_overrides),
+            "step_seconds": timings,
+            "gpu_step_seconds": gpu_steps,
+            "approx_gpu_usd": round(spend, 2),
+        }
         self.workspace.path("summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         results = []
         for method in sorted(METHODS):
@@ -845,6 +864,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--attempt", type=int, default=1, help="raise it after a failed run left its Volume output behind"
     )
     parser.add_argument("--train-timeout", type=int, default=2400, help="seconds allowed to each training run")
+    parser.add_argument(
+        "--train-override",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="scalar Halo config override applied to every trained method's recipe, repeatable "
+        "(e.g. --train-override kl_beta=0.05 with --methods grpo); recorded in the manifest",
+    )
     parser.add_argument(
         "--modal-scripts", type=Path, default=None, help="folder holding the five Modal scripts (default: this repo's)"
     )

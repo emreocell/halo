@@ -1166,3 +1166,59 @@ class TestInPlaceItemsThroughThePipeline:
         check_train_items(train, held_out)
         with pytest.raises(LeakageError):
             check_train_items(held_out)
+
+
+class TestTrainOverrides:
+    def test_overrides_reach_every_train_call_as_one_comma_list_and_never_the_merge(self, tmp_path):
+        runner = FakeRunner()
+        settings = parse(tmp_path, "--train-override", "learning_rate=3e-6", "--train-override", "kl_beta=0.05")
+        make_experiment(settings, runner)[0].run("all")
+        train = runner.commands("--stage train")
+        assert len(train) == 3
+        assert {option(argv, "--overrides") for argv in train} == {"kl_beta=0.05,learning_rate=3e-6"}
+        assert all("--overrides" not in argv for argv in runner.commands("--stage merge"))
+
+    def test_no_override_leaves_the_train_command_unchanged(self, tmp_path):
+        runner = FakeRunner()
+        make_experiment(parse(tmp_path), runner)[0].run("all")
+        assert all("--overrides" not in argv for argv in runner.commands("--stage train"))
+
+    def test_the_manifest_records_the_sorted_overrides(self, tmp_path):
+        first = parse(tmp_path, "--train-override", "learning_rate=3e-6", "--train-override", "kl_beta=0.05")
+        second = parse(tmp_path, "--train-override", "kl_beta=0.05", "--train-override", "learning_rate=3e-6")
+        assert first.manifest()["train_overrides"] == ["kl_beta=0.05", "learning_rate=3e-6"]
+        assert first.manifest() == second.manifest()
+        assert parse(tmp_path).manifest()["train_overrides"] == []
+
+    def test_a_folder_started_with_other_overrides_is_refused(self, tmp_path):
+        make_experiment(parse(tmp_path, "--train-override", "kl_beta=0.05"), FakeRunner())[0].run("data")
+        for changed in (parse(tmp_path), parse(tmp_path, "--train-override", "kl_beta=0.1")):
+            with pytest.raises(exp.ExperimentError, match="train_overrides"):
+                make_experiment(changed, FakeRunner())[0].run("data")
+
+    def test_a_folder_from_before_the_overrides_continues_without_them_and_refuses_new_ones(self, tmp_path):
+        make_experiment(parse(tmp_path), FakeRunner())[0].run("data")
+        saved = tmp_path / "unit" / "experiment.json"
+        payload = json.loads(saved.read_text(encoding="utf-8"))
+        del payload["manifest"]["train_overrides"]
+        saved.write_text(json.dumps(payload), encoding="utf-8")
+        assert make_experiment(parse(tmp_path), FakeRunner())[0].run("data") == 0
+        with pytest.raises(exp.ExperimentError, match="train_overrides"):
+            make_experiment(parse(tmp_path, "--train-override", "kl_beta=0.05"), FakeRunner())[0].run("data")
+
+    @pytest.mark.parametrize(
+        "override", ["kl_beta", "kl_beta=0.05;id", "kl_beta=$(id)", "output_dir=x", "kl_beta=0.05 --x=1"]
+    )
+    def test_a_malformed_or_reserved_override_is_refused_before_any_work(self, tmp_path, override):
+        with pytest.raises(exp.ExperimentError, match="--train-override"):
+            parse(tmp_path, "--train-override", override)
+
+    def test_a_repeated_override_key_is_refused(self, tmp_path):
+        with pytest.raises(exp.ExperimentError, match="distinct"):
+            parse(tmp_path, "--train-override", "kl_beta=0.05", "--train-override", "kl_beta=0.1")
+
+    def test_the_summary_names_the_overrides(self, tmp_path):
+        settings = parse(tmp_path, "--train-override", "kl_beta=0.05")
+        make_experiment(settings, FakeRunner())[0].run("all")
+        summary = json.loads((settings.results_dir / "summary.json").read_text(encoding="utf-8"))
+        assert summary["train_overrides"] == ["kl_beta=0.05"]

@@ -1,5 +1,6 @@
 """Regression checks for the Jobs SDK and private dataset boundary."""
 
+import json
 from importlib import import_module
 from pathlib import Path
 from subprocess import CalledProcessError
@@ -8,6 +9,7 @@ from unittest.mock import Mock, create_autospec
 from zipfile import ZipFile
 
 import pytest
+import yaml
 
 hub = pytest.importorskip("huggingface_hub")
 httpx2 = pytest.importorskip("httpx2")
@@ -46,6 +48,51 @@ def test_source_bundle_excludes_modal_and_tests(tmp_path: Path):
     assert "docs_over_priors/configs/grpo_offline.yaml" in files
     assert "docs_over_priors/hf_jobs/sampling.py" in files
     assert all("/tests/" not in name and "/modal/" not in name for name in files)
+
+
+def run_train(tmp_path: Path, monkeypatch, options: dict) -> tuple[list[str], dict]:
+    configs = tmp_path / "source" / "docs_over_priors" / "configs"
+    configs.mkdir(parents=True)
+    pinned = Path(workspace.PACKAGE_ROOT) / "configs" / f"{options['config_name']}.yaml"
+    (configs / pinned.name).write_bytes(pinned.read_bytes())
+    commands = []
+
+    def fake_launch(command, **kwargs):
+        commands.append(command)
+        checkpoint = tmp_path / "checkpoints" / "checkpoint-4"
+        checkpoint.mkdir(parents=True)
+        for name in worker.ADAPTER_FILES:
+            (checkpoint / name).touch()
+
+    monkeypatch.setattr(worker.subprocess, "run", fake_launch)
+    destination = tmp_path / "outputs"
+    destination.mkdir()
+    worker.train(tmp_path, destination, options, tmp_path / "input.jsonl")
+    return commands[0], json.loads((destination / "training_summary.json").read_text(encoding="utf-8"))
+
+
+def test_train_passes_overrides_to_halo_as_argv_items_and_records_them(tmp_path: Path, monkeypatch):
+    options = {"config_name": "grpo_offline", "max_steps": 0, "overrides": ["kl_beta=0.05", "learning_rate=3e-6"]}
+    command, summary = run_train(tmp_path, monkeypatch, options)
+    assert command[:3] == ["halo", "launch", "grpo/offline"]
+    assert command[-2:] == ["--kl_beta=0.05", "--learning_rate=3e-6"]
+    assert summary["overrides"] == ["kl_beta=0.05", "learning_rate=3e-6"]
+    pinned = yaml.safe_load((tmp_path / "train.yaml").read_text(encoding="utf-8"))
+    assert pinned["kl_beta"] == 0.0 and pinned["learning_rate"] == 5.0e-6
+
+
+@pytest.mark.parametrize(("name", "method"), [("grpo_offline", "grpo/offline"), ("sft_reference", "sft")])
+def test_train_launches_the_registered_method_without_extra_flags(tmp_path: Path, monkeypatch, name, method):
+    command, summary = run_train(tmp_path, monkeypatch, {"config_name": name, "max_steps": 0, "overrides": []})
+    assert command[:3] == ["halo", "launch", method]
+    assert command[-2:] == ["-n", "1"]
+    assert summary["overrides"] == []
+
+
+def test_train_refuses_an_unvalidated_override_before_launching(tmp_path: Path, monkeypatch):
+    options = {"config_name": "grpo_offline", "max_steps": 0, "overrides": ["kl_beta=0.05 --push_to_hub=true"]}
+    with pytest.raises(ValueError, match="KEY=VALUE"):
+        run_train(tmp_path, monkeypatch, options)
 
 
 def test_budget_estimate_rounds_up_to_billable_minute():

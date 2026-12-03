@@ -116,6 +116,8 @@ def submit(api: HfApi, request: Request) -> int:
     container_script = Path(__file__).with_name("bootstrap.py").read_text(encoding="utf-8")
     image = VLLM_IMAGE if request.stage == "sample" else HALO_IMAGE
     write_progress(f"Workspace {build_artifact_uri(request.repo_id, request.prefix)}")
+    if request.stage == "train":
+        write_progress(f"Overrides {' '.join(request.options['overrides']) or 'none'}")
     job = api.run_job(
         image=image,
         command=["python3", "-c", container_script, request.repo_id, request.prefix, revision],
