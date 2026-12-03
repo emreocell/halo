@@ -51,8 +51,12 @@ def format_breakdown(rows: list[dict]) -> str:
     controls = [row for row in rows if row["control"]]
     lines = [f"mutated  {pooled(mutated)}", f"control  {pooled(controls)}"]
     lines += [f"mutated {name}: {rate}" for name, rate in group_by(mutated, novelty).items()]
-    lines += [f"level {level}: mutated {rate}" for level, rate in group_by(mutated, lambda row: row["difficulty"]).items()]
-    lines += [f"level {level}: control {rate}" for level, rate in group_by(controls, lambda row: row["difficulty"]).items()]
+    lines += [
+        f"level {level}: mutated {rate}" for level, rate in group_by(mutated, lambda row: row["difficulty"]).items()
+    ]
+    lines += [
+        f"level {level}: control {rate}" for level, rate in group_by(controls, lambda row: row["difficulty"]).items()
+    ]
     controls_by_family = group_by(controls, lambda row: row["family"])
     for family, rate in group_by(mutated, lambda row: row["family"]).items():
         lines.append(f"family {family}: mutated {rate}, control {controls_by_family.get(family, 'n/a')}")
