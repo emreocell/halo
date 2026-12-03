@@ -94,6 +94,22 @@ def evaluate(root: Path, destination: Path, options: dict, repo_id: str, revisio
     return subprocess.run(command, cwd=root / "source", env=stage_environment(root), check=False).returncode
 
 
+def sample(root: Path, destination: Path, options: dict, repo_id: str, prefix: str, revision: str) -> None:
+    input_path = fetch_input(repo_id, prefix, revision, "input.jsonl")
+    command = [
+        sys.executable,
+        "-m",
+        "docs_over_priors.hf_jobs.sampling",
+        str(input_path),
+        str(destination / "completions.jsonl"),
+        *options["arguments"],
+    ]
+    if model := options.get("model"):
+        model_path = fetch_directory(repo_id, revision, model, root / "input")
+        command += ["--model", str(model_path)]
+    subprocess.run(command, cwd=root / "source", env=stage_environment(root), check=True)
+
+
 def load_training_config(root: Path, options: dict, dataset: Path) -> Path:
     source = root / "source" / "docs_over_priors" / "configs" / f"{options['config_name']}.yaml"
     values = yaml.safe_load(source.read_text(encoding="utf-8"))
@@ -184,20 +200,7 @@ def main() -> None:
     elif stage == "train":
         train(root, destination, options, fetch_input(repo_id, prefix, revision, "input.jsonl"))
     elif stage == "sample":
-        input_path = fetch_input(repo_id, prefix, revision, "input.jsonl")
-        subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "docs_over_priors.hf_jobs.sampling",
-                str(input_path),
-                str(destination / "completions.jsonl"),
-                *options["arguments"],
-            ],
-            cwd=root / "source",
-            env=stage_environment(root),
-            check=True,
-        )
+        sample(root, destination, options, repo_id, prefix, revision)
     if not returncode or any(destination.iterdir()):
         api = HfApi()
         if not api.repo_info(repo_id, repo_type="dataset").private:

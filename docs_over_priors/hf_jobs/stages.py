@@ -6,6 +6,7 @@ from pathlib import PurePosixPath
 from docs_over_priors.recipes import RECIPES
 
 BASE_MODEL = "mistralai/Ministral-3-8B-Instruct-2512-BF16"
+MERGED_MODEL_CONTEXT = 16384
 HALO_IMAGE = "public.ecr.aws/whitecircle/halo:hopper-1.3.0"
 VLLM_IMAGE = "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0"
 CONFIG_NAMES = tuple(RECIPES)

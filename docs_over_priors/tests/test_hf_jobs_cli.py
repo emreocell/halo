@@ -93,6 +93,42 @@ def test_stage_artifact_uri_is_scoped_to_workspace_and_kind():
             validate_artifact(value, repo, leaf)
 
 
+@pytest.mark.parametrize("model", ["base", f"hf://datasets/example/halo-dop-work/runs/merge-{RUN_ID}/outputs/model"])
+def test_sample_accepts_base_or_merged_model(tmp_path: Path, model: str):
+    prompts = tmp_path / "prompts.jsonl"
+    prompts.touch()
+    output = tmp_path / "samples.jsonl"
+    args = build_parser().parse_args(["sample", "--model", model, "--input-path", str(prompts), "--out", str(output)])
+    request = build_request(args, "example", RUN_ID)
+
+    assert request.options["model"] == (None if model == "base" else f"runs/merge-{RUN_ID}/outputs/model")
+    arguments = request.options["arguments"]
+    assert dict(zip(arguments[::2], arguments[1::2], strict=True)) == {
+        "--num-prompts": "0",
+        "--num-samples": "4",
+        "--temperature": "0.7",
+        "--max-tokens": "700",
+        "--max-model-len": "4096",
+        "--chunk-size": "512",
+        "--seed": "0",
+    }
+    assert request.input_path == prompts
+    assert request.downloads == {"completions.jsonl": output}
+
+
+def test_sample_refuses_models_outside_the_workspace_and_unsupported_context(tmp_path: Path):
+    prompts = tmp_path / "prompts.jsonl"
+    prompts.touch()
+    common = ["sample", "--input-path", str(prompts), "--model"]
+    path = f"runs/merge-{RUN_ID}/outputs/model"
+    parser = build_parser()
+    with pytest.raises(ValueError, match="selected workspace"):
+        build_request(parser.parse_args([*common, build_artifact_uri("other/repo", path)]), "example", RUN_ID)
+    with pytest.raises(ValueError, match="16384"):
+        model = build_artifact_uri("example/halo-dop-work", path)
+        build_request(parser.parse_args([*common, model, "--max-model-len", "16385"]), "example", RUN_ID)
+
+
 def test_train_preserves_local_input_and_safe_remote_options(tmp_path: Path):
     dataset = tmp_path / "offline.jsonl"
     dataset.touch()
