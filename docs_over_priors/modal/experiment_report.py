@@ -48,6 +48,8 @@ def load_result(path: Path) -> dict:
     result = json.loads(path.read_text(encoding="utf-8"))
     if "slices" not in result:
         raise ValueError(f"{path.name}: not an eval result (no `slices`)")
+    if result.get("incomplete"):
+        raise ValueError(f"{path.name}: an incomplete checkpoint, not a finished eval result")
     return result
 
 

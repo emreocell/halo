@@ -727,6 +727,15 @@ class TestPools:
         target.write_text(json.dumps(result), encoding="utf-8")
         exp.verify_eval_result(target, True)
 
+    def test_a_checkpoint_of_an_unfinished_eval_fails_the_step_and_the_report(self, tmp_path):
+        checkpoint = {**eval_fixture(), "incomplete": True, "stages": {"main": "completed", "general": "failed"}}
+        target = tmp_path / "eval_x.json"
+        target.write_text(json.dumps(checkpoint), encoding="utf-8")
+        with pytest.raises(exp.StepFailed, match="incomplete checkpoint"):
+            exp.verify_eval_result(target, True)
+        with pytest.raises(ValueError, match="incomplete checkpoint"):
+            report.load_result(target)
+
     def test_a_wrapper_that_drops_the_pool_flag_fails_the_eval_step(self, tmp_path, monkeypatch):
         runner = FakeRunner()
         run_modal = runner.modal

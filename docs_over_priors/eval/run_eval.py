@@ -9,7 +9,9 @@ also seeds the sampling of that repetition. Completions come from transformers
 `generate`, every prompt carries the item's own explicit system message, and the
 answers are scored in the isolated evaluator. The JSON written to `--out` holds the
 mean and standard deviation over seeds for every slice; stdout carries the same
-numbers as text.
+numbers as text. While external benchmarks are still running, the file on disk is a checkpoint marked
+`"incomplete": true` with the status of every stage and the failure that stopped the run, if any; the final file
+omits both keys.
 """
 
 import argparse
@@ -56,6 +58,8 @@ EXTERNAL_EVALS = {
     humaneval.NAME: humaneval,
 }
 EXTERNAL_UNAVAILABLE_EXIT_CODE = 3
+MAIN_STAGE = "main"
+PENDING, COMPLETED, FAILED = "pending", "completed", "failed"
 ADAPTER_CONFIG_FILE = "adapter_config.json"
 # A completion is at most a few thousand characters; anything this long is a runaway the extractor never sees.
 MAX_RESPONSE_CHARS = 200_000
@@ -452,11 +456,38 @@ def default_output_path(args: argparse.Namespace) -> Path:
     return Path(tempfile.gettempdir()) / "docs_over_priors_eval" / f"{name}_{digest}.json"
 
 
-def write_outputs(result: dict, rows: list[dict], path: Path, completions_path: Path | None) -> None:
+def replace_atomically(path: Path, write: Callable[[Path], None]) -> None:
+    """Fill a sibling file with `write` and rename it over `path`: a crash leaves the previous file, never a torn one."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(sanitize(result), indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    temporary = path.with_name(f".{path.name}.tmp")
+    try:
+        write(temporary)
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def write_outputs(result: dict, rows: list[dict], path: Path, completions_path: Path | None) -> None:
+    text = json.dumps(sanitize(result), indent=2, allow_nan=False) + "\n"
+    replace_atomically(path, lambda temporary: temporary.write_text(text, encoding="utf-8"))
     if completions_path is not None:
-        write_jsonl(completions_path, rows)
+        replace_atomically(completions_path, lambda temporary: write_jsonl(temporary, rows))
+
+
+def write_checkpoint(
+    result: dict,
+    stages: dict[str, str],
+    failure: dict | None,
+    rows: list[dict],
+    path: Path,
+    completions_path: Path | None,
+) -> None:
+    """Write what is finished so far, marked incomplete, so a crash in a later stage cannot lose it."""
+    marked = {**result, "incomplete": True, "stages": dict(stages)}
+    if failure is not None:
+        marked["failure"] = failure
+    write_outputs(marked, rows, path, completions_path)
 
 
 def run_external(
@@ -536,13 +567,25 @@ def main(argv: list[str] | None = None, *, load_generator=load_hf_generator, bui
     path = args.out or default_output_path(args)
     # Throughput of the main evaluation alone; external benchmarks add their own generation afterwards.
     result |= {"generation": generator.describe(), "external": {}}
-    # The main numbers are on disk before any external benchmark starts, so a failure there cannot lose them.
-    write_outputs(result, rows, path, args.completions_out)
+    external = result["external"]
+    stages = {MAIN_STAGE: COMPLETED, **dict.fromkeys(args.external, PENDING)}
+    # Each finished stage is on disk before the next one starts, so a failure there cannot lose it.
+    if args.external:
+        write_checkpoint(result, stages, None, rows, path, args.completions_out)
+    else:
+        write_outputs(result, rows, path, args.completions_out)
     sys.stdout.write(f"{format_report(result)}\n")
     sys.stdout.flush()
-    external = result["external"]
     for name in args.external:
-        external[name] = run_external(name, args, generator, rows.append if args.completions_out else None)
+        try:
+            external[name] = run_external(name, args, generator, rows.append if args.completions_out else None)
+        except BaseException as error:
+            stages[name] = FAILED
+            failure = {"stage": name, "error": f"{type(error).__name__}: {error}"}
+            write_checkpoint(result, stages, failure, rows, path, args.completions_out)
+            raise
+        stages[name] = COMPLETED if external[name]["status"] == "ok" else external[name]["status"]
+        write_checkpoint(result, stages, None, rows, path, args.completions_out)
         sys.stdout.write(f"{EXTERNAL_EVALS[name].format_summary(external[name])}\n")
     if external:
         result["generation_incl_external"] = generator.describe()
