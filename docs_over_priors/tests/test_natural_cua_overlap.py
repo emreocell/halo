@@ -20,7 +20,7 @@ def test_function_paths_come_from_signature_lines():
 
 
 def test_a_syntax_change_has_no_function_path():
-    change = replace(CHANGES["math.fma"], signatures=(r"regular expression syntax: z",))
+    change = replace(CHANGES["math.fma"], signatures=("regular expression syntax",))
     assert cua_overlap.function_paths(change) == ()
 
 
