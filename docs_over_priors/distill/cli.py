@@ -16,7 +16,8 @@ from docs_over_priors.data_pipeline.jsonl import read_jsonl, write_jsonl
 from docs_over_priors.data_pipeline.records import load_items, load_samples
 from docs_over_priors.data_pipeline.rejection_sft import normalize_code
 from docs_over_priors.data_pipeline.sft_rows import build_sft_row
-from docs_over_priors.distill import rationale, selection
+from docs_over_priors.data_pipeline.stage_inputs import prompt_rows
+from docs_over_priors.distill import fresh, rationale, selection
 from docs_over_priors.distill.teachers import TEACHERS, WORKERS, latest_requests, query_teacher, write_answers
 
 PREFERRED_TEACHER = "mistral-large-4-0"
@@ -118,10 +119,45 @@ def run_query(args: argparse.Namespace) -> None:
         budget=args.budget,
         key=key,
         workers=args.workers,
+        extra_body={"reasoning_effort": args.reasoning_effort} if args.reasoning_effort else None,
     )
     write_answers(journal, prompts, args.samples, run_file(args.out_dir, teacher.model, "answers"))
     write_json(args.out_dir / f"{slug(teacher.model)}.report.json", summary)
     sys.stdout.write(json.dumps(summary) + "\n")
+
+
+def run_prepare_fresh(args: argparse.Namespace) -> None:
+    items = load_items(args.items)
+    overlap = fresh.check_fresh_items(
+        items, load_items(args.prior_train), load_items(args.prior_eval, allow_controls=True)
+    )
+    prompts = prompt_rows(items)
+    write_jsonl(args.out_dir / "prompts.jsonl", prompts)
+    pilot_ids = set(selection.probe_ids([row["id"] for row in prompts], args.pilot_size, args.seed))
+    if pilot_ids:
+        write_jsonl(args.out_dir / "pilot_prompts.jsonl", (row for row in prompts if row["id"] in pilot_ids))
+        write_jsonl(args.out_dir / "pilot_items.jsonl", (row for row in items if row["id"] in pilot_ids))
+    report = {"items": len(items), "pilot_items": len(pilot_ids), "overlap": overlap}
+    write_json(args.out_dir / "overlap.json", report)
+    sys.stdout.write(json.dumps(report) + "\n")
+
+
+def run_select_fresh(args: argparse.Namespace) -> None:
+    items = load_items(args.items)
+    samples = load_samples(run_file(args.dir, args.teacher, "answers"))
+    scores = {}
+    for path in args.scores:
+        part = load_scores(path)
+        if scores.keys() & part.keys():
+            raise ValueError("score files contain the same item")
+        scores.update(part)
+    groups = join_groups(items, samples, scores)
+    if any(group.size != args.samples or group.item["split"] != "train" for group in groups):
+        raise ValueError(f"expected {args.samples} scored slots per train item")
+    rows, report = fresh.select_fresh_rows(groups, args.teacher, args.max_chars)
+    write_jsonl(args.dir / "teacher_rows_fresh.jsonl", rows)
+    write_json(args.dir / "selection.json", report)
+    sys.stdout.write(json.dumps({key: value for key, value in report.items() if key != "by_family_difficulty"}) + "\n")
 
 
 def score_teachers(
@@ -350,7 +386,28 @@ def build_parser() -> argparse.ArgumentParser:
     query.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE)
     query.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
     query.add_argument("--workers", type=int, default=WORKERS)
+    query.add_argument("--reasoning-effort", choices=("low", "medium", "high"))
     query.set_defaults(handler=run_query)
+
+    prepare_fresh = commands.add_parser(
+        "prepare-fresh", help="check prior-run overlap and stage exact student prompts"
+    )
+    prepare_fresh.add_argument("--items", type=Path, nargs="+", required=True)
+    prepare_fresh.add_argument("--prior-train", type=Path, nargs="+", required=True)
+    prepare_fresh.add_argument("--prior-eval", type=Path, nargs="+", required=True)
+    prepare_fresh.add_argument("--out-dir", type=Path, required=True)
+    prepare_fresh.add_argument("--pilot-size", type=int, default=0)
+    prepare_fresh.add_argument("--seed", type=int, default=0)
+    prepare_fresh.set_defaults(handler=run_prepare_fresh)
+
+    select_fresh = commands.add_parser("select-fresh", help="select fresh teacher rows from Modal scores")
+    select_fresh.add_argument("--items", type=Path, nargs="+", required=True)
+    select_fresh.add_argument("--dir", type=Path, required=True)
+    select_fresh.add_argument("--teacher", choices=sorted(TEACHERS), required=True)
+    select_fresh.add_argument("--scores", type=Path, nargs="+", required=True)
+    select_fresh.add_argument("--samples", type=int, required=True)
+    select_fresh.add_argument("--max-chars", type=float, required=True)
+    select_fresh.set_defaults(handler=run_select_fresh)
 
     for name, handler, helptext in (
         ("probe-report", run_probe_report, "verified passes, cost and union coverage per teacher"),
@@ -401,5 +458,9 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("--samples and --workers must be at least 1")
     if args.command == "select-lowpass" and args.nonteacher_rows < 1:
         raise SystemExit("--nonteacher-rows must be at least 1")
+    if args.command == "prepare-fresh" and args.pilot_size < 0:
+        raise SystemExit("--pilot-size cannot be negative")
+    if args.command == "select-fresh" and (args.samples < 1 or args.max_chars <= 0):
+        raise SystemExit("--samples and --max-chars must be positive")
     args.handler(args)
     return 0
