@@ -16,7 +16,7 @@ from docs_over_priors.data_pipeline.jsonl import read_jsonl, write_jsonl
 from docs_over_priors.data_pipeline.records import load_items, load_samples
 from docs_over_priors.data_pipeline.sft_rows import build_sft_row
 from docs_over_priors.distill import selection
-from docs_over_priors.distill.teachers import TEACHERS, query_teacher, write_answers
+from docs_over_priors.distill.teachers import TEACHERS, latest_requests, query_teacher, write_answers
 
 PREFERRED_TEACHER = "mistral-large-4-0"
 DEFAULT_TEMPERATURE = 0.7
@@ -105,15 +105,18 @@ def score_teachers(args: argparse.Namespace) -> dict[str, list[selection.Answer]
 
 def run_probe_report(args: argparse.Namespace) -> None:
     judged = score_teachers(args)
-    report = selection.coverage(judged)
-    for model, entry in report.items():
-        journal = read_jsonl(run_file(args.dir, model, "journal"))
-        entry["cost_usd"] = round(sum(row["cost"] for row in journal), 6)
-        entry["requests"] = len(journal)
-        entry["errors"] = sum(1 for row in journal if row["error"])
-        entry["completion_tokens"] = sum(row.get("completion_tokens", 0) for row in journal)
-        entry["prompts_covered"] = len(entry.pop("prompts"))
     prompts = selection.coverage(judged)
+    report = {}
+    for model, entry in prompts.items():
+        journal = list(latest_requests(run_file(args.dir, model, "journal")).values())
+        report[model] = {
+            **{k: v for k, v in entry.items() if k != "prompts"},
+            "prompts_covered": len(entry["prompts"]),
+            "cost_usd": round(sum(row["cost"] for row in journal), 6),
+            "requests": len(journal),
+            "errors": sum(1 for row in journal if row["error"]),
+            "completion_tokens": sum(row.get("completion_tokens", 0) for row in journal),
+        }
     best = selection.best_unions(prompts)
     chosen = selection.choose_teachers(prompts, PREFERRED_TEACHER)
     result = {"teachers": report, "best_unions": best, "chosen": chosen, "preferred": PREFERRED_TEACHER}

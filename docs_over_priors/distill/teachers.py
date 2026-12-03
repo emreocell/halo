@@ -131,7 +131,7 @@ def query_teacher(
     Each finished request is appended to `journal_path`; a rerun skips journaled successes and counts their cost
     against `budget`. A failed request is journaled with its error and no text, and a rerun sends it again.
     """
-    done = {(row["id"], row["sample"]): row for row in read_jsonl(journal_path)} if journal_path.exists() else {}
+    done = latest_requests(journal_path) if journal_path.exists() else {}
     spend = Spend(budget, sum(row["cost"] for row in done.values()))
     lock = Lock()
     journal_path.parent.mkdir(parents=True, exist_ok=True)
@@ -197,12 +197,17 @@ def query_teacher(
     }
 
 
+def latest_requests(journal_path: Path) -> dict[tuple[str, int], dict]:
+    """The last journal row of each (prompt id, sample): a resent request supersedes its earlier failure."""
+    return {(row["id"], row["sample"]): row for row in read_jsonl(journal_path)}
+
+
 def write_answers(journal_path: Path, prompts: list[dict], samples: int, out: Path) -> None:
     """Journal to a samples file (`id`, `completions`) that `data_pipeline score-input` reads.
 
     A request with no text (error, empty or budget stop) keeps its slot as an empty string, so indices stay aligned.
     """
-    done = {(row["id"], row["sample"]): row["text"] for row in read_jsonl(journal_path)}
+    done = {key: row["text"] for key, row in latest_requests(journal_path).items()}
     write_jsonl(
         out,
         ({"id": p["id"], "completions": [done.get((p["id"], s), "") for s in range(samples)]} for p in prompts),
