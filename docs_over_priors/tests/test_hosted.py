@@ -1,5 +1,6 @@
 import json
 from argparse import Namespace
+from functools import partial
 from io import BytesIO
 from urllib.error import HTTPError
 
@@ -8,6 +9,7 @@ import pytest
 from docs_over_priors.catalog.prompts import SYSTEM_MESSAGE
 from docs_over_priors.data_pipeline.jsonl import write_jsonl
 from docs_over_priors.eval import code_update_arena as cua
+from docs_over_priors.eval import hosted
 from docs_over_priors.eval.hosted import Journal, Prices, cua_prompts, generate, own_prompts
 
 
@@ -66,7 +68,8 @@ def test_generation_retries_keeps_final_text_and_resumes(tmp_path, own_item):
         seen.append(json.loads(http.data))
         assert http.full_url == "https://example.invalid/v1/chat/completions"
         if len(seen) <= 2:
-            raise HTTPError(http.full_url, (429, 503)[len(seen) - 1], "error", {}, None)
+            status, headers = (429, {"Retry-After": "3"}) if len(seen) == 1 else (503, {})
+            raise HTTPError(http.full_url, status, "error", headers, None)
         if len(seen) == 3:
             raise TimeoutError
         return BytesIO(
@@ -99,7 +102,7 @@ def test_generation_retries_keeps_final_text_and_resumes(tmp_path, own_item):
         ]
         * 4
     )
-    assert delays == [2, 4, 8]
+    assert delays == [3, 4, 8]
     assert rows == [{**own_item.row, "text": "answer", "empty": False, "new_tokens": 60, "truncated": False}]
     assert rows[0]["pool"] == "numpy"
     assert journal.summary()["token_cost_usd"] == prices.cost(50, 60, 20)
@@ -119,3 +122,85 @@ def test_budget_refuses_http_attempt(tmp_path, own_item):
 
     with pytest.raises(RuntimeError, match="budget exhausted"):
         generate([own_item], args, Prices(0.1, 0.1, 0.3), "fake", journal, request=request)
+
+
+def test_baseten_provider_uses_model_api_and_preserves_prompt(tmp_path, own_item, monkeypatch):
+    def request(http, *, timeout):
+        assert http.full_url == "https://inference.baseten.co/v1/chat/completions"
+        assert http.get_header("Authorization") == "Api-Key fake-baseten-key"
+        assert json.loads(http.data) == {
+            "model": "zai-org/GLM-5.3",
+            "messages": own_item.messages,
+            "temperature": 0.7,
+            "max_tokens": 700,
+        }
+        return BytesIO(
+            b'{"choices":[{"message":{"content":"answer","reasoning_content":"private"}}],'
+            b'"usage":{"prompt_tokens":50,"completion_tokens":60}}'
+        )
+
+    monkeypatch.setenv("BASETEN_API_KEY", "fake-baseten-key")
+    monkeypatch.setattr(hosted, "generate", partial(generate, request=request))
+    output = tmp_path / "completions.jsonl"
+    assert (
+        hosted.main(
+            [
+                "generate",
+                "--provider",
+                "baseten",
+                "--model",
+                "zai-org/GLM-5.3",
+                "--workers",
+                "32",
+                "--own-items",
+                str(tmp_path / "items.jsonl"),
+                "--out",
+                str(output),
+                "--prices",
+                "1.4",
+                "0.14",
+                "4.4",
+                "--budget",
+                "1",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(output.read_text())["text"] == "answer"
+    journal = output.with_suffix(".journal.jsonl").read_text()
+    assert "fake-baseten-key" not in journal and "private" not in journal
+
+
+def test_request_pacing_spaces_attempts(tmp_path, own_item, monkeypatch):
+    args = Namespace(
+        endpoint="https://example.invalid/v1",
+        model="hosted",
+        temperature=0.7,
+        workers=1,
+        no_store=False,
+        requests_per_minute=15,
+    )
+    now = 0.0
+    sent = []
+
+    def pause(seconds):
+        nonlocal now
+        now += seconds
+
+    def request(http, *, timeout):
+        sent.append(now)
+        return BytesIO(
+            b'{"choices":[{"message":{"content":"answer"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}'
+        )
+
+    monkeypatch.setattr(hosted.time, "monotonic", lambda: now)
+    generate(
+        [own_item, own_item, own_item],
+        args,
+        Prices(1, 1, 1),
+        "fake",
+        Journal(tmp_path / "journal.jsonl", "config", 1),
+        request=request,
+        pause=pause,
+    )
+    assert sent == [0, 4, 8]

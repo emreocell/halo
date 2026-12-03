@@ -23,8 +23,10 @@ from docs_over_priors.eval import code_update_arena as cua
 from docs_over_priors.eval.run_eval import check_system_message
 from docs_over_priors.eval.settings import DEFAULT_MAX_NEW_TOKENS, DEFAULT_TEMPERATURE
 
-MAX_WORKERS = 8
+DEFAULT_WORKERS = 8
+MAX_WORKERS = 32
 MAX_ATTEMPTS = 4
+BASETEN_ENDPOINT = "https://inference.baseten.co/v1"
 
 
 @dataclass(frozen=True)
@@ -169,13 +171,21 @@ def generate(
     request: Callable = urlopen,
     pause: Callable[[float], None] = time.sleep,
 ) -> list[dict]:
+    baseten = getattr(args, "provider", "openai") == "baseten"
+    authorization_scheme = "Api-Key" if baseten else "Bearer"
+    token_field = "max_tokens" if baseten else "max_completion_tokens"
+    requests_per_minute = getattr(args, "requests_per_minute", None)
+    request_lock = Lock()
+    next_request = 0.0
+
     def complete(index: int) -> None:
+        nonlocal next_request
         prompt = prompts[index]
         payload = {
             "model": args.model,
             "messages": prompt.messages,
             "temperature": args.temperature,
-            "max_completion_tokens": prompt.tokens,
+            token_field: prompt.tokens,
         }
         if args.no_store:
             payload["store"] = False
@@ -184,8 +194,14 @@ def generate(
             json.dumps(payload).encode("utf-8"),
             {"Content-Type": "application/json"},
         )
-        http.add_unredirected_header("Authorization", f"Bearer {key}")
+        http.add_unredirected_header("Authorization", f"{authorization_scheme} {key}")
         for attempt in range(MAX_ATTEMPTS):
+            if requests_per_minute is not None:
+                with request_lock:
+                    delay = next_request - time.monotonic()
+                    if delay > 0:
+                        pause(delay)
+                    next_request = time.monotonic() + 60 / requests_per_minute
             journal.debit(index, prices.cost(prompt.input_bound, prompt.tokens))
             try:
                 with request(http, timeout=180) as response:
@@ -193,10 +209,14 @@ def generate(
                 break
             except HTTPError as error:
                 status = error.code
+                retry_after = error.headers.get("Retry-After", "") if error.headers else ""
                 error.close()
                 if attempt + 1 == MAX_ATTEMPTS or (status != 429 and not 500 <= status < 600):
                     raise RuntimeError(f"chat completion failed with HTTP {status} at request {index}") from None
-                pause(min(60, 2 ** (attempt + 1)))
+                delay = 2 ** (attempt + 1)
+                if retry_after.isascii() and retry_after.isdecimal():
+                    delay = max(delay, int(retry_after))
+                pause(min(60, delay))
             except (URLError, TimeoutError):
                 if attempt + 1 == MAX_ATTEMPTS:
                     raise RuntimeError(f"chat completion transport failed at request {index}") from None
@@ -247,9 +267,10 @@ def generate(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("estimate", "generate"))
-    parser.add_argument("--endpoint", required=True)
+    parser.add_argument("--provider", choices=("openai", "baseten"), default="openai")
+    parser.add_argument("--endpoint", help="base URL for the OpenAI-compatible provider")
     parser.add_argument("--model", required=True)
-    parser.add_argument("--key-env", default="OPENAI_API_KEY")
+    parser.add_argument("--key-env", help="override the provider's default API key variable")
     parser.add_argument("--cua-data", type=Path)
     parser.add_argument("--cua-reference", type=Path, help="scored JSONL supplying the previously scorable CUA IDs")
     parser.add_argument("--own-items", type=Path)
@@ -257,13 +278,25 @@ def main(argv: list[str] | None = None) -> int:
         "--own-seed", type=int, default=0, help="evaluation seed label for the selected own-eval slice"
     )
     parser.add_argument("--out", type=Path)
-    parser.add_argument("--workers", type=int, choices=range(1, MAX_WORKERS + 1), default=MAX_WORKERS)
+    parser.add_argument("--workers", type=int, choices=range(1, MAX_WORKERS + 1), default=DEFAULT_WORKERS)
+    parser.add_argument("--requests-per-minute", type=int, help="pace request starts to a provider's quota")
     parser.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE)
     parser.add_argument("--reasoning-tokens", type=int, default=0, help="extra output budget for hosted reasoning")
     parser.add_argument("--prices", nargs=3, type=float, metavar=("INPUT", "CACHED", "OUTPUT"), required=True)
     parser.add_argument("--budget", type=float, required=True)
     parser.add_argument("--no-store", action="store_true", help="send store=false when supported by the endpoint")
     args = parser.parse_args(argv)
+    if args.requests_per_minute is not None and args.requests_per_minute <= 0:
+        parser.error("--requests-per-minute must be positive")
+    if args.provider == "baseten":
+        if args.endpoint and args.endpoint.rstrip("/") != BASETEN_ENDPOINT:
+            parser.error("Baseten requests must use the Baseten Model APIs endpoint")
+        args.endpoint = BASETEN_ENDPOINT
+        args.key_env = args.key_env or "BASETEN_API_KEY"
+    else:
+        if not args.endpoint:
+            parser.error("--endpoint is required for the OpenAI-compatible provider")
+        args.key_env = args.key_env or "OPENAI_API_KEY"
     if bool(args.cua_data) != bool(args.cua_reference) or not (args.cua_data or args.own_items):
         parser.error("provide --cua-data and --cua-reference together, or --own-items, or both")
     if not all(math.isfinite(value) and value >= 0 for value in (*args.prices, args.temperature, args.budget)):
@@ -292,11 +325,17 @@ def main(argv: list[str] | None = None) -> int:
     key = os.environ.get(args.key_env)
     if not key or args.out is None:
         parser.error("generate requires a populated --key-env and --out")
-    fingerprint = hashlib.sha256(
-        json.dumps(
-            [args.endpoint, args.model, args.temperature, args.no_store, args.prices, [vars(p) for p in prompts]]
-        ).encode("utf-8")
-    ).hexdigest()
+    configuration = [
+        args.endpoint,
+        args.model,
+        args.temperature,
+        args.no_store,
+        args.prices,
+        [vars(p) for p in prompts],
+    ]
+    if args.provider != "openai":
+        configuration.append(args.provider)
+    fingerprint = hashlib.sha256(json.dumps(configuration).encode("utf-8")).hexdigest()
     journal = Journal(args.out.with_suffix(".journal.jsonl"), fingerprint, args.budget)
     try:
         rows = generate(prompts, args, prices, key, journal)
