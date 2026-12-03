@@ -213,3 +213,52 @@ def test_cli_stage_and_finalize_keep_row_order(tmp_path):
 
 def test_the_annotator_is_a_registered_teacher_with_a_key_variable():
     assert TEACHERS[rationale.ANNOTATOR].key_env == "MISTRAL_API_KEY"
+
+
+def test_reuse_comments_matches_on_messages_and_answer_only():
+    prior = [chat("task one"), chat("task two"), chat("task three")]
+    rows = [chat("task two"), chat("task one", "```python\nother = 1\n```"), chat("task three"), chat("new")]
+    assert rationale.reuse_comments(rows, [0, 1, 2, 3], prior, {0: "# one", 1: "# two", 2: "# three"}) == {
+        0: "# two",
+        2: "# three",
+    }
+
+
+def test_annotate_sends_only_rows_without_a_known_comment(tmp_path):
+    rows, replay = rows_and_replay()
+    numbers = rationale.task_row_numbers(rows, replay)
+    send, seen = responder({"task two": [GOOD], "task three": [GOOD]})
+    comments, summary = rationale.annotate(
+        rows,
+        numbers,
+        tmp_path / "j.jsonl",
+        budget=5,
+        key=KEY,
+        workers=1,
+        known={0: "# known", 1: "# replay row, not a task row"},
+        send=send,
+        pause=lambda s: None,
+    )
+    assert comments == {0: "# known", 2: GOOD, 3: GOOD}
+    assert sorted(seen) == ["task three", "task two"]
+    assert summary["reused"] == 1 and summary["annotated_first_try"] == 2 and summary["annotated"] == 3
+
+
+def test_annotate_with_every_comment_known_sends_nothing(tmp_path):
+    rows, replay = rows_and_replay()
+    numbers = rationale.task_row_numbers(rows, replay)
+
+    def refuse(request, timeout):
+        raise AssertionError("no request expected")
+
+    comments, summary = rationale.annotate(
+        rows,
+        numbers,
+        tmp_path / "j.jsonl",
+        budget=5,
+        key=KEY,
+        workers=1,
+        known={n: GOOD for n in numbers},
+        send=refuse,
+    )
+    assert comments == {n: GOOD for n in numbers} and summary["cost_usd"] == 0
