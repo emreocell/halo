@@ -14,6 +14,7 @@ from threading import Lock
 from docs_over_priors.data_pipeline.jsonl import read_jsonl, write_jsonl
 
 NEBIUS_ENDPOINT = "https://api.tokenfactory.nebius.com/v1"
+BASETEN_ENDPOINT = "https://inference.baseten.co/v1"
 MISTRAL_ENDPOINT = "https://api.mistral.ai/v1"
 REQUEST_TIMEOUT_SECONDS = 900
 ATTEMPTS = 6
@@ -33,6 +34,7 @@ class Teacher:
     key_env: str
     input_usd_per_million: float
     output_usd_per_million: float
+    auth_scheme: str = "Bearer"
 
     def cost(self, prompt_tokens: int, completion_tokens: int) -> float:
         return (prompt_tokens * self.input_usd_per_million + completion_tokens * self.output_usd_per_million) / 1e6
@@ -75,7 +77,7 @@ def _send(teacher: Teacher, key: str, body: dict, send: Callable, pause: Callabl
     request = urllib.request.Request(
         f"{teacher.endpoint}/chat/completions", json.dumps(body).encode("utf-8"), {"Content-Type": "application/json"}
     )
-    request.add_unredirected_header("Authorization", f"Bearer {key}")
+    request.add_unredirected_header("Authorization", f"{teacher.auth_scheme} {key}")
     for attempt in range(ATTEMPTS):
         try:
             with send(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
