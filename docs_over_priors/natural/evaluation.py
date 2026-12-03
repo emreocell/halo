@@ -97,6 +97,19 @@ def run(
 ) -> dict:
     """Pass@1 per seed on the gated rows; raises RuntimeError when the gate finds a broken reference."""
     rows, rejected = gated_rows(workers)
+    return run_rows(rows, rejected, options, generate, workers, record=record)
+
+
+def run_rows(
+    rows: list[dict],
+    rejected: dict[str, str],
+    options: Options,
+    generate: Callable[[list[list[dict]], int, int], list[str]],
+    workers: int,
+    *,
+    record: Callable[[dict], None] | None = None,
+) -> dict:
+    """Pass@1 per seed on `rows`, already gated, with `rejected` as the gate's verdict on the other candidates."""
     outcomes: dict[str, list[bool]] = {row["id"]: [] for row in rows}
     statuses: Counter[str] = Counter()
     per_seed = []

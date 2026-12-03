@@ -133,6 +133,32 @@ def build_control_row(row: dict, twin: ItemParts) -> dict:
     }
 
 
+def rebuild_item(row: dict, seed: int, pools: str) -> GeneratedItem:
+    """Regenerate the mutated item and control twin behind `row`, an item of evaluation seed `seed`.
+
+    Raises ValueError when the row lies outside that seed's block or differs from the rebuild.
+    """
+    split, family = row["split"], row["family"]
+    presentation = row["meta"].get("presentation", MODULE)
+    first = attempt_seed(split, seed, FAMILY_ORDER.index(family), 0)
+    if not first <= row["seed"] < first + SEEDS_PER_FAMILY:
+        raise ValueError(f"Item {row['id']!r} is outside evaluation seed {seed}")
+    (function,) = (
+        function
+        for function in split_functions(family, split, presentation, pools)
+        if (function.name, function.library) == (row["function"], row["library"])
+    )
+    generated = generate_item(
+        FAMILIES[family], function, row["seed"], row["meta"]["difficulty"], split_pairs(split, pools), presentation
+    )
+    mismatched = [
+        field for field in ("prompt", "shim_source", "tests") if row[field] != getattr(generated.mutated, field)
+    ]
+    if mismatched:
+        raise ValueError(f"Evaluator rebuild differs from {row['id']!r} in {', '.join(mismatched)}")
+    return generated
+
+
 def _fields(parts: ItemParts) -> dict:
     return {
         "doc": parts.doc,

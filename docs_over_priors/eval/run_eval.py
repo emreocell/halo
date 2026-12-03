@@ -505,13 +505,13 @@ def run_external(
     """Run one external benchmark; an unavailable one is reported as skipped, never as passed."""
     module = EXTERNAL_EVALS[name]
     try:
-        return module.run(module.options_from_args(args), _text_generator(generator), args.workers, record=record)
+        return module.run(module.options_from_args(args), text_generator(generator), args.workers, record=record)
     except code_update_arena.ExternalEvalUnavailable as error:
         _log(f"external eval {name} skipped: {error}")
         return {"status": "skipped", "reason": str(error)}
 
 
-def _text_generator(generator: Generator) -> Callable[[list[list[dict]], int, int], list[str]]:
+def text_generator(generator: Generator) -> Callable[[list[list[dict]], int, int], list[str]]:
     return lambda prompts, seed, max_new_tokens: [c.text for c in generator(prompts, seed, max_new_tokens)]
 
 

@@ -12,17 +12,9 @@ from pathlib import Path
 import modal
 
 from docs_over_priors.build.conflict_filter import check_control
-from docs_over_priors.build.generation import build_control_row
-from docs_over_priors.build.splits import (
-    BOTH_POOLS,
-    FAMILY_ORDER,
-    SEEDS_PER_FAMILY,
-    attempt_seed,
-    split_functions,
-    split_pairs,
-)
-from docs_over_priors.catalog import FAMILIES, GeneratedItem, generate_item
-from docs_over_priors.catalog.in_place import MODULE
+from docs_over_priors.build.generation import build_control_row, rebuild_item
+from docs_over_priors.build.splits import BOTH_POOLS
+from docs_over_priors.catalog import GeneratedItem
 from docs_over_priors.data_pipeline.jsonl import read_jsonl, write_jsonl
 from docs_over_priors.eval import code_update_arena as cua
 from docs_over_priors.eval import run_eval
@@ -55,28 +47,6 @@ def require_linux_container() -> None:
         raise RuntimeError("Run hosted evaluation in the Modal Linux container")
 
 
-def build_twin_pair(row: dict, seed: int, pools: str) -> GeneratedItem:
-    split, family = row["split"], row["family"]
-    presentation = row["meta"].get("presentation", MODULE)
-    first = attempt_seed(split, seed, FAMILY_ORDER.index(family), 0)
-    if not first <= row["seed"] < first + SEEDS_PER_FAMILY:
-        raise ValueError(f"Item {row['id']!r} is outside evaluation seed {seed}")
-    (function,) = (
-        function
-        for function in split_functions(family, split, presentation, pools)
-        if (function.name, function.library) == (row["function"], row["library"])
-    )
-    generated = generate_item(
-        FAMILIES[family], function, row["seed"], row["meta"]["difficulty"], split_pairs(split, pools), presentation
-    )
-    mismatched = [
-        field for field in ("prompt", "shim_source", "tests") if row[field] != getattr(generated.mutated, field)
-    ]
-    if mismatched:
-        raise ValueError(f"Evaluator rebuild differs from {row['id']!r} in {', '.join(mismatched)}")
-    return generated
-
-
 @app.function(image=image, cpu=WORKERS, memory=32768, timeout=1800, block_network=True)
 def validate_control_twins(pairs: list[tuple[dict, GeneratedItem]]) -> tuple[list[dict], dict[str, int]]:
     """Keep twins whose trusted reference solution passes in the evaluation container."""
@@ -100,7 +70,7 @@ def prepare_own(own_items: str, output_path: str, seed: int = 0, pools: str = BO
     if not items or any(row["control"] or row["split"] != "eval" for row in items):
         raise ValueError("Expected the mutated rows of one evaluation seed")
     # Rebuild with the input file's catalog dependencies and execute the references remotely.
-    pairs = [(row, build_twin_pair(row, seed, pools)) for row in items]
+    pairs = [(row, rebuild_item(row, seed, pools)) for row in items]
     controls, rejected = validate_control_twins.remote(pairs)
     write_jsonl(Path(output_path), [*items, *controls])
     sys.stdout.write(
