@@ -1107,7 +1107,8 @@ class GeneralAwareGenerator(ScriptedGenerator):
     def __init__(self, answers_by_seed):
         super().__init__(answers_by_seed)
         self.replies = {
-            chat_prompt(task)[1]["content"]: reference_answer(task.reference_solution) for task in load_tasks("eval")
+            chat_prompt(task.prompt, task.signature)[1]["content"]: reference_answer(task.reference_solution)
+            for task in load_tasks("eval")
         }
 
     def __call__(self, prompts, seed, max_new_tokens=None):

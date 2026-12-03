@@ -129,7 +129,7 @@ def test_cli_exports_the_pipeline_chat_and_scoring_formats(tmp_path):
     for row, task in zip(sft_rows, replay, strict=True):
         assert set(row) == {"prompt"}
         system, user, assistant = row["prompt"]
-        assert [system, user] == chat_prompt(task)
+        assert [system, user] == chat_prompt(task.prompt, task.signature)
         assert system == {"role": "system", "content": SYSTEM_MESSAGE}
         assert f"`{task.signature}`" in user["content"]
         assert "Answer with a single ```python code block." in user["content"]
@@ -142,7 +142,7 @@ def test_cli_exports_the_pipeline_chat_and_scoring_formats(tmp_path):
             "id": task.id,
             "category": task.category,
             "difficulty": task.difficulty,
-            "prompt": chat_prompt(task),
+            "prompt": chat_prompt(task.prompt, task.signature),
             "shim_source": "",
             "tests": task.tests,
         }
