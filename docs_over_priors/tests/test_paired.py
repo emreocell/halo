@@ -134,6 +134,32 @@ def test_files_from_before_the_sample_index_count_as_one_sample_and_repeats_are_
         paired.collect_metrics([synthetic("x", True), synthetic("x", False)])
 
 
+def passing(benchmark: str, item: str, passed: bool, *, seed: int | None = None, sample: int = 0) -> dict:
+    row = {"benchmark": benchmark, "id": item, "sample": sample, "passed": passed, "status": "x"}
+    return row if seed is None else {**row, "seed": seed}
+
+
+def test_pass_fail_external_slices_are_paired_per_seed_and_item_and_left_out_of_the_synthetic_slices():
+    first = [passing("general", "g", False, seed=0), passing("general", "g", True, seed=1)]
+    first += [passing("natural", "n", False, seed=0), passing("humaneval", "HumanEval/1", False)]
+    second = [passing("general", "g", True, seed=0), passing("general", "g", True, seed=1)]
+    second += [passing("natural", "n", True, seed=0), passing("humaneval", "HumanEval/1", True)]
+    report = paired.compare_runs(first, second)
+    assert sorted(report) == ["general", "humaneval", "natural"]
+    assert report["general"]["n"] == 2 and report["general"]["difference"] == 0.5
+    assert (report["general"]["b_better"], report["general"]["a_better"]) == (1, 0)
+    assert report["humaneval"]["test"] == "mcnemar_exact" and report["natural"]["difference"] == 1.0
+
+
+def test_several_samples_of_a_pass_fail_item_are_averaged_and_a_repeated_sample_is_refused():
+    first = [passing("humaneval", "HumanEval/1", False, sample=index) for index in range(3)]
+    second = [passing("humaneval", "HumanEval/1", index > 0, sample=index) for index in range(3)]
+    entry = paired.compare_runs(first, second)["humaneval"]
+    assert entry["samples"] == {"a": 3, "b": 3} and math.isclose(entry["difference"], 2 / 3)
+    with pytest.raises(ValueError, match="repeats"):
+        paired.collect_metrics([passing("general", "g", True, seed=0), passing("general", "g", False, seed=0)])
+
+
 def test_the_cli_prints_the_table_or_json_and_refuses_files_with_nothing_in_common(tmp_path, capsys):
     first, second = tmp_path / "a.jsonl", tmp_path / "b.jsonl"
     first.write_text("".join(json.dumps(row) + "\n" for row in [cua("a", True), cua("b", False)]), encoding="utf-8")

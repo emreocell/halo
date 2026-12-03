@@ -3,7 +3,8 @@
     python -m docs_over_priors.eval.paired --a base.jsonl --b tuned.jsonl
 
 The difference is b minus a. A metric with one sample per item gets an exact McNemar test; one with several gets
-a sign test and a sign-flip permutation test on the per-item means.
+a sign test and a sign-flip permutation test on the per-item means. The pass/fail external slices (natural, general,
+HumanEval) are paired per seed and item like the synthetic slices.
 """
 
 import argparse
@@ -17,11 +18,14 @@ from pathlib import Path
 
 from docs_over_priors.catalog.in_place import MODULE
 from docs_over_priors.data_pipeline.jsonl import read_jsonl
+from docs_over_priors.eval import general_slice, humaneval
 from docs_over_priors.eval.code_update_arena import WILSON_Z
+from docs_over_priors.natural import evaluation as natural_evaluation
 
 DEFAULT_RESAMPLES = 100_000
 CUA_BENCHMARK = "code_update_arena"
 CUA_CONDITIONS = ("documented", "undocumented")
+PASS_BENCHMARKS = (general_slice.NAME, humaneval.NAME, natural_evaluation.NAME)
 # Float noise between equal per-item means must not split one magnitude into two.
 MAGNITUDE_DIGITS = 9
 
@@ -36,26 +40,37 @@ def _add(metrics: Metrics, name: str, key: tuple, values: list[float]) -> None:
     items[key] = values
 
 
+def _require_distinct_samples(samples: list[dict], label: str) -> None:
+    indices = [sample.get("sample", 0) for sample in samples]
+    if len(set(indices)) != len(indices):
+        raise ValueError(f"{label}: a sample index repeats")
+
+
 def collect_metrics(rows: list[dict]) -> Metrics:
-    """Per-item sample values of the synthetic slices and, per condition, of CodeUpdateArena.
+    """Per-item sample values of the synthetic slices, of each pass/fail external slice and, per condition, of
+    CodeUpdateArena.
 
     UPass leaves out the samples whose stale run timed out or crashed; an item with none left has no UPass value.
     """
     metrics: Metrics = {}
     cua: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    passes: dict[tuple, list[dict]] = defaultdict(list)
     for row in rows:
         if row.get("benchmark") == CUA_BENCHMARK:
             cua[row["condition"], row["id"]].append(row)
+        elif row.get("benchmark") in PASS_BENCHMARKS:
+            passes[row["benchmark"], row.get("seed"), row["id"]].append(row)
         elif "outcomes" in row and "control" in row:
             kind = "control" if row["control"] else "mutated"
             values = [float(outcome) for outcome in row["outcomes"]]
             key = (row["seed"], row["id"])
             _add(metrics, kind, key, values)
             _add(metrics, f"{kind}_{row.get('presentation', MODULE)}", key, values)
+    for (benchmark, seed, item), samples in passes.items():
+        _require_distinct_samples(samples, f"{benchmark} {item}")
+        _add(metrics, benchmark, (seed, item), [float(row["passed"]) for row in samples])
     for (condition, item), samples in cua.items():
-        indices = [sample.get("sample", 0) for sample in samples]
-        if len(set(indices)) != len(indices):
-            raise ValueError(f"cua {condition} {item}: a sample index repeats")
+        _require_distinct_samples(samples, f"cua {condition} {item}")
         _add(metrics, f"cua_{condition}_new_env_pass", (item,), [float(row["new_all"]) for row in samples])
         decided = [float(row["upass"]) for row in samples if not row.get("stale_unrun")]
         if decided:

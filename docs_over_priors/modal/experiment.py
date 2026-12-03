@@ -264,17 +264,21 @@ def count_lines(path: Path) -> int:
 class CostLine:
     label: str
     gpu_seconds: float
+    gpu: str = "H100"
+    usd_per_hour: float = H100_USD_PER_HOUR
 
     @property
     def usd(self) -> float:
-        return self.gpu_seconds / 3600 * H100_USD_PER_HOUR
+        return self.gpu_seconds / 3600 * self.usd_per_hour
 
 
 def format_estimate(lines: Sequence[CostLine]) -> str:
-    rows = [f"  {line.label:<14}{line.gpu_seconds / 60:>7.1f} min H100  ~{line.usd:>5.2f} USD" for line in lines]
+    rows = [
+        f"  {line.label:<14}{line.gpu_seconds / 60:>7.1f} min {line.gpu:<5} ~{line.usd:>5.2f} USD" for line in lines
+    ]
     total = sum(line.usd for line in lines)
     return "\n".join(
-        ["estimated cost (H100 at list price, rough):", *rows, f"  {'total':<14}{'':>20}  ~{total:>5.2f} USD"]
+        ["estimated cost (GPU at list price, rough):", *rows, f"  {'total':<14}{'':>20}  ~{total:>5.2f} USD"]
     )
 
 
@@ -526,10 +530,13 @@ class Experiment:
     def _hit_rate_limit(log: Path, offset: int) -> bool:
         return RATE_LIMIT_MESSAGE in log.read_bytes()[offset:].decode("utf-8", errors="replace")
 
-    def modal_argv(self, *arguments: str) -> list[str]:
-        """A Modal command through the key wrapper, the only way a Modal credential reaches a process."""
+    def keyed_argv(self, *arguments: str) -> list[str]:
+        """A command through the key wrapper, the only way a Modal or Hugging Face credential reaches a process."""
         shell = shutil.which("pwsh") or "pwsh"
-        return [shell, "-NoProfile", "-File", str(self.settings.keys_script), "run", "modal", *arguments]
+        return [shell, "-NoProfile", "-File", str(self.settings.keys_script), "run", *arguments]
+
+    def modal_argv(self, *arguments: str) -> list[str]:
+        return self.keyed_argv("modal", *arguments)
 
     def modal_script(self, script: str, *arguments: str) -> list[str]:
         folder = self.settings.modal_scripts
@@ -545,7 +552,16 @@ class Experiment:
             self.step(
                 "datasets",
                 [pipeline / name for name in (OFFLINE_GRPO_FILE, REJECTION_SFT_FILE, REFERENCE_SFT_FILE)],
-                lambda: self.execute("datasets", self._datasets_argv(item_files, eval_files)),
+                lambda: self.execute(
+                    "datasets",
+                    self.datasets_argv(
+                        item_files,
+                        eval_files,
+                        workspace.path("samples.jsonl"),
+                        workspace.path("scores.jsonl"),
+                        pipeline,
+                    ),
+                ),
             )
         else:
             self.step(
@@ -697,14 +713,16 @@ class Experiment:
             ),
         )
 
-    def _datasets_argv(self, item_files: list[Path], eval_files: list[Path]) -> list[str]:
-        settings, workspace = self.settings, self.workspace
+    def datasets_argv(
+        self, item_files: list[Path], eval_files: list[Path], samples: Path, scores: Path, out_dir: Path
+    ) -> list[str]:
+        settings = self.settings
         return [
             sys.executable, "-m", "docs_over_priors.data_pipeline", "datasets",
             "--items", *map(str, item_files),
-            "--samples", str(workspace.path("samples.jsonl")),
-            "--scores", str(workspace.path("scores.jsonl")),
-            "--out-dir", str(workspace.path("pipeline")),
+            "--samples", str(samples),
+            "--scores", str(scores),
+            "--out-dir", str(out_dir),
             "--eval-items", *map(str, eval_files),
             "--max-per-prompt", str(settings.max_per_prompt),
             "--easy-max-per-prompt", str(settings.easy_max_per_prompt),
