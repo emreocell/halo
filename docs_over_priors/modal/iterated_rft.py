@@ -1,4 +1,4 @@
-"""Iterated rejection fine-tuning, the Docs-over-Priors final recipe, as one resumable command.
+r"""Iterated rejection fine-tuning, the Docs-over-Priors final recipe, as one resumable command.
 
 Round 1 samples the base model on the train prompts, round r > 1 samples the adapter of round r - 1 on the same
 prompts. Each round scores its samples in the Modal score_batch container, mixes its replay file into its RFT rows and
@@ -8,6 +8,17 @@ by item. Outputs, logs and markers share one results folder outside the reposito
 arguments skips every finished stage.
 
     python -m docs_over_priors.modal.iterated_rft --name final-recipe --replay general_sft.jsonl general_sft_v2.jsonl
+
+The submitted model ("wide-rationale") adds a final stage to the last round, from two published files and no API key:
+`--teacher-rows` appends verified teacher rows to the round's RFT rows before the replay is mixed in, and `--rationale`
+then prefixes each answer it knows with its rationale comment (see `docs_over_priors.modal.final_rows`). A file made
+for other items is refused before the first GPU stage, and the manifest records the sha256 of each file:
+
+    python -m docs_over_priors.modal.iterated_rft --name final-recipe \
+        --replay general_sft.jsonl general_sft_v2.jsonl \
+        --teacher-rows teacher_rows.jsonl --rationale rationale_annotations.jsonl
+
+`docs_over_priors.distill` lists the commands that wrote the two files from the teacher API.
 """
 
 import argparse
@@ -24,13 +35,15 @@ from docs_over_priors.build.generation import MIXED, PRESENTATION_CHOICES
 from docs_over_priors.build.splits import BOTH_POOLS, POOL_CHOICES
 from docs_over_priors.catalog import LEVELS
 from docs_over_priors.data_pipeline.cli import REJECTION_SFT_FILE
-from docs_over_priors.data_pipeline.jsonl import read_jsonl
+from docs_over_priors.data_pipeline.jsonl import read_jsonl, write_jsonl
+from docs_over_priors.data_pipeline.records import load_items
 from docs_over_priors.eval import general_slice, humaneval
 from docs_over_priors.eval.paired import compare_runs, format_report
 from docs_over_priors.eval.run_eval import EXTERNAL_EVALS, ExternalNames
 from docs_over_priors.eval.settings import DEFAULT_BATCH_SIZE, DEFAULT_ITEMS, DEFAULT_SEEDS
 from docs_over_priors.hf_jobs.stages import ARTIFACT_URI
 from docs_over_priors.modal import experiment as exp
+from docs_over_priors.modal import final_rows
 from docs_over_priors.modal.experiment_errors import ExperimentError, StepFailed
 from docs_over_priors.modal.experiment_workspace import file_digest, validate_extra_sft
 from docs_over_priors.modal.replay_datasets import finalize_datasets, load_replay_rows
@@ -46,6 +59,7 @@ HF_CLIENT = (
     "docs_over_priors.hf_jobs",
 )
 RFT_METHOD = "rft"
+FINAL_REPORT = "final_stage.json"
 BASE_LABEL = "base"
 MODAL_SAMPLER, HF_SAMPLER = "modal", "hf"
 RECIPE_EXTERNAL = (exp.EXTERNAL_EVAL, exp.NATURAL_EVAL, general_slice.NAME, humaneval.NAME)
@@ -90,6 +104,9 @@ class RecipeSettings:
     eval_timeout: int
     max_job_cost: float
     estimate_only: bool = False
+    teacher_rows: Path | None = None  # appended to the last round's RFT rows
+    rationale: Path | None = None  # comments for the last round's non-replay answers
+    rationale_min_coverage: float = final_rows.DEFAULT_MIN_COVERAGE
 
     @property
     def round_numbers(self) -> range:
@@ -109,8 +126,21 @@ class RecipeSettings:
             for number, path in zip(self.round_numbers, self.replays, strict=True)
         ]
 
+    def final_stage_manifest(self) -> dict:
+        """Name and content hash of each final-stage file; empty when the recipe has no final stage."""
+        entries = {
+            key: {"name": path.name, "sha256": file_digest(path)}
+            for key, path in (("teacher_rows", self.teacher_rows), ("rationale", self.rationale))
+            if path
+        }
+        if self.rationale:
+            entries["rationale"]["min_coverage"] = self.rationale_min_coverage
+        return entries
+
     def manifest(self) -> dict:
         extra = {"replay_by_round": self.replay_by_round()} if self.replay_differs_by_round else {}
+        if final_stage := self.final_stage_manifest():
+            extra["final_stage"] = final_stage
         return {
             **self.experiment.manifest(),
             "rounds": self.rounds,
@@ -163,6 +193,13 @@ def settings_from_args(args: argparse.Namespace) -> RecipeSettings:
             raise ExperimentError(f"--replay {path.name} holds no rows")
     if args.eval_batch_size < 1 or args.max_job_cost <= 0:
         raise ExperimentError("--eval-batch-size and --max-job-cost must be positive")
+    if not 0 < args.rationale_min_coverage <= 1:
+        raise ExperimentError("--rationale-min-coverage must be in (0, 1]")
+    final_files = {
+        flag: final_rows.resolve_input(path, flag)
+        for flag, path in (("--teacher-rows", args.teacher_rows), ("--rationale", args.rationale))
+        if path
+    }
     for stage, flavor, timeout in (
         ("train", args.train_flavor, args.train_timeout),
         ("sample", args.sample_flavor, args.sample_timeout),
@@ -186,6 +223,9 @@ def settings_from_args(args: argparse.Namespace) -> RecipeSettings:
         eval_timeout=args.eval_timeout,
         max_job_cost=args.max_job_cost,
         estimate_only=args.estimate_only,
+        teacher_rows=final_files.get("--teacher-rows"),
+        rationale=final_files.get("--rationale"),
+        rationale_min_coverage=args.rationale_min_coverage,
     )
 
 
@@ -213,6 +253,7 @@ class IteratedRft(exp.Experiment):
         self.workspace.bind(recipe.manifest())
         self._guard_cost(costs)
         item_files = self._generate_items()
+        self._check_final_files(item_files)
         eval_files = self._generate_eval_items()
         prompts = self._write_prompts(item_files)
         # The base eval needs nothing from the rounds, so it runs beside them.
@@ -256,6 +297,25 @@ class IteratedRft(exp.Experiment):
         Every stage of the round carries it as its marker token, so a retrained adapter redoes the rounds after it.
         """
         return BASE_LABEL if number == 1 else self.adapter_uri(number - 1)
+
+    def _check_final_files(self, item_files: list[Path]) -> None:
+        """Refuse a final-stage file made for other items before any GPU stage has run."""
+        recipe = self.recipe
+        if recipe.teacher_rows or recipe.rationale:
+            items = load_items(item_files)
+            if recipe.teacher_rows:
+                final_rows.load_teacher_rows(recipe.teacher_rows, items)
+            if recipe.rationale:
+                final_rows.load_annotations(recipe.rationale, items)
+
+    def _has_comments(self, number: int) -> bool:
+        return number == self.recipe.rounds and self.recipe.rationale is not None
+
+    def train_dataset(self, number: int) -> Path:
+        """The file round `number` trains on: its finalized rows, or the annotated ones when the last round has comments."""
+        if self._has_comments(number):
+            return self.round_path(number, "final", REJECTION_SFT_FILE)
+        return self.round_path(number, "datasets", REJECTION_SFT_FILE)
 
     def _write_prompts(self, item_files: list[Path]) -> Path:
         prompts = self.workspace.path("prompts.jsonl")
@@ -321,11 +381,20 @@ class IteratedRft(exp.Experiment):
             ),
             token,
         )
+        last = number == self.recipe.rounds
+        teachers = self.round_path(number, "teachers")
+        if last and self.recipe.teacher_rows:
+            self.step(
+                f"teachers-r{number}",
+                [teachers / REJECTION_SFT_FILE],
+                lambda: self._add_teacher_rows(pipeline, teachers, item_files),
+                token,
+            )
         self.step(
             f"finalize-r{number}",
             [datasets / REJECTION_SFT_FILE],
             lambda: finalize_datasets(
-                pipeline,
+                teachers if last and self.recipe.teacher_rows else pipeline,
                 datasets,
                 [REJECTION_SFT_FILE],
                 eval_files=eval_files,
@@ -335,13 +404,42 @@ class IteratedRft(exp.Experiment):
             ),
             token,
         )
+        if self._has_comments(number):
+            final = self.train_dataset(number).parent
+            self.step(
+                f"rationale-r{number}",
+                [final / REJECTION_SFT_FILE, final / FINAL_REPORT],
+                lambda: self._annotate(number, datasets / REJECTION_SFT_FILE, final, item_files),
+                token,
+            )
         summary, adapter = self.round_path(number, "training_summary.json"), self.round_path(number, "adapter.txt")
         self.step(
             f"train-r{number}",
             [summary, adapter],
-            lambda: self._train(number, datasets / REJECTION_SFT_FILE, summary, adapter),
+            lambda: self._train(number, self.train_dataset(number), summary, adapter),
             token,
         )
+
+    def _add_teacher_rows(self, pipeline: Path, target: Path, item_files: list[Path]) -> None:
+        """Write the round's RFT rows followed by the teacher rows, in the file's order."""
+        teacher_rows = final_rows.load_teacher_rows(self.recipe.teacher_rows, load_items(item_files))
+        rows = [*read_jsonl(pipeline / REJECTION_SFT_FILE), *teacher_rows]
+        write_jsonl(target / REJECTION_SFT_FILE, rows)
+        self.say(f"teacher rows appended: {len(teacher_rows)} to {len(rows) - len(teacher_rows)} RFT rows")
+
+    def _annotate(self, number: int, dataset: Path, target: Path, item_files: list[Path]) -> None:
+        """Write the finalized rows with every known answer prefixed by its comment, and what matched."""
+        recipe = self.recipe
+        annotations = final_rows.load_annotations(recipe.rationale, load_items(item_files))
+        replay_rows = load_replay_rows([recipe.replay_for(number)], set())
+        rows, report = final_rows.annotate_rows(
+            read_jsonl(dataset), replay_rows, annotations, recipe.rationale_min_coverage
+        )
+        write_jsonl(target / REJECTION_SFT_FILE, rows)
+        digest = file_digest(target / REJECTION_SFT_FILE)
+        report = {**report, "rows": len(rows), "sha256": digest, **recipe.final_stage_manifest()}
+        (target / FINAL_REPORT).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        self.say(f"rationale: {report['annotated']} of {report['task_rows']} answers annotated, sha256 {digest}")
 
     def _sample(self, number: int, prompts: Path, samples: Path, token: str) -> None:
         settings, recipe = self.settings, self.recipe
@@ -549,11 +647,13 @@ class IteratedRft(exp.Experiment):
 
     def _train_rows(self, number: int, token: str | None) -> int:
         """The finalized dataset's rows once it exists, else the pilots' rows per prompt plus every replay row."""
-        dataset = self.round_path(number, "datasets", REJECTION_SFT_FILE)
-        if token is not None and self.workspace.is_done(f"finalize-r{number}", token) and dataset.is_file():
+        recipe, dataset = self.recipe, self.train_dataset(number)
+        last_step = f"rationale-r{number}" if self._has_comments(number) else f"finalize-r{number}"
+        if token is not None and self.workspace.is_done(last_step, token) and dataset.is_file():
             return exp.count_lines(dataset)
         task_rows = self.settings.total_items * exp.ROWS_PER_PROMPT_ESTIMATE[RFT_METHOD]
-        return round(task_rows) + exp.count_lines(self.recipe.replay_for(number))
+        teacher_rows = exp.count_lines(recipe.teacher_rows) if number == recipe.rounds and recipe.teacher_rows else 0
+        return round(task_rows) + teacher_rows + exp.count_lines(recipe.replay_for(number))
 
     def finish(self) -> None:
         """Leave the step timings and the approximate GPU spend of the finished stages in `summary.json`."""
@@ -631,6 +731,26 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sample-timeout", type=int, default=3600, help="seconds allowed to each HF sampling job")
     parser.add_argument("--eval-timeout", type=int, default=14400, help="seconds allowed to each eval job")
     parser.add_argument("--max-job-cost", type=float, default=25.0, help="USD cap the HF CLI checks for every job")
+    parser.add_argument(
+        "--teacher-rows",
+        type=Path,
+        metavar="FILE",
+        help="verified teacher rows (JSONL of id, teacher, prompt) appended to the last round's RFT rows; refused "
+        "unless every row is a chat for one of this run's train items",
+    )
+    parser.add_argument(
+        "--rationale",
+        type=Path,
+        metavar="FILE",
+        help="rationale comments (JSONL of id, prompt_sha256, row_sha256, comment) prefixed to the last round's "
+        "non-replay answers they were written for",
+    )
+    parser.add_argument(
+        "--rationale-min-coverage",
+        type=float,
+        default=final_rows.DEFAULT_MIN_COVERAGE,
+        help="smallest share of the last round's non-replay answers --rationale must annotate",
+    )
     parser.add_argument("--estimate-only", action="store_true", help="print the cost of the pending stages and stop")
     parser.add_argument("--yes", action="store_true", help="accept a cost estimate above the confirmation threshold")
     return parser
