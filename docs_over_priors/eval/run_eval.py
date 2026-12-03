@@ -37,7 +37,7 @@ from docs_over_priors.catalog import LEVELS
 from docs_over_priors.catalog.in_place import MODULE, PRESENTATIONS
 from docs_over_priors.catalog.prompts import SYSTEM_MESSAGE
 from docs_over_priors.data_pipeline.jsonl import write_jsonl
-from docs_over_priors.eval import code_update_arena, general_slice, humaneval
+from docs_over_priors.eval import code_update_arena, general_slice, gsm8k, humaneval, mbpp_test
 from docs_over_priors.eval.breakdown import Rate, pooled
 from docs_over_priors.eval.hf_generation import Completion, HfGenerator, RenderingError
 from docs_over_priors.eval.settings import (
@@ -56,6 +56,8 @@ EXTERNAL_EVALS = {
     natural_evaluation.NAME: natural_evaluation,
     general_slice.NAME: general_slice,
     humaneval.NAME: humaneval,
+    mbpp_test.NAME: mbpp_test,
+    gsm8k.NAME: gsm8k,
 }
 EXTERNAL_UNAVAILABLE_EXIT_CODE = 3
 MAIN_STAGE = "main"
@@ -219,16 +221,23 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         action=ExternalNames,
         default=[],
         help=(
-            "also run evaluation-only benchmarks, comma-separated or repeated: "
-            f"{', '.join(sorted(EXTERNAL_EVALS))} (code_update_arena and humaneval download their data; "
-            "natural and general need no network)"
+            f"also run evaluation-only benchmarks, comma-separated or repeated: {', '.join(sorted(EXTERNAL_EVALS))}"
         ),
     )
+    parser.add_argument("--external-only", action="store_true", help="skip all synthetic Docs-over-Priors slices")
     code_update_arena.add_arguments(parser)
     natural_evaluation.add_arguments(parser)
     general_slice.add_arguments(parser)
     humaneval.add_arguments(parser)
+    mbpp_test.add_arguments(parser)
+    gsm8k.add_arguments(parser)
     args = parser.parse_args(argv)
+    if args.external_only and not args.external:
+        parser.error("--external-only needs --external")
+    if not 1 <= args.gsm8k_n <= gsm8k.DATASET.size:
+        parser.error(f"--gsm8k-n must be between 1 and {gsm8k.DATASET.size}")
+    if min(args.mbpp_test_max_new_tokens, args.gsm8k_max_new_tokens) < 1:
+        parser.error("external token limits must be positive")
     if len(set(args.seeds)) != len(args.seeds) or min(args.seeds) < 0:
         parser.error("--seeds must be distinct non-negative integers")
     if args.adapter_label is not None and args.adapter is None:
@@ -556,25 +565,32 @@ def main(argv: list[str] | None = None, *, load_generator=load_hf_generator, bui
         adapter=args.adapter,
         adapter_name=args.adapter_label or (None if args.adapter is None else str(args.adapter)),
     )
-    if settings.pools != STDLIB:
+    if mbpp_test.NAME in args.external:
+        require_container("MBPP test items")
+    if not args.external_only and settings.pools != STDLIB:
         # Building the items already runs the reference and naive solutions, so the check precedes everything.
         require_container()
-    item_sets = build_item_sets(settings, build_rows)
+    item_sets = {} if args.external_only else build_item_sets(settings, build_rows)
     started = time.monotonic()
     generator = load_generator(settings)
     _log(f"model loaded in {time.monotonic() - started:.0f}s")
     result, rows = run_evaluation(settings, generator, item_sets)
+    if args.external_only:
+        result = {"settings": {**result["settings"], "items": 0, "external_only": True}}
     path = args.out or default_output_path(args)
     # Throughput of the main evaluation alone; external benchmarks add their own generation afterwards.
     result |= {"generation": generator.describe(), "external": {}}
     external = result["external"]
-    stages = {MAIN_STAGE: COMPLETED, **dict.fromkeys(args.external, PENDING)}
+    stages = dict.fromkeys(args.external, PENDING)
+    if not args.external_only:
+        stages = {MAIN_STAGE: COMPLETED, **stages}
     # Each finished stage is on disk before the next one starts, so a failure there cannot lose it.
     if args.external:
         write_checkpoint(result, stages, None, rows, path, args.completions_out)
     else:
         write_outputs(result, rows, path, args.completions_out)
-    sys.stdout.write(f"{format_report(result)}\n")
+    if not args.external_only:
+        sys.stdout.write(f"{format_report(result)}\n")
     sys.stdout.flush()
     for name in args.external:
         try:
