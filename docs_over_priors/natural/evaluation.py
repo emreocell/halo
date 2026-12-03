@@ -32,7 +32,7 @@ class Options:
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
-    group = parser.add_argument_group("natural update slice (real Python 3.13/3.14 changes)")
+    group = parser.add_argument_group("natural update slice (real Python 3.12 to 3.14 changes)")
     group.add_argument("--natural-max-new-tokens", type=int, default=DEFAULT_MAX_NEW_TOKENS)
 
 
@@ -160,7 +160,7 @@ def format_summary(result: dict) -> str:
     summary = result["pass"]
     seeds = " ".join(f"{rate:.1%}" for rate in summary["per_seed"])
     lines = [
-        f"natural (evaluation only, real Python 3.13/3.14 changes): {result['items']} gated items, "
+        f"natural (evaluation only, real Python 3.12 to 3.14 changes): {result['items']} gated items, "
         f"{len(result['rejected_candidates'])} candidates rejected by the gate",
         f"  pass@1 mean {summary['mean']:.1%} (std {_points(summary['std'])}) seeds [{seeds}]  "
         f"pooled {_describe(summary['pooled'])}",

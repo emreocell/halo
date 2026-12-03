@@ -3,26 +3,18 @@
 Each task carries a reference solution written from the documented change, a naive
 solution written from the API as it was before the change (`naive_habit` names that
 habit), and hidden cases whose expected values were produced by the reference on the
-real release (CPython 3.13 or 3.14, no shim) and are pinned here. Candidates whose
+real release (CPython 3.12, 3.13 or 3.14, no shim) and are pinned here. Candidates whose
 naive solution still passes are kept on purpose: the conflict gate rejects them, and
 the rejection is reported with the slice.
 """
 
-from dataclasses import dataclass
-
-
-@dataclass(frozen=True)
-class NaturalTask:
-    name: str
-    change: str
-    params: tuple[str, ...]
-    scenario: str
-    problem: str
-    reference: str
-    naive: str
-    naive_habit: str
-    cases: tuple[tuple[tuple, object], ...]
-
+from docs_over_priors.natural.task import NaturalTask
+from docs_over_priors.natural.tasks_copy import COPY_TASKS
+from docs_over_priors.natural.tasks_fractions import FRACTION_TASKS
+from docs_over_priors.natural.tasks_numeric import NUMERIC_TASKS
+from docs_over_priors.natural.tasks_objects import OBJECT_TASKS
+from docs_over_priors.natural.tasks_text import TEXT_TASKS
+from docs_over_priors.natural.tasks_typing import TYPING_TASKS
 
 GAUSSIAN_HABIT = "a Gaussian kernel estimate from statistics.NormalDist, the only kernel the standard library had"
 FLOAT_HABIT = "the unfused float expression, rounded after the multiplication and again after the addition"
@@ -31,7 +23,7 @@ SORTED_HABIT = "a list sorted in descending order, which is a valid max-heap but
 MIN_HEAP_HABIT = "the min-heap function of the same name, the only public heap API before 3.14"
 PRECISION_HABIT = "a decimal.Context that sets only the format's precision"
 
-TASKS = (
+CORE_TASKS = (
     NaturalTask(
         name="fused_axpy",
         change="math.fma",
@@ -870,3 +862,5 @@ def int_max_heap_layout(numbers):
         ),
     ),
 )
+
+TASKS = (*CORE_TASKS, *NUMERIC_TASKS, *FRACTION_TASKS, *OBJECT_TASKS, *TYPING_TASKS, *COPY_TASKS, *TEXT_TASKS)
