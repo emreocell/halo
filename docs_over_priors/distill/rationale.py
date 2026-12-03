@@ -1,0 +1,177 @@
+"""Prefix every non-replay answer of an SFT dataset with a short rationale comment written by a hosted model.
+
+The answer's code stays byte-identical apart from the inserted comment lines; replay rows and row order are untouched.
+Annotated answers are untrusted until the Modal scoring container re-verifies them.
+"""
+
+import json
+from collections.abc import Callable
+from pathlib import Path
+
+from docs_over_priors.data_pipeline.groups import load_scores
+from docs_over_priors.distill.teachers import TEACHERS, latest_requests, query_teacher
+
+ANNOTATOR = "mistral-large-4-0"
+MAX_COMMENT_LINES = 2
+MAX_COMMENT_CHARS = 120
+MAX_TOKENS = 2500
+TEMPERATURE = 0.3
+FENCE_OPEN = "```python\n"
+SYSTEM_MESSAGE = (
+    "You write the rationale comment that opens a verified Python answer. Reply with ONLY one or two Python comment "
+    f"lines: each starts with '# ', is at most {MAX_COMMENT_CHARS} characters, and contains no code and no code fence. "
+    "State what the prompt's documentation changed (or 'no change relevant' when the task needs no documentation) "
+    "and how the code follows it; aim for under 110 characters per line. Do not deliberate at length: think for at "
+    "most three short sentences, then write the lines. "
+    "Example: `# Docs: dumps now takes (indent, obj); call follows the new order.`"
+)
+
+
+def row_key(row_prompt: list[dict]) -> str:
+    return json.dumps(row_prompt, sort_keys=True)
+
+
+def task_row_numbers(rows: list[dict], replay_rows: list[dict]) -> list[int]:
+    """Numbers of the rows that are not replay rows, in file order."""
+    replay = {row_key(row["prompt"]) for row in replay_rows}
+    return [number for number, row in enumerate(rows) if row_key(row["prompt"]) not in replay]
+
+
+def annotation_prompt(row: dict) -> list[dict]:
+    """The annotator's messages: the task's own system and user text and the verified answer."""
+    *task, answer = row["prompt"]
+    shown = "\n\n".join(f"[{message['role']}]\n{message['content']}" for message in task)
+    user = f"Task messages:\n{shown}\n\nVerified answer:\n{answer['content']}\n\nWrite the comment lines."
+    return [{"role": "system", "content": SYSTEM_MESSAGE}, {"role": "user", "content": user}]
+
+
+def parse_comment(text: str) -> str | None:
+    """The comment when `text` is one or two `# ` lines of at most MAX_COMMENT_CHARS each, else None."""
+    lines = text.strip().splitlines()
+    if not 1 <= len(lines) <= MAX_COMMENT_LINES:
+        return None
+    if any(not line.startswith("# ") or not line[2:].strip() or len(line) > MAX_COMMENT_CHARS for line in lines):
+        return None
+    return "\n".join(line.rstrip() for line in lines)
+
+
+def insert_comment(answer: str, comment: str) -> str | None:
+    """`answer` with `comment` as the first lines inside its first python fence, or None when it has none."""
+    start = answer.find(FENCE_OPEN)
+    if start < 0:
+        return None
+    end = start + len(FENCE_OPEN)
+    return f"{answer[:end]}{comment}\n{answer[end:]}"
+
+
+def annotate(
+    rows: list[dict],
+    numbers: list[int],
+    journal: Path,
+    *,
+    budget: float,
+    key: str,
+    workers: int,
+    send: Callable | None = None,
+    pause: Callable[[float], None] | None = None,
+) -> tuple[dict[int, str], dict]:
+    """Comments by row number and a summary; a row whose reply is not a valid comment is asked once more.
+
+    Rows still without a valid comment are absent from the result, and the caller keeps them unannotated.
+    """
+    transport = {name: value for name, value in (("send", send), ("pause", pause)) if value is not None}
+    prompts = {number: {"id": f"row-{number}", "prompt": annotation_prompt(rows[number])} for number in numbers}
+    comments: dict[int, str] = {}
+    pending = list(numbers)
+    first_try = 0
+    budget_stop = False
+    for attempt in (0, 1):
+        summary = query_teacher(
+            TEACHERS[ANNOTATOR],
+            [prompts[number] for number in pending],
+            journal,
+            samples=attempt + 1,
+            temperature=TEMPERATURE,
+            max_tokens=MAX_TOKENS,
+            budget=budget,
+            key=key,
+            workers=workers,
+            extra_body={"reasoning_effort": "low"},
+            **transport,
+        )
+        budget_stop = budget_stop or summary["budget_stop"]
+        replies = latest_requests(journal)
+        for number in pending:
+            comment = parse_comment(replies.get((f"row-{number}", attempt), {}).get("text", ""))
+            if comment is not None and insert_comment(rows[number]["prompt"][-1]["content"], comment) is not None:
+                comments[number] = comment
+        pending = [number for number in pending if number not in comments]
+        if attempt == 0:
+            first_try = len(comments)
+        if not pending or budget_stop:
+            break
+    cost = sum(row["cost"] for row in latest_requests(journal).values())
+    return comments, {
+        "task_rows": len(numbers),
+        "annotated_first_try": first_try,
+        "annotated": len(comments),
+        "failed_kept_without_comment": len(numbers) - len(comments),
+        "cost_usd": round(cost, 6),
+        "budget_stop": budget_stop,
+    }
+
+
+def apply_comments(rows: list[dict], comments: dict[int, str]) -> list[dict]:
+    """The rows in their original order with each commented answer rewritten; other rows are the same objects."""
+    result = []
+    for number, row in enumerate(rows):
+        if number not in comments:
+            result.append(row)
+            continue
+        *task, answer = row["prompt"]
+        content = insert_comment(answer["content"], comments[number])
+        if content is None:
+            raise ValueError(f"row {number} has no python fence to hold its comment")
+        result.append({**row, "prompt": [*task, {**answer, "content": content}]})
+    return result
+
+
+def scoring_input(rows: list[dict], numbers: list[int], items: list[dict]) -> tuple[list[dict], dict[int, list]]:
+    """Scoring rows (one per item, its annotated answers as completions) and each row number's (item id, index)."""
+    by_prompt = {row_key(item["prompt"]): item for item in items}
+    completions: dict[str, list[str]] = {}
+    where: dict[int, list] = {}
+    for number in numbers:
+        *task, answer = rows[number]["prompt"]
+        item = by_prompt.get(row_key(task))
+        if item is None:
+            raise ValueError(f"row {number} matches no item prompt")
+        found = completions.setdefault(item["id"], [])
+        where[number] = [item["id"], len(found)]
+        found.append(answer["content"])
+    wanted = {item["id"]: item for item in items if item["id"] in completions}
+    scoring = [
+        {
+            "id": item_id,
+            "shim_source": item["shim_source"],
+            "tests": item["tests"],
+            "completions": completions[item_id],
+        }
+        for item_id, item in wanted.items()
+    ]
+    return scoring, where
+
+
+def drop_unverified(rows: list[dict], where: dict[int, list], scores_path: Path) -> tuple[list[dict], list[int]]:
+    """The rows minus the commented ones that did not pass re-verification, and the dropped row numbers.
+
+    A commented row with no score is dropped too: nothing vouches for it.
+    """
+    scores = load_scores(scores_path)
+    dropped = []
+    for number, (item_id, index) in where.items():
+        passed, _ = scores.get(item_id, {}).get(index, (False, "missing"))
+        if not passed:
+            dropped.append(number)
+    gone = set(dropped)
+    return [row for number, row in enumerate(rows) if number not in gone], sorted(dropped)

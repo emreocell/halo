@@ -124,6 +124,7 @@ def query_teacher(
     budget: float,
     key: str,
     workers: int = WORKERS,
+    extra_body: dict | None = None,
     send: Callable = urllib.request.urlopen,
     pause: Callable[[float], None] = time.sleep,
 ) -> dict:
@@ -131,6 +132,7 @@ def query_teacher(
 
     Each finished request is appended to `journal_path`; a rerun skips journaled successes and counts their cost
     against `budget`. A failed request is journaled with its error and no text, and a rerun sends it again.
+    `extra_body` adds provider fields to every request (for example `reasoning_effort`).
     """
     done = latest_requests(journal_path) if journal_path.exists() else {}
     spend = Spend(budget, sum(row["cost"] for row in done.values()))
@@ -146,6 +148,7 @@ def query_teacher(
             "messages": prompt["prompt"],
             "temperature": temperature,
             "max_tokens": max_tokens,
+            **(extra_body or {}),
         }
         prompt_bytes = sum(len(message["content"].encode("utf-8")) for message in prompt["prompt"])
         reservation = teacher.cost(int(prompt_bytes * TOKENS_PER_BYTE), max_tokens)
