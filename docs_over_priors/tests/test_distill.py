@@ -170,6 +170,7 @@ def test_a_rate_limit_is_retried_then_succeeds(tmp_path):
         pause=lambda seconds: None,
     )
     assert len(attempts) == 3 and summary["errors"] == 0
+    assert summary["rate_limits"] == 2
 
 
 def test_write_answers_keeps_slots_aligned_with_an_empty_string_for_a_missing_sample(tmp_path):
@@ -254,6 +255,20 @@ def test_keep_answers_ignores_failed_and_guard_dropped_answers():
     assert [(a.teacher, a.item_id) for a in selection.keep_answers(answers)] == [("B", "q")]
 
 
+def test_keep_answers_prioritizes_novel_code_and_deduplicates_normalized_code():
+    answers = {
+        "A": [
+            verified("A", "p", 0, code(1)),
+            verified("A", "p", 1, code(2, 40)),
+            verified("A", "p", 2, code(2, 20)),
+            verified("A", "p", 3, code(3, 10)),
+        ],
+    }
+    student_codes = {"p": {selection.normalize_code(code(1, 7))}}
+    kept = selection.keep_answers(answers, student_codes=student_codes)
+    assert [a.sample for a in kept] == [3, 2]
+
+
 def entry(prompts, verified_count):
     return {"prompts": prompts, "verified": verified_count}
 
@@ -332,6 +347,106 @@ def test_select_writes_rows_a_sidecar_with_every_teacher_and_the_combined_file(t
     assert combined[1]["prompt"][0] == {"role": "user", "content": "U"}
     report = json.loads((out / "select_report.json").read_text(encoding="utf-8"))
     assert report["dropped_format"] == 1 and report["kept_per_teacher"] == {models[0]: 1, models[1]: 1}
+
+
+@pytest.mark.parametrize(("nonteacher_rows", "capped"), [(12, True), (30, False)])
+def test_lowpass_preparation_and_merge_keep_exact_messages_and_high_priority_rows(tmp_path, nonteacher_rows, capped):
+    run = tmp_path / "run"
+    teacher = cli.PREFERRED_TEACHER
+    source_prompts = prompts(4)
+    write_jsonl(tmp_path / "prompts.jsonl", source_prompts)
+    write_jsonl(
+        tmp_path / "items.jsonl",
+        (
+            {
+                "id": row["id"],
+                "family": "index_base",
+                "meta": {"difficulty": 3},
+                "split": "train",
+                "control": False,
+                "prompt": [{"role": "user", "content": "stored prompt"}],
+            }
+            for row in source_prompts
+        ),
+    )
+    samples = tmp_path / "samples.jsonl"
+    scores = tmp_path / "scores.jsonl"
+    write_jsonl(samples, ({"id": row["id"], "completions": [code(1)] * 8} for row in source_prompts))
+    write_jsonl(
+        scores,
+        (
+            {"id": row["id"], "index": i, "passed": i < passes, "status": "passed" if i < passes else "failed"}
+            for row, passes in zip(source_prompts, (0, 1, 2, 3), strict=True)
+            for i in range(8)
+        ),
+    )
+    cli.main(
+        [
+            "lowpass",
+            "--items",
+            str(tmp_path / "items.jsonl"),
+            "--prompts",
+            str(tmp_path / "prompts.jsonl"),
+            "--samples",
+            str(samples),
+            "--scores",
+            str(scores),
+            "--out-dir",
+            str(run),
+        ]
+    )
+    assert read_jsonl(run / "lowpass_prompts.jsonl") == source_prompts[1:3]
+    report = json.loads((run / cli.LOWPASS_REPORT).read_text(encoding="utf-8"))
+    assert [(cell["passes"], cell["prompts"]) for cell in report["counts"]] == [(1, 1), (2, 1)]
+
+    write_jsonl(
+        cli.run_file(run, teacher, "answers"),
+        [
+            {"id": "item-1", "completions": [code(2, 7), code(1), ""]},
+            {"id": "item-2", "completions": [code(3), code(4), "prose only"]},
+        ],
+    )
+    write_jsonl(
+        cli.run_file(run, teacher, "scores"),
+        (
+            {"id": row["id"], "index": i, "passed": passed, "status": "passed" if passed else "failed"}
+            for row, verdicts in zip(source_prompts[1:3], ([True, True, False], [True, False, True]), strict=True)
+            for i, passed in enumerate(verdicts)
+        ),
+    )
+    existing = {"prompt": [{"role": "user", "content": "previous prompt"}, {"role": "assistant", "content": code(0)}]}
+    write_jsonl(tmp_path / "old.jsonl", [existing, existing])
+    cli.main(
+        [
+            "select-lowpass",
+            "--items",
+            str(run / "lowpass_items.jsonl"),
+            "--dir",
+            str(run),
+            "--teacher",
+            teacher,
+            "--samples",
+            str(samples),
+            "--scores",
+            str(scores),
+            "--existing-teachers",
+            str(tmp_path / "old.jsonl"),
+            "--nonteacher-rows",
+            str(nonteacher_rows),
+        ]
+    )
+    new = read_jsonl(run / "teacher_rows_lowpass.jsonl")
+    assert [(r["id"], r["teacher"], r["prompt"][-1]["content"]) for r in new] == [
+        ("item-2", teacher, code(3)),
+        ("item-1", teacher, code(2, 7)),
+        ("item-1", teacher, code(1)),
+    ]
+    assert read_jsonl(run / "teacher_rows_all.jsonl") == [existing, *new]
+    capped_path = run / "teacher_rows_capped.jsonl"
+    if capped:
+        assert read_jsonl(capped_path) == [existing, new[0]]
+    else:
+        assert not capped_path.exists()
 
 
 def test_a_rerun_sends_a_failed_request_again_and_the_success_replaces_the_error(tmp_path):

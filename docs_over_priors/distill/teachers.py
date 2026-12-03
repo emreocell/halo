@@ -71,7 +71,7 @@ def final_text(content: object) -> str:
     return OPEN_THINK.sub("", THINK_BLOCK.sub("", content)).strip()
 
 
-def _send(teacher: Teacher, key: str, body: dict, send: Callable, pause: Callable[[float], None]) -> dict:
+def _send(teacher: Teacher, key: str, body: dict, send: Callable, pause: Callable[[float], None], row: dict) -> dict:
     request = urllib.request.Request(
         f"{teacher.endpoint}/chat/completions", json.dumps(body).encode("utf-8"), {"Content-Type": "application/json"}
     )
@@ -83,6 +83,8 @@ def _send(teacher: Teacher, key: str, body: dict, send: Callable, pause: Callabl
         except urllib.error.HTTPError as error:
             status = error.code
             error.close()
+            if status == 429:
+                row["rate_limits"] += 1
             if status not in RETRY_STATUSES or attempt + 1 == ATTEMPTS:
                 raise RuntimeError(f"HTTP {status}") from None
         except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
@@ -154,10 +156,10 @@ def query_teacher(
         except BudgetExhausted:
             stopped.append(True)
             return
-        row = {"id": prompt["id"], "sample": sample, "text": "", "error": "", "cost": 0.0}
+        row = {"id": prompt["id"], "sample": sample, "text": "", "error": "", "cost": 0.0, "rate_limits": 0}
         actual = 0.0
         try:
-            reply = _send(teacher, key, body, send, pause)
+            reply = _send(teacher, key, body, send, pause, row)
             choice = reply["choices"][0]
             usage = reply["usage"]
             actual = teacher.cost(usage["prompt_tokens"], usage["completion_tokens"])
@@ -189,6 +191,7 @@ def query_teacher(
         "requests": len(done),
         "missing": len(prompts) * samples - sum(1 for row in done.values() if not row["error"]),
         "errors": sum(1 for row in done.values() if row["error"]),
+        "rate_limits": sum(row.get("rate_limits", 0) for row in done.values()),
         "empty": sum(1 for row in done.values() if not row["error"] and not row["text"]),
         "truncated": sum(1 for row in done.values() if row.get("finish_reason") == "length"),
         "prompt_tokens": sum(row.get("prompt_tokens", 0) for row in done.values()),
