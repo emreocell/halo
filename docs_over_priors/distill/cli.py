@@ -1,4 +1,4 @@
-"""Command line: hard prompts, teacher queries, probe report and the verified teacher rows.
+"""Command line for student prompt selection, teacher queries and verified teacher rows.
 
 Teacher run files live in one directory as `<slug>.journal.jsonl`, `<slug>.answers.jsonl` (for `data_pipeline
 score-input`) and `<slug>.scores.jsonl` (from `modal/score_batch.py`), where the slug is the model id with `/` as `__`.
@@ -14,6 +14,7 @@ from pathlib import Path
 from docs_over_priors.data_pipeline.groups import join_groups, load_scores
 from docs_over_priors.data_pipeline.jsonl import read_jsonl, write_jsonl
 from docs_over_priors.data_pipeline.records import load_items, load_samples
+from docs_over_priors.data_pipeline.rejection_sft import normalize_code
 from docs_over_priors.data_pipeline.sft_rows import build_sft_row
 from docs_over_priors.distill import rationale, selection
 from docs_over_priors.distill.teachers import TEACHERS, WORKERS, latest_requests, query_teacher, write_answers
@@ -22,6 +23,8 @@ PREFERRED_TEACHER = "mistral-large-4-0"
 DEFAULT_TEMPERATURE = 0.7
 DEFAULT_MAX_TOKENS = 16000
 HARD_REPORT = "hard_report.json"
+LOWPASS_REPORT = "lowpass_report.json"
+LOWPASS_TEACHER_SAMPLES = 3
 
 
 def slug(model: str) -> str:
@@ -67,6 +70,37 @@ def run_hard(args: argparse.Namespace) -> None:
     sys.stdout.write(json.dumps({k: v for k, v in report.items() if k != "probe"}) + "\n")
 
 
+def run_lowpass(args: argparse.Namespace) -> None:
+    items = load_items(args.items)
+    groups = join_groups(items, load_samples(args.samples), load_scores(args.scores))
+    if any(group.size != 8 or group.item["split"] != "train" for group in groups):
+        raise ValueError("expected eight round-2 samples and scores for each train item")
+    lowpass = [group for group in groups if group.passes in (1, 2)]
+    prompts = {row["id"]: row["prompt"] for row in read_jsonl(args.prompts)}
+    counts = Counter((g.item["family"], g.item["meta"]["difficulty"], g.passes) for g in lowpass)
+    median = selection.passing_median_length(groups)
+    report = {
+        "prompts": len(lowpass),
+        "student_passing": sum(group.passes for group in lowpass),
+        "student_median_passing_chars": median,
+        "max_chars": selection.LENGTH_FACTOR * median,
+        "counts": [
+            {"family": family, "difficulty": difficulty, "passes": passes, "prompts": count}
+            for (family, difficulty, passes), count in sorted(counts.items())
+        ],
+    }
+    write_jsonl(
+        args.out_dir / "lowpass_items.jsonl",
+        ({**g.item, "prompt": prompts[g.item["id"]]} for g in lowpass),
+    )
+    write_jsonl(
+        args.out_dir / "lowpass_prompts.jsonl",
+        ({"id": g.item["id"], "prompt": prompts[g.item["id"]]} for g in lowpass),
+    )
+    write_json(args.out_dir / LOWPASS_REPORT, report)
+    sys.stdout.write(json.dumps(report) + "\n")
+
+
 def run_query(args: argparse.Namespace) -> None:
     teacher = TEACHERS[args.teacher]
     key = os.environ.get(teacher.key_env)
@@ -83,15 +117,18 @@ def run_query(args: argparse.Namespace) -> None:
         max_tokens=args.max_tokens,
         budget=args.budget,
         key=key,
+        workers=args.workers,
     )
     write_answers(journal, prompts, args.samples, run_file(args.out_dir, teacher.model, "answers"))
     write_json(args.out_dir / f"{slug(teacher.model)}.report.json", summary)
     sys.stdout.write(json.dumps(summary) + "\n")
 
 
-def score_teachers(args: argparse.Namespace) -> dict[str, list[selection.Answer]]:
+def score_teachers(
+    args: argparse.Namespace, report: str = HARD_REPORT, samples: int | None = None
+) -> dict[str, list[selection.Answer]]:
     items = load_items([args.items])
-    max_chars = json.loads((args.dir / HARD_REPORT).read_text(encoding="utf-8"))["max_chars"]
+    max_chars = json.loads((args.dir / report).read_text(encoding="utf-8"))["max_chars"]
     judged = {}
     for model in args.teacher:
         groups = join_groups(
@@ -99,6 +136,8 @@ def score_teachers(args: argparse.Namespace) -> dict[str, list[selection.Answer]
             load_samples(run_file(args.dir, model, "answers")),
             load_scores(run_file(args.dir, model, "scores")),
         )
+        if samples is not None and any(group.size != samples for group in groups):
+            raise ValueError(f"expected {samples} scored teacher samples per prompt for {model}")
         judged[model] = selection.judge_answers(model, groups, max_chars)
     return judged
 
@@ -208,6 +247,76 @@ def run_rationale_finalize(args: argparse.Namespace) -> None:
     sys.stdout.write(json.dumps(report) + "\n")
 
 
+def row_identity(row: dict) -> tuple[str, str]:
+    prompt = row["prompt"]
+    return json.dumps(prompt[:-1], sort_keys=True), normalize_code(prompt[-1]["content"])
+
+
+def run_select_lowpass(args: argparse.Namespace) -> None:
+    items = load_items([args.items])
+    student_samples = load_samples(args.samples)
+    student_scores = load_scores(args.scores)
+    ids = {item["id"] for item in items}
+    groups = join_groups(items, {i: student_samples[i] for i in ids}, {i: student_scores[i] for i in ids})
+    if any(group.size != 8 or group.passes not in (1, 2) for group in groups):
+        raise ValueError("expected one or two passes per eight student samples")
+    student_codes = {
+        group.item["id"]: {
+            normalize_code(text) for text, passed in zip(group.completions, group.passed, strict=True) if passed
+        }
+        for group in groups
+    }
+    judged = score_teachers(args, LOWPASS_REPORT, LOWPASS_TEACHER_SAMPLES)
+    picked = selection.keep_answers(judged, student_codes=student_codes)
+    picked.sort(key=lambda answer: selection.answer_priority(answer, student_codes))
+    prompts = {item["id"]: item["prompt"] for item in items}
+    existing_by_identity = {row_identity(row): row for row in read_jsonl(args.existing_teachers)}
+    existing = list(existing_by_identity.values())
+    seen = set(existing_by_identity)
+    new = []
+    for answer in picked:
+        row = {
+            **build_sft_row(prompts[answer.item_id], answer.text),
+            "id": answer.item_id,
+            "teacher": answer.teacher,
+        }
+        identity = row_identity(row)
+        if identity not in seen:
+            seen.add(identity)
+            new.append(row)
+
+    all_rows = [*existing, *new]
+    # T / (N + T) <= 15% is equivalent to 17T <= 3N.
+    max_teacher_rows = 3 * args.nonteacher_rows // 17
+    capped = len(all_rows) > max_teacher_rows
+    if capped and len(existing) > max_teacher_rows:
+        raise ValueError("existing teacher rows alone exceed 15% of the dataset")
+    write_jsonl(args.dir / "teacher_rows_lowpass.jsonl", new)
+    write_jsonl(args.dir / "teacher_rows_all.jsonl", all_rows)
+    if capped:
+        write_jsonl(args.dir / "teacher_rows_capped.jsonl", all_rows[:max_teacher_rows])
+
+    coverage = selection.coverage(judged)
+    summary = {
+        "existing_teacher_rows": len(existing),
+        "new_teacher_rows": len(new),
+        "new_prompts_covered": len({row["id"] for row in new}),
+        "new_rows_different_from_student": sum(
+            normalize_code(row["prompt"][-1]["content"]) not in student_codes[row["id"]] for row in new
+        ),
+        "teacher_rows": len(all_rows),
+        "dataset_rows": args.nonteacher_rows + len(all_rows),
+        "teacher_share": len(all_rows) / (args.nonteacher_rows + len(all_rows)),
+        "capped_teacher_rows": max_teacher_rows if capped else None,
+        "per_teacher": {
+            model: {**entry, "prompts": len(entry["prompts"]), "nonempty_answers": len(judged[model])}
+            for model, entry in coverage.items()
+        },
+    }
+    write_json(args.dir / "select_report.json", summary)
+    sys.stdout.write(json.dumps(summary, indent=2) + "\n")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m docs_over_priors.distill", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -222,6 +331,16 @@ def build_parser() -> argparse.ArgumentParser:
     hard.add_argument("--seed", type=int, default=0)
     hard.set_defaults(handler=run_hard)
 
+    lowpass = commands.add_parser(
+        "lowpass", help="find train prompts with one or two of eight passing student samples"
+    )
+    lowpass.add_argument("--items", type=Path, nargs="+", required=True)
+    lowpass.add_argument("--prompts", type=Path, required=True, help="the prompts the student saw")
+    lowpass.add_argument("--samples", type=Path, required=True)
+    lowpass.add_argument("--scores", type=Path, required=True)
+    lowpass.add_argument("--out-dir", type=Path, required=True)
+    lowpass.set_defaults(handler=run_lowpass)
+
     query = commands.add_parser("query", help="sample one teacher on a prompt file, journaled and spend-capped")
     query.add_argument("--teacher", choices=sorted(TEACHERS), required=True)
     query.add_argument("--prompts", type=Path, required=True)
@@ -230,11 +349,13 @@ def build_parser() -> argparse.ArgumentParser:
     query.add_argument("--budget", type=float, required=True, help="USD cap for this teacher, journal included")
     query.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE)
     query.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
+    query.add_argument("--workers", type=int, default=WORKERS)
     query.set_defaults(handler=run_query)
 
     for name, handler, helptext in (
         ("probe-report", run_probe_report, "verified passes, cost and union coverage per teacher"),
         ("select", run_select, "keep verified, style-guarded teacher answers and append them to the RFT rows"),
+        ("select-lowpass", run_select_lowpass, "merge verified teacher rows, prioritizing code new to the student"),
     ):
         command = commands.add_parser(name, help=helptext)
         command.add_argument("--items", type=Path, required=True, help="items the answers belong to")
@@ -244,6 +365,11 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "select":
             command.add_argument("--base-sft", type=Path, required=True, help="RFT rows the teacher rows join")
             command.add_argument("--out-dir", type=Path, required=True)
+        if name == "select-lowpass":
+            command.add_argument("--samples", type=Path, required=True, help="round-2 student samples")
+            command.add_argument("--scores", type=Path, required=True, help="round-2 student scores")
+            command.add_argument("--existing-teachers", type=Path, required=True)
+            command.add_argument("--nonteacher-rows", type=int, required=True, help="total RFT and replay rows")
 
     annotate = commands.add_parser(
         "rationale-annotate", help="ask mistral-large-4-0 for a rationale comment per answer"
@@ -271,7 +397,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.command == "query" and args.samples < 1:
-        raise SystemExit("--samples must be at least 1")
+    if args.command == "query" and (args.samples < 1 or args.workers < 1):
+        raise SystemExit("--samples and --workers must be at least 1")
+    if args.command == "select-lowpass" and args.nonteacher_rows < 1:
+        raise SystemExit("--nonteacher-rows must be at least 1")
     args.handler(args)
     return 0

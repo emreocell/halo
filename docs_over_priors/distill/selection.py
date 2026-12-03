@@ -147,8 +147,23 @@ def choose_teachers(report: Mapping[str, dict], preferred: str | None = None) ->
     raise ValueError("no teacher set reaches the best union")
 
 
-def keep_answers(answers_by_teacher: Mapping[str, list[Answer]], per_prompt: int = MAX_PER_PROMPT) -> list[Answer]:
-    """Up to `per_prompt` verified answers per prompt: one per teacher first, the shorter ones first, distinct code."""
+def answer_priority(answer: Answer, student_codes: Mapping[str, set[str]]) -> tuple[bool, int, str, str, int]:
+    return (
+        normalize_code(answer.text) in student_codes[answer.item_id],
+        len(answer.text),
+        answer.item_id,
+        answer.teacher,
+        answer.sample,
+    )
+
+
+def keep_answers(
+    answers_by_teacher: Mapping[str, list[Answer]],
+    per_prompt: int = MAX_PER_PROMPT,
+    *,
+    student_codes: Mapping[str, set[str]] | None = None,
+) -> list[Answer]:
+    """Keep distinct verified code: prefer student novelty when supplied, otherwise prefer teacher diversity."""
     by_prompt: dict[str, dict[str, list[Answer]]] = {}
     for teacher, answers in answers_by_teacher.items():
         for answer in answers:
@@ -165,6 +180,8 @@ def keep_answers(answers_by_teacher: Mapping[str, list[Answer]], per_prompt: int
         picks += sorted(
             (a for found in ranked.values() for a in found[1:]), key=lambda a: (len(a.text), a.teacher, a.sample)
         )
+        if student_codes is not None:
+            picks.sort(key=lambda answer: answer_priority(answer, student_codes))
         seen: set[str] = set()
         for answer in picks:
             code = normalize_code(answer.text)
