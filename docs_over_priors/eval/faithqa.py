@@ -82,7 +82,8 @@ def load_source(source: Source) -> list[dict]:
         raise ExternalEvalUnavailable(f"cannot download {source.file} ({type(error).__name__})") from error
     if hashlib.sha256(data).hexdigest() != source.sha256:
         raise ExternalEvalUnavailable(f"{source.file} at {REVISION} failed its SHA-256 check")
-    rows = [json.loads(line) for line in data.decode("utf-8").splitlines() if line.strip()]
+    # str.splitlines would also cut at the Unicode line separators that occur inside JSON strings.
+    rows = [json.loads(line) for line in data.decode("utf-8").split("\n") if line.strip()]
     if len(rows) != source.size:
         raise ValueError(f"expected {source.size} rows in {source.file}, got {len(rows)}")
     return rows

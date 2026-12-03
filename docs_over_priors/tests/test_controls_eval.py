@@ -1,5 +1,6 @@
 """The answer-instruction prompting control and the context-faithfulness side-effect eval, on tiny fixtures."""
 
+import hashlib
 import json
 
 import pytest
@@ -287,6 +288,26 @@ def test_a_corrupted_download_is_unavailable_not_scored(monkeypatch):
     monkeypatch.setattr(faithqa.urllib.request, "urlopen", lambda url, timeout: Response())
     with pytest.raises(cua.ExternalEvalUnavailable, match="SHA-256"):
         faithqa.load_source(faithqa.SOURCES["squad"])
+
+
+def test_rows_with_unicode_line_separators_inside_a_string_load_whole(monkeypatch):
+    contexts = [f"before{chr(0x2028)}after{chr(0x85)}end {index}" for index in range(3)]
+    lines = [json.dumps(row_of(index, context=context), ensure_ascii=False) for index, context in enumerate(contexts)]
+    data = (chr(10).join(lines) + chr(10)).encode("utf-8")
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return data
+
+    source = faithqa.Source("x.jsonl", hashlib.sha256(data).hexdigest(), 3)
+    monkeypatch.setattr(faithqa.urllib.request, "urlopen", lambda url, timeout: Response())
+    assert [row["modified_context"] for row in faithqa.load_source(source)] == contexts
 
 
 def test_the_pinned_files_name_the_revision():
