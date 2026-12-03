@@ -82,7 +82,7 @@ def test_rows_are_deterministic_unique_and_marked_eval_only(rows):
         change = CHANGES[meta["change"]]
         assert row["split"] == "eval" and meta["eval_only"] is True
         assert meta["source"] == change.source
-        assert re.fullmatch(r"python-(whatsnew|library-docs)-3\.1[34]", meta["source"])
+        assert re.fullmatch(r"python-(whatsnew|library-docs)-3\.1[234]", meta["source"])
         assert suite_from_data(row["tests"]).entry_point == meta["entry_point"]
         assert row["prompt"][0] == {"role": "system", "content": SYSTEM_MESSAGE}
         user = row["prompt"][1]["content"]
@@ -98,7 +98,7 @@ def test_solutions_pass_the_screen_and_define_the_entry_point(rows):
 
 
 def test_every_shim_is_self_contained_and_patches_only_allowed_modules():
-    for change in CHANGES.values():
+    for change in (change for change in CHANGES.values() if change.shim is not None):
         namespace = {}
         exec(compile(items.shim_source(change), "shim.py", "exec"), namespace)
         patches = namespace[FACADE_PATCHES]
@@ -125,7 +125,7 @@ def imported_roots(path: Path) -> set[str]:
 
 def test_every_shim_imports_only_what_the_sandbox_allows():
     shims = sorted((PACKAGE / "natural" / "shims").glob("[a-z]*.py"))
-    assert len(shims) == len(CHANGES)
+    assert len(shims) == sum(change.shim is not None for change in CHANGES.values())
     for path in shims:
         assert imported_roots(path) <= ALLOWED_IMPORTS, path.name
 
