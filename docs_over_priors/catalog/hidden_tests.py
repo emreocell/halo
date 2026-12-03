@@ -6,6 +6,7 @@ reference solution that passes them shows that shim and documentation agree.
 """
 
 import random
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from docs_over_priors.catalog.plan import Plan
@@ -15,7 +16,11 @@ from docs_over_priors.pool import NUMPY_LIBRARY
 
 CASES_PER_ITEM = 6
 MAX_DRAWS = 200
-_OUTSIDE = object()
+OUTSIDE = object()
+
+# One drawn case: the arguments of `solve`, the mutated item's expected value and the control twin's (`OUTSIDE` when
+# the input lies outside the unmutated API's domain), or None when the draw is outside the mutated API's domain.
+Sampler = Callable[[random.Random], tuple[tuple, object, object] | None]
 
 
 @dataclass(frozen=True)
@@ -32,33 +37,47 @@ class Suites:
     differing: int
 
 
-def build_suites(plan: Plan, rng: random.Random) -> Suites:
+def plan_sampler(plan: Plan) -> Sampler:
+    """Draw one input of the plan's own `solve` and evaluate both twins on it."""
+    mutated_steps, control_steps = build_oracles(plan)
+
+    def sample(rng: random.Random) -> tuple[tuple, object, object] | None:
+        drawn = draw_arguments(plan, rng)
+        try:
+            expected = evaluate_plan(plan, mutated_steps, drawn)
+        except Exception:  # aqg: a random draw may be outside a step's domain; it is skipped, not counted
+            return None
+        args = project_arguments(plan, drawn)
+        try:
+            control = evaluate_plan(plan, control_steps, drawn)
+        except Exception:  # aqg: the input is valid for the mutated API only; the twin cannot use it
+            control = OUTSIDE
+        return args, expected, control
+
+    return sample
+
+
+def build_suites(plan: Plan, rng: random.Random, sample: Sampler | None = None) -> Suites:
     """Draw `CASES_PER_ITEM` distinct cases, preferring those that separate the mutated behaviour from the original.
 
-    Raises ValueError when the case generators cannot supply enough valid cases, or
-    when no case separates the two, since a rebuild of the original would then pass.
+    `sample` draws one case, `plan_sampler(plan)` by default. Raises ValueError when it cannot supply enough valid
+    cases, or when no case separates the two, since a rebuild of the original would then pass.
     """
-    mutated_steps, control_steps = build_oracles(plan)
+    sample = plan_sampler(plan) if sample is None else sample
     separating: list[tuple[Case, object]] = []
     others: list[tuple[Case, object]] = []
     seen: set[str] = set()
     for _ in range(MAX_DRAWS):
         if len(separating) == CASES_PER_ITEM:
             break
-        drawn = draw_arguments(plan, rng)
-        try:
-            expected = evaluate_plan(plan, mutated_steps, drawn)
-        except Exception:  # aqg: a random draw may be outside a step's domain; it is skipped, not counted
+        drawn = sample(rng)
+        if drawn is None:
             continue
-        args = project_arguments(plan, drawn)
+        args, expected, control = drawn
         if repr(args) in seen:
             continue
         seen.add(repr(args))
-        try:
-            control = evaluate_plan(plan, control_steps, drawn)
-        except Exception:  # aqg: the input is valid for the mutated API only; the twin cannot use it
-            control = _OUTSIDE
-        bucket = others if control is not _OUTSIDE and matches(expected, control) else separating
+        bucket = others if control is not OUTSIDE and matches(expected, control) else separating
         bucket.append((Case(args, expected), control))
     chosen = (separating + others)[:CASES_PER_ITEM]
     if len(chosen) < CASES_PER_ITEM:
@@ -67,6 +86,6 @@ def build_suites(plan: Plan, rng: random.Random) -> Suites:
         raise ValueError("no case separates the documented behaviour from the original one")
     imports = (NUMPY_LIBRARY,) if any(step.function.library == NUMPY_LIBRARY for step in plan.steps) else ()
     mutated = Suite(tuple(case for case, _ in chosen), imports=imports)
-    control_cases = tuple(Case(case.args, control) for case, control in chosen if control is not _OUTSIDE)
+    control_cases = tuple(Case(case.args, control) for case, control in chosen if control is not OUTSIDE)
     control_suite = Suite(control_cases, imports=imports) if len(control_cases) == CASES_PER_ITEM else None
     return Suites(mutated, control_suite, min(len(separating), CASES_PER_ITEM))

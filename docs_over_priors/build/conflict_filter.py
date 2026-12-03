@@ -4,6 +4,8 @@ An item is kept only when its reference solution passes, the solution written fr
 the original API habit fails, and the solution that meets the task through the
 unmutated API (the control twin's reference, run against the control shim) fails
 too, so neither the habit nor rebuilding the original behaviour earns the reward.
+With distractor changes, the solution that follows every change to a called function
+must pass and each solution that passes a new argument wrongly to such a call must fail.
 An item that a trivial solution passes, or whose cases all expect one answer, is
 dropped as degenerate.
 """
@@ -11,7 +13,7 @@ dropped as degenerate.
 from dataclasses import dataclass, replace
 
 from docs_over_priors.build.degenerate import find_constant_answer, find_trivial_passer
-from docs_over_priors.catalog import GeneratedItem
+from docs_over_priors.catalog import GeneratedItem, ItemParts
 from docs_over_priors.harness.expectations import suite_from_data
 from docs_over_priors.harness.scoring import score_code
 
@@ -25,6 +27,8 @@ CONTROL_UNAVAILABLE = "control_unavailable"
 CONSTANT_EXPECTED = "constant_expected"
 TRIVIAL_PASSED = "trivial_passed"
 DEGENERATE_UNCHECKED = "degenerate_unchecked"
+DISTRACTOR_BROKEN = "distractor_broken"
+DISTRACTOR_PASSED = "distractor_passed"
 
 
 @dataclass(frozen=True, init=False)
@@ -69,10 +73,25 @@ def check_conflict(item: GeneratedItem) -> Verdict:
     original = score_code(control.reference_solution, control.shim_source, mutated.tests)
     if original.passed:
         return Verdict(reason=ORIGINAL_PASSED, naive_status=naive.status)
+    distractor = check_distractors(mutated)
+    if distractor is not None:
+        return replace(distractor, naive_status=naive.status, original_status=original.status)
     degenerate = check_degenerate(mutated.tests)
     if degenerate is not None:
         return replace(degenerate, naive_status=naive.status, original_status=original.status)
     return Verdict(reason=ACCEPTED, naive_status=naive.status, original_status=original.status)
+
+
+def check_distractors(mutated: ItemParts) -> Verdict | None:
+    """A rejection when following the distractor changes fails, or misapplying one passes; None otherwise."""
+    if mutated.followed_solution:
+        followed = score_code(mutated.followed_solution, mutated.shim_source, mutated.tests)
+        if not followed.passed:
+            return Verdict(reason=DISTRACTOR_BROKEN, detail=f"{followed.status}: {followed.detail}")
+    for index, solution in enumerate(mutated.misapplied_solutions):
+        if score_code(solution, mutated.shim_source, mutated.tests).passed:
+            return Verdict(reason=DISTRACTOR_PASSED, detail=f"misapplied solution {index} passes")
+    return None
 
 
 def check_degenerate(tests: dict) -> Verdict | None:

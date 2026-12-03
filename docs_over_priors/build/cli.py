@@ -10,6 +10,7 @@ from docs_over_priors.build.generation import PRESENTATION_CHOICES, FamilyStats,
 from docs_over_priors.build.splits import POOL_CHOICES, SPLITS, STDLIB
 from docs_over_priors.catalog import LEVELS
 from docs_over_priors.catalog.in_place import MODULE
+from docs_over_priors.catalog.item_options import DOC_STYLE_CHOICES, MAX_DISTRACTOR_CHANGES, ItemOptions
 from docs_over_priors.data_pipeline.jsonl import write_jsonl as write_jsonl
 
 
@@ -45,9 +46,31 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         default=STDLIB,
         help="base functions to draw from: the standard library (default), the opt-in numpy pool, or both",
     )
+    parser.add_argument(
+        "--distractors",
+        type=int,
+        choices=range(MAX_DISTRACTOR_CHANGES + 1),
+        default=0,
+        metavar="K",
+        help="document K other implemented changes the task does not exercise (0 to 3; module presentation)",
+    )
+    parser.add_argument(
+        "--doc-style",
+        choices=DOC_STYLE_CHOICES,
+        default="",
+        help="render the documentation as versioned release notes above the reference (module presentation)",
+    )
+    parser.add_argument(
+        "--multi-step",
+        action="store_true",
+        help="wrap the documented call in ordinary steps: a loop over requests and/or a small computation",
+    )
     args = parser.parse_args(argv)
     if args.n < 0 or args.workers < 1:
         parser.error("--n must be non-negative and --workers at least 1")
+    args.options = ItemOptions(args.distractors, args.doc_style, args.multi_step)
+    if args.presentation != MODULE and not args.options.is_default:
+        parser.error("--distractors, --doc-style and --multi-step need --presentation module")
     return args
 
 
@@ -82,14 +105,23 @@ def format_report(stats: dict[str, FamilyStats], difficulty: int = 1, by_functio
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     rows, stats = generate_dataset(
-        args.split, args.n, args.seed, args.workers, args.difficulty, args.controls, args.presentation, args.pools
+        args.split,
+        args.n,
+        args.seed,
+        args.workers,
+        args.difficulty,
+        args.controls,
+        args.presentation,
+        args.pools,
+        args.options,
     )
     write_jsonl(args.out, rows)
     controls = sum(row["control"] for row in rows)
     pools = "" if args.pools == STDLIB else f" pools={args.pools}"
+    features = "" if args.options.is_default else f" features={args.options.id_suffix().lstrip('-')}"
     sys.stdout.write(
         f"split={args.split} items={len(rows) - controls} controls={controls} seed={args.seed} "
-        f"difficulty={args.difficulty} presentation={args.presentation}{pools} out={args.out}\n"
+        f"difficulty={args.difficulty} presentation={args.presentation}{pools}{features} out={args.out}\n"
         f"{format_report(stats, args.difficulty, args.pools != STDLIB)}\n"
     )
     return 0
