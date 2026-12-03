@@ -11,6 +11,11 @@ from huggingface_hub import CommitOperationAdd, HfApi, hf_hub_download
 from huggingface_hub.errors import RepositoryNotFoundError
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+# Non-Python files read at run time, as top-level package directory -> the one suffix shipped from it. A new data
+# location is added here on purpose; the bundle test fails for any other non-Python file in the package.
+DATA_SUFFIXES = {"configs": ".yaml", "general_tasks": ".json"}
+# Never shipped: tests (golden data included) and the Modal wrappers need neither the container nor its secrets.
+EXCLUDED_DIRECTORIES = {"tests", "modal"}
 
 
 def open_private_dataset(api: HfApi, repo_id: str) -> None:
@@ -23,19 +28,36 @@ def open_private_dataset(api: HfApi, repo_id: str) -> None:
         raise ValueError("Use a private Hugging Face dataset for the job workspace")
 
 
+def list_source_files() -> list[Path]:
+    """Package-relative paths the job container needs: every module plus the allow-listed data files.
+
+    Raises if a data directory contributes no file, so a moved or renamed catalog never ships empty.
+    """
+    files = []
+    shipped_data = set()
+    for path in sorted(PACKAGE_ROOT.rglob("*")):
+        relative = path.relative_to(PACKAGE_ROOT)
+        if (
+            relative.parts[0] in EXCLUDED_DIRECTORIES
+            or any(part.startswith(".") for part in relative.parts)
+            or path.is_symlink()
+            or not path.is_file()
+        ):
+            continue
+        if path.suffix == ".py":
+            files.append(relative)
+        elif len(relative.parts) > 1 and DATA_SUFFIXES.get(relative.parts[0]) == path.suffix:
+            files.append(relative)
+            shipped_data.add(relative.parts[0])
+    if missing := sorted(DATA_SUFFIXES.keys() - shipped_data):
+        raise FileNotFoundError(f"The source bundle holds no data files from {', '.join(missing)}")
+    return files
+
+
 def bundle_source(archive: Path) -> None:
     with ZipFile(archive, "w", ZIP_DEFLATED) as bundle:
-        for path in sorted(PACKAGE_ROOT.rglob("*")):
-            relative = path.relative_to(PACKAGE_ROOT)
-            if (
-                path.suffix not in {".py", ".yaml"}
-                or relative.parts[0] in {"tests", "modal"}
-                or any(part.startswith(".") for part in relative.parts)
-                or path.is_symlink()
-                or not path.is_file()
-            ):
-                continue
-            bundle.write(path, f"docs_over_priors/{relative.as_posix()}")
+        for relative in list_source_files():
+            bundle.write(PACKAGE_ROOT / relative, f"docs_over_priors/{relative.as_posix()}")
 
 
 def upload_request(api: HfApi, repo_id: str, prefix: str, request: dict, source: Path | None) -> str:

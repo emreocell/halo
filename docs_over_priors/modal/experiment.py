@@ -341,6 +341,8 @@ def verify_eval_result(
     result = json.loads(path.read_text(encoding="utf-8"))
     if "slices" not in result:
         raise StepFailed(f"{path.name} holds no eval slices")
+    if result.get("incomplete"):
+        raise StepFailed(f"{path.name} is an incomplete checkpoint: {result.get('failure') or result.get('stages')}")
     # A wrapper that drops the flag would silently grade the module items.
     scored = result.get("settings", {}).get("presentation", MODULE)
     if scored != presentation:

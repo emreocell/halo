@@ -2,6 +2,7 @@ import json
 import re
 import subprocess
 import urllib.error
+from pathlib import Path
 
 import pytest
 
@@ -376,6 +377,98 @@ def test_main_marks_an_unavailable_external_eval_as_skipped(tmp_path, rows_by_se
     assert result["external"]["code_update_arena"] == {"status": "skipped", "reason": "no network in this test"}
     assert result["slices"]["mutated"]["mean"] == 1.0
     assert "code_update_arena: SKIPPED" in capsys.readouterr().out
+
+
+class RecordingExternal:
+    """An external benchmark that notes what was on disk when it started and adds one row of its own."""
+
+    format_summary = staticmethod(lambda result: "recording external")
+    options_from_args = staticmethod(lambda args: None)
+    on_disk_at_start: dict | None = None
+    out: Path
+
+    @classmethod
+    def run(cls, options, generate, workers, *, record=None):
+        cls.on_disk_at_start = json.loads(cls.out.read_text(encoding="utf-8")) if cls.out.exists() else None
+        if record is not None:
+            record({"id": "external-row", "text": "kept"})
+        return {"status": "ok"}
+
+
+class CrashingExternal:
+    format_summary = staticmethod(lambda result: "never printed")
+    options_from_args = staticmethod(lambda args: None)
+
+    @staticmethod
+    def run(options, generate, workers, *, record=None):
+        raise ValueError("general-task catalog is empty")
+
+
+def run_crashing_main(tmp_path, rows_by_seed, monkeypatch, externals):
+    monkeypatch.setitem(run_eval.EXTERNAL_EVALS, "recording", RecordingExternal)
+    monkeypatch.setitem(run_eval.EXTERNAL_EVALS, "crashing", CrashingExternal)
+    out = tmp_path / "result.json"
+    RecordingExternal.out = out
+    RecordingExternal.on_disk_at_start = None
+    answers = scripted_answers(rows_by_seed, lambda row: row["reference_solution"])
+    argv = [
+        "--model", "m", "--seeds", "1", "2", "--n", "8", "--out", str(out),
+        "--completions-out", str(tmp_path / "completions.jsonl"), "--external", externals,
+    ]  # fmt: skip
+    with pytest.raises(ValueError, match="catalog is empty"):
+        run_eval.main(
+            argv, load_generator=lambda settings: ScriptedGenerator(answers), build_rows=stub_build_rows(rows_by_seed)
+        )
+    return json.loads(out.read_text(encoding="utf-8"))
+
+
+def test_a_crash_in_a_later_external_keeps_every_finished_stage_on_disk(tmp_path, rows_by_seed, monkeypatch):
+    result = run_crashing_main(tmp_path, rows_by_seed, monkeypatch, "recording,crashing")
+    assert result["incomplete"] is True
+    assert result["stages"] == {"main": "completed", "recording": "completed", "crashing": "failed"}
+    assert result["failure"] == {"stage": "crashing", "error": "ValueError: general-task catalog is empty"}
+    assert result["slices"]["mutated"]["mean"] == 1.0
+    assert result["external"] == {"recording": {"status": "ok"}}
+    rows = [json.loads(line) for line in (tmp_path / "completions.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert {"id": "external-row", "text": "kept"} in rows
+    assert len(rows) == sum(len(seed_rows) for seed_rows in rows_by_seed.values()) + 1
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["completions.jsonl", "result.json"]
+
+
+def test_the_main_stage_is_on_disk_before_the_first_external_starts(tmp_path, rows_by_seed, monkeypatch):
+    run_crashing_main(tmp_path, rows_by_seed, monkeypatch, "recording,crashing")
+    assert RecordingExternal.on_disk_at_start["incomplete"] is True
+    assert RecordingExternal.on_disk_at_start["stages"] == {
+        "main": "completed",
+        "recording": "pending",
+        "crashing": "pending",
+    }
+    assert RecordingExternal.on_disk_at_start["slices"]["mutated"]["mean"] == 1.0
+
+
+def test_a_successful_run_with_externals_ends_in_the_same_shape_as_one_without(tmp_path, rows_by_seed, monkeypatch):
+    monkeypatch.setitem(run_eval.EXTERNAL_EVALS, "recording", RecordingExternal)
+    RecordingExternal.out = tmp_path / "recording.json"
+    code, plain = run_main(tmp_path, rows_by_seed, "plain")
+    code_external, finished = run_main(tmp_path, rows_by_seed, "recording", ["--external", "recording"])
+    assert code == code_external == 0
+    assert not {"incomplete", "stages", "failure"} & set(finished)
+    assert finished["external"] == {"recording": {"status": "ok"}}
+    assert set(finished) - set(plain) == {"generation_incl_external"}
+
+
+def test_a_failed_write_leaves_the_previous_file_untouched_and_no_temporary(tmp_path):
+    target = tmp_path / "result.json"
+    target.write_text("previous", encoding="utf-8")
+
+    def write_halfway(temporary: Path) -> None:
+        temporary.write_text("torn", encoding="utf-8")
+        raise OSError("disk full")
+
+    with pytest.raises(OSError, match="disk full"):
+        run_eval.replace_atomically(target, write_halfway)
+    assert target.read_text(encoding="utf-8") == "previous"
+    assert [path.name for path in tmp_path.iterdir()] == ["result.json"]
 
 
 def test_argument_validation_rejects_repeated_seeds_and_bad_sizes():
