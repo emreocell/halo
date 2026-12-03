@@ -12,7 +12,8 @@ OPTIONS = general_slice.Options(seeds=(4, 9), max_new_tokens=256)
 def reference_generator(calls):
     """Answers every held-out prompt with its task's reference; remembers (seed, prompt count, token limit)."""
     replies = {
-        chat_prompt(task)[1]["content"]: reference_answer(task.reference_solution) for task in load_tasks("eval")
+        chat_prompt(task.prompt, task.signature)[1]["content"]: reference_answer(task.reference_solution)
+        for task in load_tasks("eval")
     }
 
     def generate(prompts, seed, max_new_tokens):
@@ -33,8 +34,8 @@ def test_the_slice_asks_only_the_eval_split_and_never_loads_the_replay_split(mon
         return [""] * len(prompts)
 
     general_slice.run(OPTIONS, generate, 2)
-    replay_prompts = {chat_prompt(task)[1]["content"] for task in load_tasks("replay")}
-    eval_prompts = {chat_prompt(task)[1]["content"] for task in load_tasks("eval")}
+    replay_prompts = {chat_prompt(task.prompt, task.signature)[1]["content"] for task in load_tasks("replay")}
+    eval_prompts = {chat_prompt(task.prompt, task.signature)[1]["content"] for task in load_tasks("eval")}
     assert splits == ["eval"]
     assert len(eval_prompts) == 50
     assert set(asked) == eval_prompts

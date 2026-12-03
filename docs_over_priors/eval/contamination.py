@@ -226,16 +226,29 @@ def _tail(values: list[float]) -> dict[str, float]:
     }
 
 
-def similar_pairs(train: list[Document], cua: list[Document], channel: Channel) -> dict:
-    """N-gram overlap through an inverted index of the benchmark's grams; documents shorter than one gram are skipped."""
-    cua_sizes: dict[int, int] = {}
+def _gram_postings(documents: list[Document], channel: Channel) -> tuple[dict[int, int], dict[int, list[int]]]:
+    """Gram count per document index (documents shorter than one gram left out) and gram -> document indices."""
+    sizes: dict[int, int] = {}
     postings: defaultdict[int, list[int]] = defaultdict(list)
-    for index, document in enumerate(cua):
+    for index, document in enumerate(documents):
         grams = _gram_set(document.text, channel)
         if grams:
-            cua_sizes[index] = len(grams)
+            sizes[index] = len(grams)
             for gram in grams:
                 postings[gram].append(index)
+    return sizes, postings
+
+
+def _shared_counts(grams: set[int], postings: dict[int, list[int]]) -> Counter[int]:
+    shared: Counter[int] = Counter()
+    for gram in grams:
+        shared.update(postings.get(gram, ()))
+    return shared
+
+
+def similar_pairs(train: list[Document], cua: list[Document], channel: Channel) -> dict:
+    """N-gram overlap through an inverted index of the benchmark's grams; documents shorter than one gram are skipped."""
+    cua_sizes, postings = _gram_postings(cua, channel)
     best_of_cua = dict.fromkeys(cua_sizes, 0.0)
     best_of_train: list[float] = []
     best_jaccard: list[float] = []
@@ -244,9 +257,7 @@ def similar_pairs(train: list[Document], cua: list[Document], channel: Channel) 
         grams = _gram_set(document.text, channel)
         if not grams:
             continue
-        shared: Counter[int] = Counter()
-        for gram in grams:
-            shared.update(postings.get(gram, ()))
+        shared = _shared_counts(grams, postings)
         train_best = jaccard_best = 0.0
         for cua_index, common in shared.items():
             of_cua = common / cua_sizes[cua_index]
@@ -273,6 +284,32 @@ def similar_pairs(train: list[Document], cua: list[Document], channel: Channel) 
         "top_pairs": [_describe_pair(pair, channel) for pair in ranked],
         "max_containment": round(ranked[0].containment, SCORE_DIGITS) if ranked else 0.0,
     }
+
+
+def nearest_matches(train: list[Document], reference: list[Document], channel: Channel) -> list[SimilarPair]:
+    """Each training document's closest reference document, by containment in either direction and then Jaccard.
+
+    A training document that shares no n-gram with any reference document, or is shorter than one gram, is left out.
+    """
+    sizes, postings = _gram_postings(reference, channel)
+    found = []
+    for document in train:
+        grams = _gram_set(document.text, channel)
+        best: tuple[tuple[float, float, int], SimilarPair] | None = None
+        for index, common in _shared_counts(grams, postings).items():
+            pair = SimilarPair(
+                document,
+                reference[index],
+                common / sizes[index],
+                common / len(grams),
+                common / (len(grams) + sizes[index] - common),
+            )
+            rank = (*pair.rank(), -index)
+            if best is None or rank > best[0]:
+                best = (rank, pair)
+        if best is not None:
+            found.append(best[1])
+    return found
 
 
 def _describe_pair(pair: SimilarPair, channel: Channel) -> dict:
