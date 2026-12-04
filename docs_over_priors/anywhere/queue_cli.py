@@ -2,7 +2,7 @@
 
 queue --manifest M --backend docker|hf|modal [--only NAME ...] [--dry-run] [--max-usd N] [--results-dir D]
 queue verify --manifest M
-queue report --manifest M [--results-dir D] [--reference NAME]
+queue report --manifest M [--results-dir D] [--reference NAME] [--seeds]
 """
 
 import argparse
@@ -14,6 +14,7 @@ from docs_over_priors.anywhere.pipeline import Pipeline, Settings
 from docs_over_priors.anywhere.preflight import Host
 from docs_over_priors.anywhere.queue_backends import Backend, DockerBackend, HfBackend, ModalBackend
 from docs_over_priors.anywhere.queue_runner import Queue
+from docs_over_priors.anywhere.seed_replicas import format_seed_view, seed_view, write_seed_view
 from docs_over_priors.anywhere.selection import format_selection, select, write_selection
 from docs_over_priors.data_pipeline.jsonl import read_jsonl
 from docs_over_priors.eval.paired import DEFAULT_RESAMPLES
@@ -23,6 +24,7 @@ from docs_over_priors.modal.experiment_workspace import validate_results_dir
 BACKENDS = ("docker", "hf", "modal")
 ACTIONS = ("run", "verify", "report")
 RESULTS_FOLDER = "queue-results"
+SEED_VIEW_FILE = "seed_view.json"
 QUEUE_RUN_NAME = "queue"
 
 
@@ -61,6 +63,11 @@ def add_queue_parser(stages, add_host_arguments: Callable[[argparse.ArgumentPars
         "--reference",
         metavar="NAME",
         help="report only: compare with this candidate's queue results instead of the manifest's reference",
+    )
+    queue.add_argument(
+        "--seeds",
+        action="store_true",
+        help=f"report only: also show each candidate beside its seed replications, all items ({SEED_VIEW_FILE})",
     )
     add_host_arguments(queue)
     queue.set_defaults(run_name=QUEUE_RUN_NAME)
@@ -139,6 +146,10 @@ def run_queue(
         selection = select(manifest, results_dir, resamples=args.resamples, reference_name=args.reference)
         say(format_selection(selection, manifest.reference(args.reference)))
         write_selection(selection, results_dir / "selection.json")
+        if args.seeds:
+            view = seed_view(manifest, results_dir)
+            say(format_seed_view(view))
+            write_seed_view(view, results_dir / SEED_VIEW_FILE)
         return 0
     if args.backend is None:
         raise ValueError("queue run needs --backend docker|hf|modal")
