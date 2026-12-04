@@ -40,7 +40,7 @@ from docs_over_priors.realchange.reasons import (
 )
 from docs_over_priors.realchange.recheck import split_by_text
 from docs_over_priors.realchange.search import search_refs
-from docs_over_priors.realchange.spans import CHANGELOG_MODULE, Span
+from docs_over_priors.realchange.spans import CHANGELOG_MODULE, Span, changelog_fix_spans, changelog_spans
 from docs_over_priors.realchange.variants import variant_drafts
 from docs_over_priors.realchange.verification import (
     PILOT_INTERPRETERS,
@@ -404,3 +404,28 @@ def test_every_verified_variant_of_a_change_becomes_an_item():
     result = assemble({cand.id: cand}, drafts, verdicts, {}, {})
     assert [row["meta"]["task_variant"] for row in result.rows] == [1, 2, 3]
     assert result.stages["kept_variants"] == 2 and result.stages["verified_variants"] == 2
+
+
+FIX_CHANGELOG = """## Python 3.8.0 alpha 1 [¶](https://x#a "Permalink")
+
+### Library [¶](https://x#b "Permalink")
+
+- [bpo-1](https://b/1): Fix `datetime.datetime.fromtimestamp()` rounding of halves.
+
+- [bpo-2](https://b/2): Fix a crash in `collections.deque` on exit.
+
+- [bpo-3](https://b/3): Added `math.prod()`.
+
+- [bpo-4](https://b/4): Fix `os.stat()` on Windows.
+"""
+
+
+def test_fix_bullets_become_their_own_spans_without_repeating_behaviour_bullets_or_noise():
+    markdown = FIX_CHANGELOG.replace("https://x#", "https://docs.python.org/3.8/whatsnew/changelog.html#")
+    page = Page(
+        PageSource("https://docs.python.org/3.8/whatsnew/changelog.html", "changelog", "3.8"), markdown, "a", "d"
+    )
+    fixes = changelog_fix_spans(page)
+    assert [span.id for span in fixes] == ["3.8-changelog3-000"]
+    assert "fromtimestamp" in fixes[0].text and "deque" not in fixes[0].text and "prod" not in fixes[0].text
+    assert "prod" in changelog_spans(page)[0].text
