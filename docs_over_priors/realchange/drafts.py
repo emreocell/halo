@@ -19,7 +19,7 @@ from docs_over_priors.realchange.pages import PREVIOUS
 FIRST_ATTEMPT = 1
 REPAIR_ATTEMPT = 2
 VARIANT_ATTEMPT = 3  # the second task of a change; 4 and 5 are its third and fourth
-LAST_VARIANT_ATTEMPT = 5
+LAST_VARIANT_ATTEMPT = 7
 MIN_CASES = 3
 MAX_CASES = 6
 FENCE = re.compile(r"^```[a-z]*\n(.*?)\n?```\s*$", re.DOTALL)
@@ -130,7 +130,7 @@ def repair_prompt(candidate: Candidate, previous: Draft, failure: str) -> list[d
 
 
 def task_number(attempt: int) -> int:
-    """Which task of its change a draft of this attempt is: the first for attempts 1 and 2, then 2, 3 and 4."""
+    """The task number within a change, with the first draft and its repair sharing number 1."""
     return attempt - 1 if attempt >= VARIANT_ATTEMPT else 1
 
 

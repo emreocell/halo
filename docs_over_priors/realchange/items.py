@@ -25,9 +25,9 @@ ORIGINS = {
 }
 
 
-# The change types the pool's labels use, by the candidate's `kind` (a new function is its own type).
+# Keep the original kind separately from the pool's change type.
 CHANGE_TYPES = {
-    "new function": "new_function",
+    "new function": "semantics",
     "new parameter": "new_param",
     "changed default": "default_change",
     "changed return": "return_change",

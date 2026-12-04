@@ -267,10 +267,11 @@ def test_the_reason_enters_the_notice_and_the_labels_of_the_row():
         and "Because it is slow." in row["prompt"][-1]["content"]
     )
     assert (row["meta"]["change_type"], row["meta"]["old_version"], row["meta"]["new_version"]) == (
-        "new_function",
+        "semantics",
         "3.7",
         "3.8",
     )
+    assert row["meta"]["change_kind"] == "new function"
     assert build_row(0, cand, made, verdict)["meta"]["reason"] is None
 
 
@@ -396,14 +397,14 @@ def test_a_third_task_is_asked_for_with_every_earlier_task_listed_and_gets_its_o
 
 def test_every_verified_variant_of_a_change_becomes_an_item():
     cand = candidate(version="3.8", api="math.prod", module="math")
-    drafts = {1: [draft(cand=cand)], 3: [draft(cand=cand, attempt=3)], 4: [draft(cand=cand, attempt=4)]}
+    drafts = {attempt: [draft(cand=cand, attempt=attempt)] for attempt in (1, 3, 4, 7)}
     good = {"3.7": MISSING, "3.8": GOOD, "3.12": GOOD}
     verdicts = {attempt: judge_all(made, {cand.id: cand}, matrix(made[0], good)) for attempt, made in drafts.items()}
     chosen, _ = pick_verified(drafts, verdicts)
-    assert [d.attempt for d, _ in pick_variants(drafts, verdicts, chosen)[cand.id]] == [3, 4]
+    assert [d.attempt for d, _ in pick_variants(drafts, verdicts, chosen)[cand.id]] == [3, 4, 7]
     result = assemble({cand.id: cand}, drafts, verdicts, {}, {})
-    assert [row["meta"]["task_variant"] for row in result.rows] == [1, 2, 3]
-    assert result.stages["kept_variants"] == 2 and result.stages["verified_variants"] == 2
+    assert [row["meta"]["task_variant"] for row in result.rows] == [1, 2, 3, 6]
+    assert result.stages["kept_variants"] == 3 and result.stages["verified_variants"] == 3
 
 
 FIX_CHANGELOG = """## Python 3.8.0 alpha 1 [¶](https://x#a "Permalink")

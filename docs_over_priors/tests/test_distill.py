@@ -168,6 +168,38 @@ def test_query_resumes_from_the_journal_and_never_resends_a_finished_request(tmp
     assert len(read_jsonl(journal)) == 4
 
 
+def test_query_counts_earlier_charges_for_the_same_slot_against_budget(tmp_path):
+    journal = tmp_path / "j.jsonl"
+    write_jsonl(
+        journal,
+        [
+            {"id": "item-0", "sample": 0, "text": "", "error": "truncated", "cost": 0.2},
+            {"id": "item-0", "sample": 0, "text": FENCED, "error": "", "cost": 0.3},
+        ],
+    )
+    calls = []
+
+    def send(request, timeout):
+        calls.append(request)
+        return reply(FENCED)
+
+    summary = query_teacher(
+        TEACHERS[MODEL],
+        prompts(1),
+        journal,
+        samples=2,
+        temperature=0.7,
+        max_tokens=100_000,
+        budget=0.55,
+        key=KEY,
+        workers=1,
+        send=send,
+    )
+    assert summary["cost_usd"] == 0.5
+    assert summary["budget_stop"] and summary["missing"] == 1
+    assert calls == []
+
+
 def test_query_stops_at_the_budget_and_stays_sample_major(tmp_path):
     journal = tmp_path / "j.jsonl"
     # One request reserves 100 * 0.6 / 1e6 + a prompt estimate; a budget for about two requests stops the rest.

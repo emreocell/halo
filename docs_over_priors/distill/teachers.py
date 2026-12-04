@@ -134,12 +134,13 @@ def query_teacher(
 ) -> dict:
     """Sample every prompt `samples` times, sample-major so a spend stop leaves even coverage.
 
-    Each finished request is appended to `journal_path`; a rerun skips journaled successes and counts their cost
-    against `budget`. A failed request is journaled with its error and no text, and a rerun sends it again.
+    Each finished request is appended to `journal_path`; a rerun skips journaled successes and counts all recorded
+    charges against `budget`. A failed request is journaled with its error and no text, and a rerun sends it again.
     `extra_body` adds provider fields to every request (for example `reasoning_effort`).
     """
-    done = latest_requests(journal_path) if journal_path.exists() else {}
-    spend = Spend(budget, sum(row["cost"] for row in done.values()))
+    history = read_jsonl(journal_path) if journal_path.exists() else []
+    done = _index_requests(history)
+    spend = Spend(budget, sum(row["cost"] for row in history))
     lock = Lock()
     journal_path.parent.mkdir(parents=True, exist_ok=True)
     stopped = []
@@ -201,14 +202,18 @@ def query_teacher(
         "truncated": sum(1 for row in done.values() if row.get("finish_reason") == "length"),
         "prompt_tokens": sum(row.get("prompt_tokens", 0) for row in done.values()),
         "completion_tokens": sum(row.get("completion_tokens", 0) for row in done.values()),
-        "cost_usd": round(sum(row["cost"] for row in done.values()), 6),
+        "cost_usd": round(spend.spent, 6),
         "budget_stop": bool(stopped),
     }
 
 
+def _index_requests(rows: list[dict]) -> dict[tuple[str, int], dict]:
+    return {(row["id"], row["sample"]): row for row in rows}
+
+
 def latest_requests(journal_path: Path) -> dict[tuple[str, int], dict]:
     """The last journal row of each (prompt id, sample): a resent request supersedes its earlier failure."""
-    return {(row["id"], row["sample"]): row for row in read_jsonl(journal_path)}
+    return _index_requests(read_jsonl(journal_path))
 
 
 def write_answers(journal_path: Path, prompts: list[dict], samples: int, out: Path) -> None:
