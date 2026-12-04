@@ -44,6 +44,8 @@ from docs_over_priors.realchange.pages import (
 from docs_over_priors.realchange.reasons import Reason, fetch_all, fetch_discussion, find_reasons
 from docs_over_priors.realchange.repair import repair_drafts
 from docs_over_priors.realchange.report import render
+from docs_over_priors.realchange.search import KEY_VARIABLE as SEARCH_KEY_VARIABLE
+from docs_over_priors.realchange.search import search_refs
 from docs_over_priors.realchange.spans import build_spans
 from docs_over_priors.realchange.variants import variant_drafts
 from docs_over_priors.realchange.verification import Verdict, build_jobs, judge_all, summarize
@@ -201,6 +203,13 @@ def run_variant(args: argparse.Namespace) -> int:
     return 0
 
 
+def _search_key() -> str:
+    key = os.environ.get(SEARCH_KEY_VARIABLE, "")
+    if not key:
+        raise SystemExit(f"{SEARCH_KEY_VARIABLE} is not set; run this stage through the key wrapper")
+    return key
+
+
 def run_reasons(args: argparse.Namespace) -> int:
     """Quote why each verified change was made, from the issue its documentation cites (`gh` for the fetch)."""
     attempts = [attempt for attempt in (1, REPAIR_ATTEMPT) if (args.work / f"verdicts-{attempt}.jsonl").exists()]
@@ -211,13 +220,19 @@ def run_reasons(args: argparse.Namespace) -> int:
     candidates_by_id = _candidates(args.work)
     candidates = [candidates_by_id[key] for key in chosen]
     today = datetime.date.today()
-    discussions = fetch_all(candidates, lambda ref: fetch_discussion(ref, today))
+    searched: dict[str, tuple[str, ...]] = {}
+    if args.search:
+        searched = search_refs([c for c in candidates if not c.refs], _search_key())
+        _write_json(args.work / "search_refs.json", searched)
+    discussions = fetch_all(candidates, lambda ref: fetch_discussion(ref, today), searched)
     write_jsonl(
         args.work / "discussions.jsonl",
         ({"candidate": key, **found.to_json()} for key, found_list in discussions.items() for found in found_list),
     )
     summaries: list[dict] = []
-    reasons, outcomes = find_reasons(candidates, discussions, _asker(args, "reason", summaries))
+    reasons, outcomes = find_reasons(
+        candidates, discussions, _asker(args, "reason", summaries), frozenset(c.id for c in candidates if not c.refs)
+    )
     write_jsonl(args.work / "reasons.jsonl", (reason.to_json() for reason in reasons))
     report = {"changes": len(candidates), "outcomes": outcomes, "helper": summaries[0]}
     _write_json(args.work / "reasons_report.json", report)
@@ -291,6 +306,10 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("--provider", choices=sorted(PROVIDERS), default="baseten")
         command.add_argument("--workers", type=int, default=WORKERS, help="concurrent helper requests")
         command.add_argument("--budget", type=float, default=DEFAULT_BUDGET[name], help="USD cap for this stage")
+        if name == "reasons":
+            command.add_argument(
+                "--search", action="store_true", help="search the web for the issue of a change with no reference"
+            )
         if name == "extract":
             command.add_argument("--pages", type=Path, required=True, help="directory written by natural.fetch")
             command.add_argument("--limit", type=int, default=None, help="only the first N spans")

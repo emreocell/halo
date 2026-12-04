@@ -15,7 +15,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
 from docs_over_priors.realchange.candidates import Candidate
 from docs_over_priors.realchange.helper import parse_json_reply
@@ -24,7 +24,11 @@ from docs_over_priors.realchange.pages import squash
 GITHUB_ISSUE = "https://github.com/python/cpython/issues/{number}"
 BPO_REDIRECT = "https://bugs.python.org/issue?@action=redirect&bpo={number}"
 ISSUE_NUMBER = re.compile(r"github\.com/python/cpython/issues/(\d+)$")
+CPYTHON_THREAD = re.compile(r"^https://github\.com/python/cpython/(?:issues|pull)/(\d+)(?:[/?#].*)?$")
+BPO_THREAD = re.compile(r"^https://bugs\.python\.org/issue(\d+)(?:[/?#].*)?$")
 REF = re.compile(r"^(bpo|gh)-(\d+)$")
+DOCUMENTATION = "documentation"  # the reference came from the change's own documentation entry
+SEARCH = "search"  # the reference came from a web search for the change
 MAX_REFS = 2
 MAX_BODY_CHARS = 3000
 MAX_COMMENT_CHARS = 700
@@ -47,6 +51,7 @@ class Discussion:
     text: str
     fetched_on: str
     sha256: str
+    via: str = DOCUMENTATION
 
     def to_json(self) -> dict:
         return asdict(self)
@@ -60,6 +65,7 @@ class Reason:
     quote: str
     fetched_on: str
     sha256: str
+    via: str = DOCUMENTATION
 
     def to_json(self) -> dict:
         return asdict(self)
@@ -136,14 +142,40 @@ def fetch_discussion(
     )
 
 
-def fetch_all(candidates: list[Candidate], fetch: Fetch) -> dict[str, list[Discussion]]:
-    """Up to MAX_REFS discussions per candidate id, fetched concurrently, once per distinct reference."""
-    refs = sorted({ref for candidate in candidates for ref in candidate.refs[:MAX_REFS]})
+def refs_of_urls(urls: list[str]) -> tuple[str, ...]:
+    """`gh-N` / `bpo-N` references for the CPython issue and pull request pages among `urls`, in order, without repeats."""
+    refs = []
+    for url in urls:
+        if found := CPYTHON_THREAD.match(url):
+            refs.append(f"gh-{found.group(1)}")
+        elif found := BPO_THREAD.match(url):
+            refs.append(f"bpo-{found.group(1)}")
+    return tuple(dict.fromkeys(refs))
+
+
+def fetch_all(
+    candidates: list[Candidate],
+    fetch: Fetch,
+    searched: dict[str, tuple[str, ...]] | None = None,
+) -> dict[str, list[Discussion]]:
+    """Up to MAX_REFS discussions per candidate id, fetched concurrently, once per distinct reference.
+
+    A candidate with no reference of its own uses `searched` (references a web search found for its id); those
+    discussions are marked `via` search.
+    """
+    searched = searched or {}
+    wanted = {
+        candidate.id: (candidate.refs[:MAX_REFS], DOCUMENTATION)
+        if candidate.refs
+        else (searched.get(candidate.id, ())[:MAX_REFS], SEARCH)
+        for candidate in candidates
+    }
+    refs = sorted({ref for found, _ in wanted.values() for ref in found})
     with ThreadPoolExecutor(max_workers=FETCH_WORKERS) as pool:
         fetched = dict(zip(refs, pool.map(fetch, refs), strict=True))
     return {
-        candidate.id: [fetched[ref] for ref in candidate.refs[:MAX_REFS] if fetched[ref] is not None]
-        for candidate in candidates
+        key: [replace(fetched[ref], via=via) for ref in found if fetched[ref] is not None]
+        for key, (found, via) in wanted.items()
     }
 
 
@@ -154,7 +186,8 @@ def reason_prompt(candidate: Candidate, discussion: Discussion) -> list[dict[str
         f"Discussion ({discussion.url}):\n\n{discussion.text}\n\n"
         "Quote ONE or TWO consecutive sentences, copied VERBATIM from the discussion above "
         f"(at most {MAX_QUOTE_CHARS} characters, no rewording, no ellipsis), that state WHY this change was made or "
-        "what problem it solves. If the discussion states no reason for this change, quote nothing. "
+        "what problem it solves. If the discussion is about something else or states no reason for this change, "
+        "quote nothing. "
         'Reply with {"reason_quote": "<the quote, or an empty string>"}.'
     )
     return [{"role": "system", "content": SYSTEM_MESSAGE}, {"role": "user", "content": user}]
@@ -172,11 +205,18 @@ def gate_reason(reply: str, candidate: Candidate, discussion: Discussion) -> Rea
     quote = quote.strip()
     if len(quote) > MAX_QUOTE_CHARS or squash(quote) not in squash(discussion.text):
         return None
-    return Reason(candidate.id, discussion.ref, discussion.url, quote, discussion.fetched_on, discussion.sha256)
+    if discussion.via == SEARCH and candidate.api.rsplit(".", 1)[-1].lower() not in discussion.text.lower():
+        return None
+    return Reason(
+        candidate.id, discussion.ref, discussion.url, quote, discussion.fetched_on, discussion.sha256, discussion.via
+    )
 
 
 def find_reasons(
-    candidates: list[Candidate], discussions: dict[str, list[Discussion]], ask: Callable[[list[dict]], dict[str, str]]
+    candidates: list[Candidate],
+    discussions: dict[str, list[Discussion]],
+    ask: Callable[[list[dict]], dict[str, str]],
+    searched_for: frozenset[str] = frozenset(),
 ) -> tuple[list[Reason], dict]:
     """One reason per candidate at most (the first discussion whose quote passes) and a count of each outcome."""
     prompts = [
@@ -190,7 +230,7 @@ def find_reasons(
     for candidate in candidates:
         found = discussions.get(candidate.id, [])
         if not found:
-            outcomes["no_reference" if not candidate.refs else "not_fetched"] += 1
+            outcomes["not_fetched" if candidate.refs or candidate.id in searched_for else "no_reference"] += 1
             continue
         reason = None
         for discussion in found:

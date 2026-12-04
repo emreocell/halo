@@ -7,6 +7,7 @@ import ast
 import datetime
 import json
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -33,8 +34,10 @@ from docs_over_priors.realchange.reasons import (
     find_reasons,
     gate_reason,
     parse_ref,
+    refs_of_urls,
 )
 from docs_over_priors.realchange.recheck import split_by_text
+from docs_over_priors.realchange.search import search_refs
 from docs_over_priors.realchange.spans import CHANGELOG_MODULE, Span
 from docs_over_priors.realchange.verification import (
     PILOT_INTERPRETERS,
@@ -315,3 +318,52 @@ def test_a_helper_can_run_on_nebius_with_a_bearer_key(tmp_path):
         send=send,
     )
     assert seen == [("https://api.tokenfactory.nebius.com/v1/chat/completions", "Bearer k")]
+
+
+def test_search_urls_become_references_and_only_cpython_threads_count():
+    urls = [
+        "https://github.com/python/cpython/issues/123",
+        "https://github.com/python/cpython/pull/45/files",
+        "https://github.com/other/repo/issues/9",
+        "https://bugs.python.org/issue777",
+        "https://github.com/python/cpython/issues/123#issuecomment-1",
+    ]
+    assert refs_of_urls(urls) == ("gh-123", "gh-45", "bpo-777")
+
+
+def test_search_refs_asks_tavily_once_per_change_and_skips_a_change_with_no_lead():
+    first, second = candidate(api="a.b"), candidate(api="c.d")
+    seen = []
+
+    def send(request, timeout):
+        body = json.loads(request.data)
+        seen.append((body["query"], request.get_header("Authorization"), body["include_domains"]))
+        hits = [{"url": "https://github.com/python/cpython/issues/5"}] if '"a.b"' in body["query"] else []
+
+        class Reply:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, *args):
+                return json.dumps({"results": hits}).encode()
+
+        return Reply()
+
+    found = search_refs([first, second], "k", send)
+    assert found == {first.id: ("gh-5",)} and len(seen) == 2
+    assert all(auth == "Bearer k" and domains == ["github.com", "bugs.python.org"] for _, auth, domains in seen)
+
+
+def test_a_searched_discussion_must_name_the_function_to_count():
+    cand = candidate(api="math.prod", refs=())
+    quote = json.dumps({"reason_quote": "Because it is slow."})
+    base = Discussion("gh-1", "https://u", "t", "Because it is slow. And so on.", "d", "0" * 64, "search")
+    assert gate_reason(quote, cand, base) is None
+    named = Discussion("gh-1", "https://u", "t", "prod: Because it is slow. And so on.", "d", "0" * 64, "search")
+    assert gate_reason(quote, cand, named).via == "search"
+    assert gate_reason(quote, cand, replace(base, via="documentation")).via == "documentation"
+    found = fetch_all([cand], lambda ref: replace(base, ref=ref), {cand.id: ("gh-1", "gh-2", "gh-3")})
+    assert [d.ref for d in found[cand.id]] == ["gh-1", "gh-2"] and found[cand.id][0].via == "search"
