@@ -62,6 +62,10 @@ DOC_FIELDS = (
     "Return_Type",
     "Example",
 )
+# A fixed split of the selected items by sha256 of their id: `dev` (one in five) develops the answer handling and is
+# then discarded; `final` (the rest) is scored once. Rows of a sliced run keep the answer text.
+SLICES = ("dev", "final")
+SLICE_MODULUS = 5
 COMMENT = re.compile(r"#.*|//.*")
 API_CALL = re.compile(r"\b(\w+)\(")
 VERSION = re.compile(r"(?:v_)?(\d+_\d+_\d+)")
@@ -72,6 +76,7 @@ class Options:
     cache_dir: Path
     per_category: int = DEFAULT_PER_CATEGORY
     max_new_tokens: int = DEFAULT_MAX_NEW_TOKENS
+    slice: str | None = None
 
 
 @dataclass(frozen=True)
@@ -92,11 +97,16 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "--libevol-per-category", type=int, default=DEFAULT_PER_CATEGORY, help="seeded cap per category (0 = all)"
     )
     group.add_argument("--libevol-max-new-tokens", type=int, default=DEFAULT_MAX_NEW_TOKENS)
+    group.add_argument(
+        "--libevol-slice", choices=SLICES, default=None, help="only this fixed slice of the selection; rows keep text"
+    )
 
 
 def options_from_args(args: argparse.Namespace) -> Options:
     cache_dir = args.libevol_cache_dir or Path(tempfile.gettempdir()) / "docs_over_priors_external" / NAME / REVISION
-    return Options(cache_dir, args.libevol_per_category, args.libevol_max_new_tokens)
+    return Options(
+        cache_dir, args.libevol_per_category, args.libevol_max_new_tokens, getattr(args, "libevol_slice", None)
+    )
 
 
 def archive_digest(path: Path) -> str:
@@ -198,6 +208,14 @@ def select_items(options: Options) -> tuple[list[Item], dict]:
     return selected, counts
 
 
+def in_slice(item_id: str, name: str) -> bool:
+    """Whether the item belongs to the `dev` slice (sha256 of its id is 0 modulo 5) or the `final` slice (the rest)."""
+    if name not in SLICES:
+        raise ValueError(f"unknown LibEvolutionEval slice {name!r}")
+    dev = int(hashlib.sha256(item_id.encode("utf-8")).hexdigest(), 16) % SLICE_MODULUS == 0
+    return dev == (name == "dev")
+
+
 def describe_dataset() -> dict:
     return {"name": REPOSITORY, "revision": REVISION, "license": LICENSE, "archive_sha256": ARCHIVES}
 
@@ -280,6 +298,10 @@ def run(
 ) -> dict:
     parser = load_parser()
     items, counts = select_items(options)
+    if options.slice is not None:
+        items = [item for item in items if in_slice(item.id, options.slice)]
+        if not items:
+            raise ValueError(f"the {options.slice} slice of the selection is empty")
     prompts = [build_messages(item, condition) for item in items for condition in CONDITIONS]
     answers = generate(prompts, SAMPLE_SEED, options.max_new_tokens)
     if len(answers) != len(prompts):
@@ -287,26 +309,28 @@ def run(
     answer_iter = iter(answers)
     pairs = []
     for item in items:
+        texts = {condition: next(answer_iter) for condition in CONDITIONS}
         pair = {
-            condition: score_completion(parser, item.prefix, next(answer_iter), item.target)
-            for condition in CONDITIONS
+            condition: score_completion(parser, item.prefix, texts[condition], item.target) for condition in CONDITIONS
         }
         pairs.append(pair)
         if record is not None:
             for condition, scores in pair.items():
-                record(
-                    {
-                        "benchmark": NAME,
-                        "id": item.id,
-                        "condition": condition,
-                        "seed": SAMPLE_SEED,
-                        "sample": 0,
-                        "library": item.library,
-                        "category": item.category,
-                        "version": item.version,
-                        **scores,
-                    }
-                )
+                row = {
+                    "benchmark": NAME,
+                    "id": item.id,
+                    "condition": condition,
+                    "seed": SAMPLE_SEED,
+                    "sample": 0,
+                    "library": item.library,
+                    "category": item.category,
+                    "version": item.version,
+                    **scores,
+                }
+                if options.slice is not None:
+                    row |= {"slice": options.slice, "text": texts[condition]}
+                record(row)
+    sliced = {} if options.slice is None else {"slice": {"name": options.slice, "items": len(items)}}
     return {
         "status": "ok",
         "eval_only": True,
@@ -314,6 +338,7 @@ def run(
         "seed": SAMPLE_SEED,
         "subset_seed": SUBSET_SEED,
         "selection": counts,
+        **sliced,
         "doc_chars": DOC_CHARS,
         "max_new_tokens": options.max_new_tokens,
         "overall": summarize(pairs),
@@ -324,6 +349,7 @@ def run(
         "by_category": {
             category: summarize([pair for item, pair in zip(items, pairs, strict=True) if item.category == category])
             for category in counts
+            if any(item.category == category for item in items)
         },
     }
 

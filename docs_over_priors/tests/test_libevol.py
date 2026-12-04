@@ -180,3 +180,34 @@ def test_dry_run_counts_padding_and_renders_three_pairs(options):
         > report["prompt_tokens_by_condition"][libevol.WITHOUT_DOCS]
     )
     assert len(examples) == 6 and len({row["id"] for row in examples}) == 3
+
+
+def test_the_slices_split_the_selection_one_in_five_and_their_rows_keep_the_text(options, monkeypatch):
+    ids = [f"libevol-x-1.0.0-{index}" for index in range(2000)]
+    dev = [item for item in ids if libevol.in_slice(item, "dev")]
+    assert 300 < len(dev) < 500 and not [item for item in dev if libevol.in_slice(item, "final")]
+    with pytest.raises(ValueError, match="slice"):
+        libevol.in_slice(ids[0], "test")
+    monkeypatch.setattr(libevol, "load_parser", ParserFixture)
+    everything = libevol.Options(options.cache_dir, per_category=0)
+    items, _ = libevol.select_items(everything)
+    seen = {}
+    for name in libevol.SLICES:
+        rows = []
+        sliced = libevol.Options(options.cache_dir, per_category=0, slice=name)
+        expected = [item.id for item in items if libevol.in_slice(item.id, name)]
+        if not expected:
+            with pytest.raises(ValueError, match="empty"):
+                libevol.run(sliced, lambda prompts, seed, limit: [".op(x)"] * len(prompts), 1)
+            continue
+        result = libevol.run(sliced, lambda prompts, seed, limit: [".op(x)"] * len(prompts), 1, record=rows.append)
+        assert result["slice"] == {"name": name, "items": len(expected)}
+        assert sorted({row["id"] for row in rows}) == sorted(expected)
+        assert all(row["slice"] == name and row["text"] == ".op(x)" for row in rows)
+        seen[name] = set(expected)
+    assert set().union(*seen.values()) <= {item.id for item in items}
+    plain = []
+    assert "slice" not in libevol.run(
+        everything, lambda prompts, seed, limit: [".op(x)"] * len(prompts), 1, record=plain.append
+    )
+    assert all("text" not in row and "slice" not in row for row in plain)

@@ -318,6 +318,7 @@ def main(
     bounded: bool = False,
     cua_prompt_style: str = "",
     cua_half: str = "",
+    libevol_slice: str = "",
 ) -> None:
     """`out` is a local path (outside the repository) that receives the full result JSON of an eval stage.
 
@@ -383,6 +384,8 @@ def main(
                 "--libevol-cache-dir",
                 f"{VOLUME_MOUNT}/external/{libevol.NAME}/{libevol.REVISION}",
             ]
+            if libevol_slice:
+                arguments += ["--libevol-slice", libevol_slice]
         if external_only:
             if not external:
                 raise ValueError("--external-only needs --external")
