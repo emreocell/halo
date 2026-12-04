@@ -28,7 +28,7 @@ def entry(row: int, source: str, item: str | None = None, library: str | None = 
 
 def write_lines(path: Path, lines: list[str]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("".join(text + "\n" for text in lines), encoding="utf-8")
+    path.write_text("".join(text + "\n" for text in lines), encoding="utf-8", newline="\n")
 
 
 def test_drop_reasons_joins_row_and_item_lists_in_reason_order():
