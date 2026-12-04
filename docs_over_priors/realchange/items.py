@@ -11,6 +11,7 @@ from docs_over_priors.harness.expectations import suite_to_data
 from docs_over_priors.realchange.candidates import Candidate
 from docs_over_priors.realchange.drafts import VARIANT_ATTEMPT, Draft
 from docs_over_priors.realchange.pages import CHANGELOG, LIBRARY, PREVIOUS, WHATS_NEW
+from docs_over_priors.realchange.reasons import Reason
 from docs_over_priors.realchange.verification import SCORING_RUNTIME, Verdict, suite_of
 
 FAMILY = "real_change"
@@ -24,8 +25,20 @@ ORIGINS = {
 }
 
 
-def render_doc(candidate: Candidate) -> str:
-    """The update notice: where the change is documented, the quoted entry, the signatures and a documentation excerpt."""
+# The change types the pool's labels use, by the candidate's `kind` (a new function is its own type).
+CHANGE_TYPES = {
+    "new function": "new_function",
+    "new parameter": "new_param",
+    "changed default": "default_change",
+    "changed return": "return_change",
+    "renamed": "rename",
+    "removed or deprecated with replacement": "removed_or_deprecated",
+    "changed behavior": "semantics",
+}
+
+
+def render_doc(candidate: Candidate, reason: Reason | None = None) -> str:
+    """The update notice: where the change is documented, the quoted entry, the reason, the signatures and an excerpt."""
     origin = ORIGINS[candidate.source_kind].format(version=candidate.version)
     excerpt = candidate.reference
     if not excerpt and candidate.source_kind == LIBRARY and len(candidate.quote) < SHORT_QUOTE_CHARS:
@@ -39,6 +52,7 @@ def render_doc(candidate: Candidate) -> str:
         f"Released in: Python {candidate.version}",
         f"Changelog entry ({origin}, {candidate.url}):",
         *(f"    {line}" for line in candidate.quote.splitlines()),
+        *([f"Reason ({reason.url}):", f'    "{reason.quote}"'] if reason else []),
         "Signature:" if len(candidate.signatures) == 1 else "Signatures:",
         *(f"    {signature}" for signature in candidate.signatures),
     ]
@@ -47,9 +61,9 @@ def render_doc(candidate: Candidate) -> str:
     return "\n".join(lines)
 
 
-def build_row(index: int, candidate: Candidate, draft: Draft, verdict: Verdict) -> dict:
+def build_row(index: int, candidate: Candidate, draft: Draft, verdict: Verdict, reason: Reason | None = None) -> dict:
     """One row; `meta` keeps the provenance (page, fetch date, digest), both versions and the verdict matrix."""
-    doc = render_doc(candidate)
+    doc = render_doc(candidate, reason)
     old = PREVIOUS[candidate.version]
     return {
         "id": f"realchange-{candidate.id.removeprefix('rc-')}{'-v2' if draft.attempt == VARIANT_ATTEMPT else ''}",
@@ -73,6 +87,9 @@ def build_row(index: int, candidate: Candidate, draft: Draft, verdict: Verdict) 
             "fetched_on": candidate.fetched_on,
             "change": candidate.id,
             "change_kind": candidate.kind,
+            "change_type": CHANGE_TYPES[candidate.kind],
+            "new_version": candidate.version,
+            "reason": reason.to_json() if reason else None,
             "python_version": candidate.version,
             "old_version": old,
             "scoring_runtime": SCORING_RUNTIME,

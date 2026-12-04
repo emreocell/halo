@@ -304,7 +304,7 @@ def test_fetch_arguments_name_every_page_once_and_only_python_3_10_to_3_12(tmp_p
     assert arguments[:2] == ["--out-dir", str(tmp_path)]
     assert urls == [source.url for source in page_sources()] and len(set(urls)) == len(urls) == 28
     assert not any(f"/3.{minor}/" in url for url in urls for minor in (13, 14))
-    assert {source.version for source in page_sources() if source.version} == set(VERSIONS)
+    assert {source.version for source in page_sources() if source.version} == set(VERSIONS[3:])
 
 
 def test_load_pages_finds_each_page_by_the_digest_its_record_names(tmp_path):

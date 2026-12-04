@@ -10,7 +10,7 @@ import re
 from dataclasses import dataclass
 
 from docs_over_priors.realchange.candidates import Candidate
-from docs_over_priors.realchange.overlap import find_hits, function_paths
+from docs_over_priors.realchange.overlap import OverlapHit, find_hits, function_paths
 
 WORD = re.compile(r"\w+")
 RUN_WORDS = 6
@@ -84,4 +84,18 @@ def split_rows(rows: list[dict], verdicts: dict[str, Verdict]) -> tuple[list[dic
     kept, dropped = [], []
     for row in rows:
         (dropped if verdicts[row["meta"]["change"]].hits else kept).append(row)
+    return kept, dropped
+
+
+def split_by_text(
+    candidates: list[Candidate], arena: dict[str, list[str]], natural: list[dict]
+) -> tuple[list[Candidate], dict[str, list[OverlapHit]]]:
+    """The candidates with no path, name or text hit, and the hits of every dropped one by candidate id."""
+    kept, dropped = [], {}
+    for candidate in candidates:
+        verdict = classify(candidate, arena, natural)
+        if verdict.hits:
+            dropped[candidate.id] = [OverlapHit(candidate.api, "recheck", hit) for hit in verdict.hits]
+        else:
+            kept.append(candidate)
     return kept, dropped

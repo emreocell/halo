@@ -28,7 +28,7 @@ SYSTEM_MESSAGE = (
     "You extract documented behaviour changes of the Python standard library from official release documentation. "
     "Reply with one JSON object and nothing else."
 )
-REFERENCE = re.compile(r"(?:bpo|gh|GH)-\d+|GH-\d+", re.IGNORECASE)
+REFERENCE = re.compile(r"(?<![\w-])(?:bpo|gh)-\d+\b", re.IGNORECASE)
 INSTRUCTIONS = """Read the documentation excerpt below and list the changes of Python standard-library functions or classes that a program can observe through plain data (numbers, strings, lists, tuples, dicts). For each change give:
 - "module": one of {modules} (use "builtins" for a builtin function or type).
 - "api": the dotted name of the function, class or method (for example "itertools.pairwise", "bisect.bisect_left", "int.bit_count").

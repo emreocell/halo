@@ -4,7 +4,13 @@ import json
 import re
 from pathlib import Path
 
-from docs_over_priors.distill.teachers import BASETEN_ENDPOINT, Teacher, latest_requests, query_teacher
+from docs_over_priors.distill.teachers import (
+    BASETEN_ENDPOINT,
+    NEBIUS_ENDPOINT,
+    Teacher,
+    latest_requests,
+    query_teacher,
+)
 
 KEY_VARIABLE = "BASETEN_API_KEY"
 # USD per million tokens from the Baseten Model APIs price list (GET /v1/models).
@@ -16,6 +22,17 @@ HELPERS = {
     )
 }
 DEFAULT_HELPER = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+NEBIUS_KEY_VARIABLE = "NEBIUS_API_KEY"
+# Nebius lists no prices for the Flash model: the spend meter charges twice Baseten's rate, an upper bound.
+NEBIUS_HELPERS = {
+    helper.model: helper
+    for helper in (
+        Teacher("deepseek-ai/DeepSeek-V4.1-Flash-1017", NEBIUS_ENDPOINT, NEBIUS_KEY_VARIABLE, 0.6, 2.4),
+        Teacher("moonshotai/Kimi-K3.1-Pro", NEBIUS_ENDPOINT, NEBIUS_KEY_VARIABLE, 2.0, 10.0),
+    )
+}
+PROVIDERS = {"baseten": HELPERS, "nebius": NEBIUS_HELPERS}
+PROVIDER_KEYS = {"baseten": KEY_VARIABLE, "nebius": NEBIUS_KEY_VARIABLE}
 # Baseten answers 429 well below the 32 workers the other teachers take.
 WORKERS = 6
 FENCED_JSON = re.compile(r"```(?:json)?\s*\n(.*?)```", re.DOTALL)
@@ -46,13 +63,14 @@ def ask_helper(
     max_tokens: int,
     temperature: float = 0.2,
     workers: int = WORKERS,
+    provider: str = "baseten",
     send=None,
     pause=None,
 ) -> tuple[dict[str, str], dict]:
     """One reply text per prompt id (empty when the request failed) and the client's summary; `send` and `pause` are for tests."""
     options = {name: value for name, value in (("send", send), ("pause", pause)) if value is not None}
     summary = query_teacher(
-        HELPERS[model],
+        PROVIDERS[provider][model],
         prompts,
         journal,
         samples=1,

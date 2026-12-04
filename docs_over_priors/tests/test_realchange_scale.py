@@ -1,0 +1,317 @@
+"""The standard-library scale-up of the real-change pool: version scope, per-change interpreters, reasons, no network.
+
+Nothing here runs drafted code; the fetch and helper calls are fakes.
+"""
+
+import ast
+import datetime
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from docs_over_priors.realchange import container_driver
+from docs_over_priors.realchange.candidates import KINDS, Candidate, extraction_prompt, find_refs, gate_entry
+from docs_over_priors.realchange.helper import ask_helper
+from docs_over_priors.realchange.items import CHANGE_TYPES, build_row, render_doc
+from docs_over_priors.realchange.pages import (
+    PREVIOUS,
+    SCOPE_PILOT,
+    SCOPE_STDLIB,
+    TRAIN_VERSIONS,
+    VERSIONS,
+    Page,
+    PageSource,
+    page_sources,
+)
+from docs_over_priors.realchange.reasons import (
+    Discussion,
+    Reason,
+    fetch_all,
+    fetch_discussion,
+    find_reasons,
+    gate_reason,
+    parse_ref,
+)
+from docs_over_priors.realchange.recheck import split_by_text
+from docs_over_priors.realchange.spans import CHANGELOG_MODULE, Span
+from docs_over_priors.realchange.verification import (
+    PILOT_INTERPRETERS,
+    Verdict,
+    build_jobs,
+    decide,
+    interpreters_for,
+    judge_all,
+)
+from docs_over_priors.tests.test_realchange_verification import GOOD, MISSING, candidate, draft, matrix
+
+TODAY = datetime.date(2026, 12, 4)
+
+
+def test_the_train_range_stops_before_the_evaluation_slice_and_every_release_has_a_predecessor():
+    assert TRAIN_VERSIONS == ("3.7", "3.8", "3.9", "3.10", "3.11")
+    assert "3.12" not in TRAIN_VERSIONS and set(VERSIONS) == set(PREVIOUS)
+    assert PREVIOUS["3.7"] == "3.6"
+
+
+def test_the_stdlib_scope_reads_3_7_to_3_11_and_the_builtin_pages_but_never_3_12_whats_new():
+    sources = page_sources(SCOPE_STDLIB)
+    urls = [source.url for source in sources]
+    assert len(set(urls)) == len(urls)
+    assert {source.version for source in sources if source.version} == set(TRAIN_VERSIONS)
+    assert any(url.endswith("/library/stdtypes.html") for url in urls)
+    assert not any(url.endswith(("/whatsnew/3.12.html", "/3.12/whatsnew/changelog.html")) for url in urls)
+    assert len(page_sources(SCOPE_PILOT)) == 28
+
+
+def test_a_change_needs_the_previous_release_its_own_and_the_scoring_runtime():
+    assert interpreters_for("3.7") == ("3.6", "3.7", "3.12")
+    assert interpreters_for("3.11") == ("3.10", "3.11", "3.12")
+    assert interpreters_for("3.12") == ("3.11", "3.12")
+
+
+def test_jobs_name_their_interpreters_only_when_candidates_are_given():
+    cand = candidate(version="3.8", api="math.prod")
+    made = draft(cand=cand)
+    assert build_jobs([made])[0]["interpreters"] == list(PILOT_INTERPRETERS)
+    assert build_jobs([made], {cand.id: cand})[0]["interpreters"] == ["3.7", "3.8", "3.12"]
+
+
+def test_judging_a_3_7_change_needs_runs_on_3_6_3_7_and_3_12_only():
+    cand = candidate(api="datetime.date.fromisoformat", module="datetime", version="3.7")
+    made = draft(cand=cand)
+    results = matrix(made, {"3.6": MISSING, "3.7": GOOD, "3.12": GOOD}, {"3.7": GOOD})
+    verdict = judge_all([made], {cand.id: cand}, results)[0]
+    assert verdict.kept and set(verdict.statuses["reference"]) == {"3.6", "3.7", "3.12"}
+    broken = matrix(made, {"3.6": GOOD, "3.7": GOOD, "3.12": GOOD})
+    assert judge_all([made], {cand.id: cand}, broken)[0].reason == "reference_passes_old"
+
+
+def test_a_run_that_did_not_happen_is_not_evidence():
+    statuses = {"reference": {"3.6": {"status": "not_run", "detail": ""}, "3.7": {"status": "passed", "detail": ""}}}
+    statuses["reference"]["3.12"] = {"status": "passed", "detail": ""}
+    assert decide(statuses, "3.7") == "old_failure_not_evidence"
+    assert isinstance(Verdict("c", 1, "kept", {}, {}).to_json(), dict)
+
+
+def test_python_3_6_to_3_8_start_the_runner_through_the_legacy_loader():
+    expected = "sandbox_runner.py" if container_driver.sys.version_info >= (3, 9) else "legacy_runner.py"
+    assert expected == container_driver.RUNNER_NAME
+    assert container_driver.RUNNER.endswith(expected)
+
+
+def test_the_legacy_loader_keeps_the_annotations_the_runner_and_wire_still_have():
+    realchange = Path(container_driver.HERE)
+    tree = ast.parse((realchange / "legacy_runner.py").read_text(encoding="utf-8"))
+    rewrites = next(
+        ast.literal_eval(node.value)
+        for node in tree.body
+        if isinstance(node, ast.Assign) and node.targets[0].id == "PLAIN_ANNOTATIONS"
+    )
+    harness = realchange.parent / "harness"
+    combined = "".join((harness / name).read_text(encoding="utf-8") for name in ("wire.py", "sandbox_runner.py"))
+    # Each rewrite must still match the harness source, or Python 3.6 to 3.8 would crash on import.
+    assert len(rewrites) == 3 and all(old in combined for old, _ in rewrites)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "`str.removeprefix()` was added.",
+        "sorted() now accepts",
+        "dict.fromkeys is faster",
+        "math.prod added",
+        "`json`",
+    ],
+)
+def test_changelog_bullets_about_builtins_and_allowed_modules_are_read(text):
+    assert CHANGELOG_MODULE.search(text)
+
+
+@pytest.mark.parametrize("text", ["os.posix_spawnp fails", "the sortedness of things", "asyncio’s event loop"])
+def test_changelog_bullets_about_other_modules_are_not(text):
+    assert CHANGELOG_MODULE.search(text) is None
+
+
+def test_find_refs_reads_the_paragraph_of_the_quote_only():
+    text = "- bpo-111: `math.prod()` was added. (Contributed by A in bpo-222.)\n\n- bpo-333: another thing, gh-44."
+    assert find_refs(text, "`math.prod()` was added.") == ("bpo-111", "bpo-222")
+    assert find_refs(text, "another thing") == ("bpo-333", "gh-44")
+    assert find_refs(text, "not in the text") == ()
+
+
+def test_extraction_prompt_lists_the_versions_it_is_given():
+    span = Span("s", "https://p", "https://p#a", "whatsnew", "3.8", "text")
+    user = extraction_prompt(span, TRAIN_VERSIONS)[1]["content"]
+    assert "['3.7', '3.8', '3.9', '3.10', '3.11']" in user and "3.12" not in user
+
+
+def test_the_gate_refuses_a_release_outside_the_given_versions_and_keeps_the_refs():
+    span = Span("s", "https://p", "https://p#a", "whatsnew", "3.12", "Add math.sumprod(). (Contributed by A in gh-1.)")
+    page = Page(PageSource("https://p", "whatsnew", "3.12"), "md", "ab" * 32, "2026-12-04")
+    entry = {
+        "module": "math",
+        "api": "math.sumprod",
+        "version": "3.12",
+        "kind": "new function",
+        "quote": "Add math.sumprod().",
+        "signatures": ["math.sumprod(p, q)"],
+        "old_behavior": "absent",
+        "new_behavior": "present",
+    }
+    assert gate_entry(entry, span, {"https://p": page}, TRAIN_VERSIONS) == (None, "version_out_of_range")
+    kept, reason = gate_entry(entry, span, {"https://p": page})
+    assert reason == "ok" and kept.refs == ("gh-1",)
+    assert Candidate.from_json(json.loads(json.dumps(kept.to_json()))) == kept
+
+
+def test_parse_ref_accepts_only_bpo_and_gh():
+    assert parse_ref("bpo-35746") == ("bpo", 35746) and parse_ref("gh-9") == ("gh", 9)
+    assert parse_ref("pep-8") is None
+
+
+def calls_for(issue, comments):
+    def call(path):
+        return comments if path.endswith("per_page=6") else issue
+
+    return call
+
+
+def test_fetch_discussion_resolves_bpo_numbers_and_hashes_the_text():
+    issue = {"title": "Add prod", "body": "People keep writing reduce(mul)."}
+    comments = [{"body": "Agreed."}]
+    found = fetch_discussion("bpo-5", TODAY, calls_for(issue, comments), lambda number: 777)
+    assert found.url == "https://github.com/python/cpython/issues/777"
+    assert "reduce(mul)" in found.text and len(found.sha256) == 64 and found.fetched_on == "2026-12-04"
+    assert fetch_discussion("bpo-5", TODAY, calls_for(issue, comments), lambda number: None) is None
+
+
+def test_fetch_discussion_gives_up_on_a_failed_or_malformed_call():
+    def failing(path):
+        raise subprocess.CalledProcessError(1, "gh")
+
+    assert fetch_discussion("gh-5", TODAY, failing) is None
+    assert fetch_discussion("gh-5", TODAY, lambda path: []) is None
+    assert (
+        fetch_discussion("gh-5", TODAY, lambda path: {"title": "", "body": ""} if "comments" not in path else [])
+        is None
+    )
+
+
+def test_fetch_all_fetches_each_reference_once():
+    seen = []
+
+    def fetch(ref):
+        seen.append(ref)
+        return Discussion(ref, f"https://x/{ref}", "t", "text", "2026-12-04", "0" * 64)
+
+    first, second = candidate(refs=("gh-1", "gh-2", "gh-3")), candidate(api="x.y", refs=("gh-1",))
+    found = fetch_all([first, second], fetch)
+    assert sorted(seen) == ["gh-1", "gh-2"]  # at most two references per change
+    assert [d.ref for d in found[first.id]] == ["gh-1", "gh-2"]
+
+
+def discussion(text="Because reduce(mul) is slow and everyone writes it. Other words."):
+    return Discussion("gh-1", "https://github.com/python/cpython/issues/1", "t", text, "2026-12-04", "1" * 64)
+
+
+def test_a_reason_must_be_verbatim_short_and_non_empty():
+    cand = candidate(refs=("gh-1",))
+    ok = json.dumps({"reason_quote": "Because reduce(mul) is slow and everyone writes it."})
+    assert gate_reason(ok, cand, discussion()).quote.startswith("Because reduce(mul)")
+    assert gate_reason(json.dumps({"reason_quote": "Because it is nice."}), cand, discussion()) is None
+    assert gate_reason(json.dumps({"reason_quote": ""}), cand, discussion()) is None
+    assert gate_reason(json.dumps({"reason_quote": "x" * 500}), cand, discussion("x" * 500)) is None
+    assert gate_reason("no json", cand, discussion()) is None
+    assert gate_reason("[1]", cand, discussion()) is None
+
+
+def test_find_reasons_counts_every_outcome():
+    with_reason = candidate(api="a.b", refs=("gh-1",))
+    unstated = candidate(api="c.d", refs=("gh-1",))
+    unfetched = candidate(api="e.f", refs=("gh-9",))
+    no_ref = candidate(api="g.h")
+    found = {with_reason.id: [discussion()], unstated.id: [discussion()], unfetched.id: [], no_ref.id: []}
+    quote = json.dumps({"reason_quote": "Because reduce(mul) is slow and everyone writes it."})
+
+    def ask(prompts):
+        assert {p["id"] for p in prompts} == {f"{with_reason.id}|gh-1", f"{unstated.id}|gh-1"}
+        return {f"{with_reason.id}|gh-1": quote, f"{unstated.id}|gh-1": json.dumps({"reason_quote": ""})}
+
+    reasons, outcomes = find_reasons([with_reason, unstated, unfetched, no_ref], found, ask)
+    assert [r.candidate for r in reasons] == [with_reason.id]
+    assert outcomes == {"no_reference": 1, "not_fetched": 1, "no_reason_stated": 1, "reason": 1}
+
+
+def test_the_reason_enters_the_notice_and_the_labels_of_the_row():
+    cand = candidate(version="3.8", api="math.prod", module="math", refs=("gh-1",))
+    reason = Reason(
+        cand.id, "gh-1", "https://github.com/python/cpython/issues/1", "Because it is slow.", "d", "0" * 64
+    )
+    doc = render_doc(cand, reason)
+    assert 'Reason (https://github.com/python/cpython/issues/1):\n    "Because it is slow."' in doc
+    assert "Reason (" not in render_doc(cand)
+    made = draft(cand=cand)
+    results = matrix(made, {"3.7": MISSING, "3.8": GOOD, "3.12": GOOD})
+    verdict = judge_all([made], {cand.id: cand}, results)[0]
+    row = build_row(0, cand, made, verdict, reason)
+    assert (
+        row["meta"]["reason"]["quote"] == "Because it is slow."
+        and "Because it is slow." in row["prompt"][-1]["content"]
+    )
+    assert (row["meta"]["change_type"], row["meta"]["old_version"], row["meta"]["new_version"]) == (
+        "new_function",
+        "3.7",
+        "3.8",
+    )
+    assert build_row(0, cand, made, verdict)["meta"]["reason"] is None
+
+
+def test_every_candidate_kind_has_a_change_type_label():
+    assert set(CHANGE_TYPES) == set(KINDS)
+
+
+def test_the_text_recheck_drops_a_change_that_names_a_natural_function():
+    cand = candidate(api="statistics.correlation", module="statistics", quote="Added correlation().", version="3.10")
+    natural = [{"key": "n", "module": "statistics", "paths": ["statistics.correlation"], "text": "ranked"}]
+    kept, dropped = split_by_text([cand], {}, natural)
+    assert kept == [] and cand.id in dropped
+    other = candidate(api="math.prod", module="math", quote="Added prod.", version="3.8")
+    assert split_by_text([other], {}, natural)[0] == [other]
+
+
+def test_a_helper_can_run_on_nebius_with_a_bearer_key(tmp_path):
+    seen = []
+
+    def send(request, timeout):
+        seen.append((request.full_url, request.get_header("Authorization")))
+        body = {
+            "choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+        }
+
+        class Reply:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, *args):
+                return json.dumps(body).encode()
+
+        return Reply()
+
+    prompts = [{"id": "p", "prompt": [{"role": "user", "content": "hi"}]}]
+    ask_helper(
+        prompts,
+        tmp_path / "j.jsonl",
+        model="deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        budget=1.0,
+        key="k",
+        max_tokens=10,
+        provider="nebius",
+        send=send,
+    )
+    assert seen == [("https://api.tokenfactory.nebius.com/v1/chat/completions", "Bearer k")]

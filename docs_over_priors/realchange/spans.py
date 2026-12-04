@@ -34,7 +34,13 @@ BEHAVIOUR_WORDS = re.compile(
     re.IGNORECASE,
 )
 # Older changelog bullets name a module in backticks without a link, so a dotted name or a quoted module counts too.
-CHANGELOG_MODULE = re.compile(rf"\b(?:{MODULE_NAMES})\.[A-Za-z_]\w+|`(?:{MODULE_NAMES})`")
+BUILTIN_NAMES = (
+    "bool|bytearray|bytes|complex|dict|float|frozenset|int|list|range|set|slice|str|tuple|"
+    "abs|all|any|divmod|enumerate|filter|format|isinstance|len|map|max|min|pow|print|reversed|round|sorted|sum|zip"
+)
+CHANGELOG_MODULE = re.compile(
+    rf"\b(?:{MODULE_NAMES})\.[A-Za-z_]\w+|`(?:{MODULE_NAMES})`|(?<![\w.])(?:{BUILTIN_NAMES})(?:\.[A-Za-z_]\w+|\(\))"
+)
 
 
 @dataclass(frozen=True)
