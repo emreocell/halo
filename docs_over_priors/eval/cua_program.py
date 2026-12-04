@@ -17,6 +17,7 @@ from pathlib import Path
 
 from docs_over_priors.harness.containment import IS_WINDOWS, run_contained_process, unframe_result
 from docs_over_priors.harness.environment import build_untrusted_environment
+from docs_over_priors.harness.numpy_surface import THREAD_ENVIRONMENT
 
 try:
     import resource
@@ -89,6 +90,8 @@ def apply_limits(memory_bytes: int, cpu_seconds: int) -> None:
     resource.setrlimit(resource.RLIMIT_CPU, (cpu_seconds, cpu_seconds))
     resource.setrlimit(resource.RLIMIT_FSIZE, (FILE_BYTES, FILE_BYTES))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    # Counts every task of the user, threads included, so 0 forbids forking and threads alike; root is exempt.
+    resource.setrlimit(resource.RLIMIT_NPROC, (0, 0))
 
 
 def isolate_stdio() -> int:
@@ -175,17 +178,16 @@ def default_interpreter() -> str:
 
 
 def child_environment(workdir: str) -> dict[str, str]:
-    """No inherited variable except the dynamic-loader path; one thread per math library; no GPU. Built through
-    `build_untrusted_environment`, so no credential of the parent reaches the program."""
+    """No inherited variable except the dynamic-loader path; one thread per math library, since the child may start
+    none (`apply_limits`); no GPU. Built through `build_untrusted_environment`, so no credential of the parent reaches
+    the program."""
     environment = {
         "PYTHONHASHSEED": "0",
         "PYTHONUTF8": "1",
         "TMPDIR": workdir,
         "TEMP": workdir,
         "TMP": workdir,
-        "OMP_NUM_THREADS": "1",
-        "OPENBLAS_NUM_THREADS": "1",
-        "MKL_NUM_THREADS": "1",
+        **THREAD_ENVIRONMENT,
         "CUDA_VISIBLE_DEVICES": "",
     }
     if IS_WINDOWS:
