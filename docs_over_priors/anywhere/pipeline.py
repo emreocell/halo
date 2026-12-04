@@ -1,0 +1,380 @@
+"""The run-anywhere stages: preflight, image pull, train, evaluate base and adapter, compare, manifest.
+
+Each step leaves a marker in `<run>/markers` whose token fingerprints its inputs, so a rerun skips what finished
+and redoes what an input change made stale. With `dry_run` every docker command is printed and nothing else happens.
+"""
+
+import hashlib
+import json
+import queue
+import time
+from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+from docs_over_priors.anywhere.docker import (
+    INPUT_ROOT,
+    PACKAGE_ROOT,
+    PULL_TIMEOUT_SECONDS,
+    DockerConfig,
+    Job,
+    Mount,
+    Runner,
+    build_pull_command,
+    build_run_command,
+    format_command,
+)
+from docs_over_priors.anywhere.evals import build_final_arguments, build_side_effect_arguments
+from docs_over_priors.anywhere.preflight import Host, PreflightError, run_preflight
+from docs_over_priors.modal.experiment_errors import StepFailed
+from docs_over_priors.modal.experiment_workspace import Workspace, file_digest, validate_name, validate_results_dir
+from docs_over_priors.recipes import require_recipe
+
+BASE_LABEL = "base"
+SIDE_SUFFIX = "-side-effects"
+ADAPTER_FILES = ("adapter_config.json", "adapter_model.safetensors", "trainer_state.json")
+CONTAINER_MODULE = "docs_over_priors.anywhere.container"
+DRY_RUN_TOKEN = "dry-run"
+TOKEN_LENGTH = 16
+
+
+@dataclass(frozen=True)
+class Settings:
+    stage: str
+    run_name: str
+    scratch: Path
+    package_dir: Path
+    docker: DockerConfig
+    gpus: str
+    dataset: Path | None
+    config_name: str
+    overrides: tuple[str, ...]
+    max_steps: int
+    adapter: Path | None
+    base_completions: Path | None
+    side_effects: bool
+    train_timeout: int
+    eval_timeout: int
+    dry_run: bool
+    reproduce: str = ""
+
+
+@dataclass(frozen=True)
+class EvalRun:
+    """One evaluator run: a label, the adapter it merges (none for the base) and the flags it takes."""
+
+    label: str
+    adapter: Path | None
+    arguments: tuple[str, ...]
+
+
+def fingerprint(parts: dict) -> str:
+    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode("utf-8")).hexdigest()[:TOKEN_LENGTH]
+
+
+def count_rows(path: Path) -> int:
+    with path.open(encoding="utf-8") as handle:
+        return sum(1 for line in handle if line.strip())
+
+
+def validate_training_file(path: Path) -> int:
+    """Row count of a pipeline JSONL file; raises when it is missing, not JSONL, empty or not prompt rows."""
+    if path.suffix != ".jsonl" or not path.is_file():
+        raise ValueError(f"--dataset must be an existing .jsonl file, not {path}")
+    with path.open(encoding="utf-8") as handle:
+        first = next((line for line in handle if line.strip()), None)
+    if first is None:
+        raise ValueError(f"{path} is empty")
+    try:
+        row = json.loads(first)
+    except json.JSONDecodeError:
+        raise ValueError(f"{path} is not JSON Lines") from None
+    if not isinstance(row, dict) or not isinstance(row.get("prompt"), list):
+        raise ValueError(f"{path}: every row needs a `prompt` message list (the sft_rft conversation field)")
+    return count_rows(path)
+
+
+class Pipeline:
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        runner: Runner,
+        host: Host | None = None,
+        environment: Mapping[str, str] | None = None,
+        secrets: Mapping[str, str] | None = None,
+        say: Callable[[str], None] = print,
+    ):
+        if settings.run_name == BASE_LABEL:
+            raise ValueError(f"--run-name cannot be {BASE_LABEL!r}: it labels the base evaluation")
+        self.settings = settings
+        self.runner = runner
+        self.host = host if host is not None else Host()
+        self.environment = dict(environment or {}) | dict(secrets or {})
+        self.secret_values = tuple((secrets or {}).values())
+        self.say = say
+        self.scratch = settings.scratch.resolve()
+        try:
+            name = validate_name(settings.run_name)
+        except ValueError as error:
+            raise ValueError(str(error).replace("--name", "--run-name")) from None
+        self.run_dir = validate_results_dir(self.scratch / "anywhere", name)
+        self.workspace = Workspace(self.run_dir)
+        self.adapter_dir = settings.adapter.resolve() if settings.adapter else self.run_dir / "outputs" / "adapter"
+        self.gpus: list[int] = []
+
+    @property
+    def does_train(self) -> bool:
+        return self.settings.stage in ("train", "all")
+
+    @property
+    def does_evaluate(self) -> bool:
+        return self.settings.stage in ("eval", "all")
+
+    def run(self) -> None:
+        if self.does_train:
+            require_recipe(self.settings.config_name)
+        self.prepare()
+        if self.does_train:
+            self.train()
+        if self.does_evaluate:
+            self.evaluate()
+            self.compare()
+        self.write_manifest()
+
+    def container_name(self, label: str) -> str:
+        return f"dop-anywhere-{self.settings.run_name}-{label}"
+
+    def container_names(self) -> list[str]:
+        labels = ["train"] if self.does_train else []
+        if self.does_evaluate:
+            labels += [run.label for run in self.eval_runs()] + [
+                f"compare-{name}" for name, _, _ in self.comparisons()
+            ]
+        return [self.container_name(label) for label in labels]
+
+    def prepare(self) -> None:
+        settings = self.settings
+        if settings.dry_run:
+            self.say("# dry run: nothing below is executed")
+            self.gpus = [0] if settings.gpus == "auto" else [int(index) for index in settings.gpus.split(",")]
+        else:
+            self.run_dir.mkdir(parents=True, exist_ok=True)
+            self.gpus = run_preflight(
+                self.host,
+                scratch=self.scratch,
+                train=self.does_train,
+                evaluate=self.does_evaluate,
+                gpus=settings.gpus,
+                blackwell_ok="hopper" not in settings.docker.image,
+                containers=self.container_names(),
+            )
+            self.say(f"GPUs {self.gpus}; run folder {self.run_dir}")
+        if not self.image_present():
+            pull = build_pull_command(settings.docker.image)
+            self.execute(Job("pull", tuple(pull), self.run_dir / "logs" / "pull.log", PULL_TIMEOUT_SECONDS))
+
+    def image_present(self) -> bool:
+        if self.settings.dry_run:
+            return False
+        try:
+            self.host.run_text(["docker", "image", "inspect", "--format", "{{.Id}}", self.settings.docker.image])
+        except PreflightError:
+            return False
+        return True
+
+    def execute(self, job: Job) -> None:
+        """Print the command in a dry run, otherwise run it; a nonzero exit raises StepFailed."""
+        if self.settings.dry_run:
+            self.say(format_command(job.argv))
+            return
+        code = self.runner(job, self.environment, self.secret_values)
+        if code:
+            raise StepFailed(f"{job.label} exited with code {code}; see {job.log}")
+
+    def step(self, name: str, outputs: list[Path], token: str, action: Callable[[], None]) -> bool:
+        """Run `action` unless its marker holds the same token and every output is still on disk; True if it ran."""
+        if self.settings.dry_run:
+            self.say(f"# step {name}")
+            action()
+            return True
+        if self.workspace.is_done(name, token) and all(path.is_file() for path in outputs):
+            self.say(f"skip  {name} (finished earlier)")
+            return False
+        self.workspace.clear_marker(name)
+        self.say(f"start {name}")
+        started = time.monotonic()
+        action()
+        if missing := [path.name for path in outputs if not path.is_file()]:
+            raise StepFailed(f"{name} did not write {', '.join(missing)}")
+        seconds = time.monotonic() - started
+        self.workspace.mark_done(name, seconds, token)
+        self.say(f"done  {name} in {seconds:.0f}s")
+        return True
+
+    def token(self, **parts) -> str:
+        """The marker token of a step: a fingerprint of the image and the inputs it names."""
+        return fingerprint({"image": self.settings.docker.image, **parts})
+
+    def build_mounts(self, *extra: Mount) -> list[Mount]:
+        """The scratch volume at its own path (container paths equal host paths), the source package, `extra`."""
+        scratch = str(self.scratch)
+        package = Mount(str(self.settings.package_dir), str(PACKAGE_ROOT / "docs_over_priors"))
+        return [Mount(scratch, scratch, read_only=False), package, *extra]
+
+    def mount_input(self, path: Path, container_name: str, mounts: list[Mount]) -> str:
+        """The in-container path of `path`: itself under the scratch volume, else a read-only mount of it."""
+        if path.is_relative_to(self.scratch):
+            return str(path)
+        inside = str(INPUT_ROOT / container_name)
+        mounts.append(Mount(str(path), inside))
+        return inside
+
+    def build_job(
+        self, label: str, gpu: int | None, inner: list[str], timeout: int, mounts: list[Mount], prefix: str = ""
+    ) -> Job:
+        name = self.container_name(label)
+        argv = build_run_command(self.settings.docker, name=name, gpu=gpu, mounts=mounts, inner=inner)
+        return Job(label, tuple(argv), self.run_dir / "logs" / f"{label}.log", timeout, name, prefix)
+
+    def train(self) -> None:
+        settings = self.settings
+        if settings.dataset is None:
+            raise ValueError("train needs --dataset")
+        dataset = settings.dataset.resolve()
+        rows = validate_training_file(dataset)
+        self.say(f"training data: {dataset.name}, {rows} rows")
+        token = DRY_RUN_TOKEN
+        if not settings.dry_run:
+            config = settings.package_dir / "configs" / f"{settings.config_name}.yaml"
+            token = self.token(
+                dataset=file_digest(dataset),
+                config=file_digest(config),
+                config_name=settings.config_name,
+                overrides=list(settings.overrides),
+                max_steps=settings.max_steps,
+            )
+        mounts = self.build_mounts()
+        container_dataset = self.mount_input(dataset, "train.jsonl", mounts)
+        inner = ["python", "-m", CONTAINER_MODULE, "train", "--run-dir", str(self.run_dir)]
+        inner += ["--dataset", container_dataset, "--config-name", settings.config_name]
+        inner += ["--max-steps", str(settings.max_steps)]
+        for override in settings.overrides:
+            inner += ["--override", override]
+        job = self.build_job("train", self.gpus[0], inner, settings.train_timeout, mounts)
+        outputs = [self.run_dir / "outputs" / "training_summary.json"]
+        outputs += [self.run_dir / "outputs" / "adapter" / name for name in ADAPTER_FILES]
+        self.step("train", outputs, token, lambda: self.execute(job))
+
+    def eval_runs(self) -> list[EvalRun]:
+        """The base and adapter runs of the final flags, then of the side-effect flags when asked for; the base run
+        of the final flags is left out when `--base-completions` stands in for it."""
+        settings = self.settings
+        passes = [("", tuple(build_final_arguments()))]
+        if settings.side_effects:
+            passes.append((SIDE_SUFFIX, tuple(build_side_effect_arguments())))
+        runs = []
+        for suffix, arguments in passes:
+            if suffix or settings.base_completions is None:
+                runs.append(EvalRun(BASE_LABEL + suffix, None, arguments))
+            runs.append(EvalRun(settings.run_name + suffix, self.adapter_dir, arguments))
+        return runs
+
+    def evaluate(self) -> None:
+        if not self.settings.dry_run:
+            if not all((self.adapter_dir / name).is_file() for name in ADAPTER_FILES):
+                raise ValueError(f"no complete adapter at {self.adapter_dir}: run `train` first or pass --adapter")
+            (self.run_dir / "evals").mkdir(parents=True, exist_ok=True)
+        slots: queue.Queue[int] = queue.Queue()
+        for index in self.gpus:
+            slots.put(index)
+        with ThreadPoolExecutor(max_workers=len(self.gpus)) as pool:
+            futures = [pool.submit(self.evaluate_one, run, slots) for run in self.eval_runs()]
+        for future in futures:
+            future.result()
+
+    def evaluate_one(self, run: EvalRun, slots: "queue.Queue[int]") -> None:
+        settings = self.settings
+        result = self.run_dir / "evals" / f"eval_{run.label}.json"
+        completions = self.run_dir / "evals" / f"completions_{run.label}.jsonl"
+        token = DRY_RUN_TOKEN
+        if not settings.dry_run:
+            adapter = file_digest(run.adapter / "adapter_model.safetensors") if run.adapter else None
+            token = self.token(arguments=list(run.arguments), adapter=adapter)
+        mounts = self.build_mounts()
+        inner = ["python", "-m", CONTAINER_MODULE, "eval", "--run-dir", str(self.run_dir), "--out", str(result)]
+        inner += ["--completions-out", str(completions)]
+        if run.adapter is not None:
+            inner += ["--adapter", self.mount_input(run.adapter, "adapter", mounts)]
+            inner += ["--adapter-label", f"anywhere:{settings.run_name}/adapter"]
+        inner += ["--", *run.arguments]
+
+        def action() -> None:
+            gpu = slots.get()
+            try:
+                job = self.build_job(run.label, gpu, inner, settings.eval_timeout, mounts, f"[{run.label}] ")
+                self.execute(job)
+            finally:
+                slots.put(gpu)
+
+        self.step(f"eval-{run.label}", [result, completions], token, action)
+
+    def comparisons(self) -> list[tuple[str, Path, Path]]:
+        """(report name, base completions, adapter completions) for the final flags and the side-effect pass."""
+        settings = self.settings
+        evals = self.run_dir / "evals"
+        pairs = []
+        for suffix in ("", SIDE_SUFFIX) if settings.side_effects else ("",):
+            base = evals / f"completions_{BASE_LABEL}{suffix}.jsonl"
+            if settings.base_completions is not None and not suffix:
+                base = settings.base_completions.resolve()
+            pairs.append((f"paired{suffix}", base, evals / f"completions_{settings.run_name}{suffix}.jsonl"))
+        return pairs
+
+    def compare(self) -> None:
+        for name, base, tuned in self.comparisons():
+            mounts = self.build_mounts()
+            inner = ["python", "-m", "docs_over_priors.eval.paired"]
+            inner += ["--a", self.mount_input(base, "base_completions.jsonl", mounts), "--b", str(tuned)]
+            report = self.run_dir / "compare" / f"{name}.txt"
+            token = DRY_RUN_TOKEN
+            if not self.settings.dry_run:
+                token = self.token(a=file_digest(base), b=file_digest(tuned))
+            job = self.build_job(f"compare-{name}", None, inner, self.settings.eval_timeout, mounts)
+            ran = self.step(name, [report], token, lambda job=job, report=report: self.write_report(job, report))
+            if not ran:
+                self.say(report.read_text(encoding="utf-8"))
+
+    def write_report(self, job: Job, report: Path) -> None:
+        """Run the paired comparison with its output as the report: printed, and saved under compare/."""
+        if not self.settings.dry_run:
+            report.parent.mkdir(parents=True, exist_ok=True)
+            report.unlink(missing_ok=True)
+        self.execute(Job(job.label, job.argv, report, job.timeout, job.container, job.prefix))
+
+    def write_manifest(self) -> None:
+        """`manifest.json` in the layout of the release folder: the reproduce command and every file's hash."""
+        if self.settings.dry_run:
+            return
+        files = {}
+        for folder in ("outputs", "evals", "compare"):
+            for path in sorted((self.run_dir / folder).rglob("*")):
+                if path.is_file():
+                    entry = {"bytes": path.stat().st_size, "sha256": file_digest(path)}
+                    if path.suffix == ".jsonl":
+                        entry["rows"] = count_rows(path)
+                    files[path.relative_to(self.run_dir).as_posix()] = entry
+        manifest = {
+            "reproduce": self.settings.reproduce,
+            "image": self.settings.docker.image,
+            "created": datetime.now(UTC).isoformat(),
+            "config": self.settings.config_name,
+            "overrides": list(self.settings.overrides),
+            "eval_arguments": build_final_arguments(),
+            "side_effect_arguments": build_side_effect_arguments() if self.settings.side_effects else None,
+            "files": files,
+        }
+        (self.run_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        self.say(f"manifest {self.run_dir / 'manifest.json'}")

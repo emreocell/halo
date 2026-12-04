@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 from docs_over_priors.catalog.in_place import IN_PLACE_TARGETS
 from docs_over_priors.catalog.mutation import ApiView
-from docs_over_priors.pool import PoolFunction
+from docs_over_priors.pool import Param, PoolFunction
 
 UNPATCHED_SHIM = '"""The standard library as released: no update is applied."""\n'
 # Read by the sandbox runner, which cannot import this package: per module, the attributes a shim adds or
@@ -19,11 +19,19 @@ CLASS_PATCHES = "_CLASS_PATCHES"
 
 @dataclass(frozen=True)
 class ShimEntry:
-    """One exposed function: the pool function behind it, its view and an optional wrapper body."""
+    """One exposed function: the pool function behind it, its view and an optional wrapper body.
+
+    `keyword` adds a keyword-only parameter after the view's, and `keyword_line` is the statement that returns
+    the wrapper's value from `result` (what the view returns) and that parameter. `alias` exposes the function
+    under a second name as well.
+    """
 
     function: PoolFunction
     view: ApiView
     body: str | None = None
+    keyword: Param | None = None
+    keyword_line: str = ""
+    alias: str = ""
 
 
 def render_shim(entries: list[ShimEntry], version: str) -> str:
@@ -31,7 +39,10 @@ def render_shim(entries: list[ShimEntry], version: str) -> str:
     parts = [f'"""lib_api {version}."""', ""]
     for entry in entries:
         parts += [_private_original(entry.function), "", _wrapper(entry), ""]
-    parts.append(f"__all__ = {sorted(entry.view.name for entry in entries)!r}")
+        if entry.alias:
+            parts += [f"{entry.alias} = {entry.view.name}", ""]
+    names = [entry.view.name for entry in entries] + [entry.alias for entry in entries if entry.alias]
+    parts.append(f"__all__ = {sorted(names)!r}")
     return "\n".join(parts) + "\n"
 
 
@@ -112,4 +123,16 @@ def _wrapper(entry: ShimEntry) -> str:
     body = entry.body
     if body is None:
         body = f"return _original_{function.name}({', '.join(param.name for param in function.params)})"
-    return f"def {view.name}({view.signature()}):\n" + textwrap.indent(body, "    ") + "\n"
+    if entry.keyword is None:
+        return f"def {view.name}({view.signature()}):\n" + textwrap.indent(body, "    ") + "\n"
+    if entry.keyword.name in {param.name for param in view.params}:
+        raise ValueError(f"{view.name} already has a parameter named {entry.keyword.name!r}")
+    released = ApiView(f"_released_{view.name}", view.params)
+    extended = ApiView(view.name, (*view.params, entry.keyword))
+    forwarded = ", ".join(f"{param.name}={param.name}" for param in view.params)
+    return (
+        f"def {released.name}({released.signature()}):\n{textwrap.indent(body, '    ')}\n\n\n"
+        f"def {extended.name}({extended.signature()}):\n"
+        f"    result = {released.name}({forwarded})\n"
+        f"{textwrap.indent(entry.keyword_line, '    ')}\n"
+    )

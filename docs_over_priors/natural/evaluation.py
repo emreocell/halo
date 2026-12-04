@@ -32,7 +32,7 @@ class Options:
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
-    group = parser.add_argument_group("natural update slice (real Python 3.13/3.14 changes)")
+    group = parser.add_argument_group("natural update slice (real Python 3.12 to 3.14 changes)")
     group.add_argument("--natural-max-new-tokens", type=int, default=DEFAULT_MAX_NEW_TOKENS)
 
 
@@ -97,6 +97,19 @@ def run(
 ) -> dict:
     """Pass@1 per seed on the gated rows; raises RuntimeError when the gate finds a broken reference."""
     rows, rejected = gated_rows(workers)
+    return run_rows(rows, rejected, options, generate, workers, record=record)
+
+
+def run_rows(
+    rows: list[dict],
+    rejected: dict[str, str],
+    options: Options,
+    generate: Callable[[list[list[dict]], int, int], list[str]],
+    workers: int,
+    *,
+    record: Callable[[dict], None] | None = None,
+) -> dict:
+    """Pass@1 per seed on `rows`, already gated, with `rejected` as the gate's verdict on the other candidates."""
     outcomes: dict[str, list[bool]] = {row["id"]: [] for row in rows}
     statuses: Counter[str] = Counter()
     per_seed = []
@@ -147,7 +160,7 @@ def format_summary(result: dict) -> str:
     summary = result["pass"]
     seeds = " ".join(f"{rate:.1%}" for rate in summary["per_seed"])
     lines = [
-        f"natural (evaluation only, real Python 3.13/3.14 changes): {result['items']} gated items, "
+        f"natural (evaluation only, real Python 3.12 to 3.14 changes): {result['items']} gated items, "
         f"{len(result['rejected_candidates'])} candidates rejected by the gate",
         f"  pass@1 mean {summary['mean']:.1%} (std {_points(summary['std'])}) seeds [{seeds}]  "
         f"pooled {_describe(summary['pooled'])}",

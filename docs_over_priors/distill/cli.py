@@ -1,24 +1,89 @@
-"""Command line for student prompt selection, teacher queries and verified teacher rows.
+r"""Command line for student prompt selection, teacher queries and verified teacher rows.
 
 Teacher run files live in one directory as `<slug>.journal.jsonl`, `<slug>.answers.jsonl` (for `data_pipeline
 score-input`) and `<slug>.scores.jsonl` (from `modal/score_batch.py`), where the slug is the model id with `/` as `__`.
+
+The submitted model needs none of this to be reproduced: `modal/iterated_rft.py --teacher-rows --rationale` reads the
+two published files these commands wrote. The commands below are how they were written, from the final run's round-2
+samples (1800 train prompts, 600 per difficulty 2/3/4, seed base 9400, eight student samples each). Provider keys come
+from the environment (`MISTRAL_API_KEY`); `$F` is the results folder, `$T` a teacher working directory.
+
+Hard and low-pass prompts. A prompt is hard when none of its eight round-2 student samples passes the Modal scorer
+(140 of 1800); it is low-pass when one or two do (130 prompts, 190 passing samples).
+
+    hard --items $F/items/items_d{2,3,4}.jsonl --prompts $F/prompts.jsonl --samples $F/round2/samples.jsonl \
+        --scores $F/round2/scores.jsonl --out-dir $T/teachers --probe-count 40 --seed 0
+    lowpass --items $F/items/items_d{2,3,4}.jsonl --prompts $F/prompts.jsonl --samples $F/round2/samples.jsonl \
+        --scores $F/round2/scores.jsonl --out-dir $T/teacher-wide
+
+Teacher choice (train prompts only): five hosted models answered 40 random hard prompts twice (`--budget` 0.5 to 5 USD
+each); verified answers / prompts covered of 40 were mistral-large-4-0 67/34, Kimi-K3.1-Pro 66/33, DeepSeek-V4-Pro-0813
+61/33, GLM-5.3 37/22, gpt-oss-120b 9/7. `probe-report` picks the smallest set within two prompts of the best union and
+keeps mistral-large-4-0 when its verified count is within 10% of the best single teacher: mistral-large-4-0 alone.
+
+Teacher rows, hard prompts (226 rows on 124 prompts; temperature 0.7, 16000 max tokens, 32 workers, journaled):
+
+    query --teacher mistral-large-4-0 --prompts $T/teachers/hard_prompts.jsonl --out-dir $T/main --samples 3 --budget 4.3
+    python -m docs_over_priors.data_pipeline score-input --items $T/teachers/hard_items.jsonl \
+        --samples $T/main/mistral-large-4-0.answers.jsonl --out $T/main/mistral-large-4-0.score_input.jsonl
+    modal run docs_over_priors/modal/score_batch.py --input-path $T/main/mistral-large-4-0.score_input.jsonl \
+        --output-path $T/main/mistral-large-4-0.scores.jsonl
+    select --items $T/teachers/hard_items.jsonl --dir $T/main --teacher mistral-large-4-0 \
+        --base-sft $F/round2/pipeline/rft_sft.jsonl --out-dir $T/distill
+
+Teacher rows, low-pass prompts (218 more rows on 119 prompts; the same sampling at 64 workers, 20 USD budget, scored the
+same way). A kept answer passes the tests, is one python fence and at most twice the student's median passing length;
+among those, code that no passing student answer to the prompt shares comes first (all 218 did), then the shortest, at
+most two distinct answers per prompt, and the teacher share stays under 15% of the dataset (444 of 3458, 12.8%):
+
+    query --teacher mistral-large-4-0 --prompts $T/teacher-wide/lowpass_prompts.jsonl --out-dir $T/teacher-wide \
+        --samples 3 --temperature 0.7 --workers 64 --budget 20
+    select-lowpass --items $T/teacher-wide/lowpass_items.jsonl --dir $T/teacher-wide --teacher mistral-large-4-0 \
+        --samples $F/round2/samples.jsonl --scores $F/round2/scores.jsonl \
+        --existing-teachers $T/distill/teacher_sft.jsonl --nonteacher-rows 3014
+
+`teacher_rows_all.jsonl` (444 rows) is what `export-release` turns into the published teacher-rows file.
+
+Rationale comments (the ingredient that moved external transfer). mistral-large-4-0 (temperature 0.3, 2500 max tokens,
+low reasoning effort) wrote a one- or two-line `# ` comment per non-replay answer, at most 120 characters a line, saying
+what the prompt's documentation changed and how the code follows it; an invalid reply is asked once more. Run 1 covered
+the 3240-row distill dataset (6 USD cap, 1921 of 2488 answers), run 2 the 3458-row dataset with those comments reused
+for identical rows (2.46 USD; 2678 of 2706 answers annotated, 28 kept without a comment). Every commented answer was
+re-verified in Modal and none failed. `$W` is `$F/wide-rationale`, `$F/wide/datasets/rft_sft.jsonl` the round's rows with
+teacher rows and replay v2 mixed in (seed 9400, what the recipe's final stage builds):
+
+    rationale-annotate --dataset $F/wide/datasets/rft_sft.jsonl --replay general_sft_v2.jsonl --out-dir $W --budget 15 \
+        --workers 48 --reuse-dataset $F/distill/datasets/rft_sft.jsonl --reuse-annotations $F/rationale/annotations.json
+    rationale-stage --dataset $F/wide/datasets/rft_sft.jsonl --items $F/items/items_d{2,3,4}.jsonl --out-dir $W
+    modal run docs_over_priors/modal/score_batch.py --input-path $W/score_input.jsonl --output-path $W/scores.jsonl
+    rationale-finalize --out-dir $W --scores $W/scores.jsonl --target $W/datasets/rft_sft.jsonl
+    export-release --items $F/items/items_d{2,3,4}.jsonl --teacher-rows $T/teacher-wide/teacher_rows_all.jsonl \
+        --dataset $F/wide/datasets/rft_sft.jsonl --annotations $W/annotations.json \
+        --training-file $W/datasets/rft_sft.jsonl --replay general_sft.jsonl general_sft_v2.jsonl --out-dir release
+
+A bare command name above is `python -m docs_over_priors.distill <command>`.
 """
 
 import argparse
 import json
 import os
+import shutil
 import sys
 from collections import Counter
 from pathlib import Path
 
 from docs_over_priors.data_pipeline.groups import join_groups, load_scores
 from docs_over_priors.data_pipeline.jsonl import read_jsonl, write_jsonl
+from docs_over_priors.data_pipeline.leakage import prompt_fingerprint
 from docs_over_priors.data_pipeline.records import load_items, load_samples
 from docs_over_priors.data_pipeline.rejection_sft import normalize_code
 from docs_over_priors.data_pipeline.sft_rows import build_sft_row
 from docs_over_priors.data_pipeline.stage_inputs import prompt_rows
 from docs_over_priors.distill import fresh, rationale, selection
 from docs_over_priors.distill.teachers import TEACHERS, WORKERS, latest_requests, query_teacher, write_answers
+from docs_over_priors.modal import final_rows
+from docs_over_priors.modal.experiment import count_lines
+from docs_over_priors.modal.experiment_workspace import file_digest
 
 PREFERRED_TEACHER = "mistral-large-4-0"
 DEFAULT_TEMPERATURE = 0.7
@@ -26,6 +91,12 @@ DEFAULT_MAX_TOKENS = 16000
 HARD_REPORT = "hard_report.json"
 LOWPASS_REPORT = "lowpass_report.json"
 LOWPASS_TEACHER_SAMPLES = 3
+TRAINING_FILE = "rft_sft.jsonl"
+REPRODUCE_COMMAND = (
+    "python -m docs_over_priors.modal.iterated_rft --name final-recipe "
+    "--replay replay/general_sft.jsonl replay/general_sft_v2.jsonl "
+    f"--teacher-rows {final_rows.TEACHER_ROWS_FILE} --rationale {final_rows.RATIONALE_FILE}"
+)
 
 
 def slug(model: str) -> str:
@@ -246,8 +317,25 @@ def run_rationale_annotate(args: argparse.Namespace) -> None:
         raise SystemExit(f"{TEACHERS[rationale.ANNOTATOR].key_env} is not set; start through the key runner")
     rows = read_jsonl(args.dataset)
     numbers = rationale.task_row_numbers(rows, read_jsonl(args.replay))
+    known = {}
+    if args.reuse_dataset or args.reuse_annotations:
+        if not (args.reuse_dataset and args.reuse_annotations):
+            raise SystemExit("--reuse-dataset and --reuse-annotations go together")
+        prior = {
+            int(n): c
+            for n, c in json.loads(args.reuse_annotations.read_text("utf-8")).items()
+            if rationale.parse_comment(c, plan=args.plan) == c
+        }
+        known = rationale.reuse_comments(rows, numbers, read_jsonl(args.reuse_dataset), prior)
     comments, summary = rationale.annotate(
-        rows, numbers, args.out_dir / "rationale.journal.jsonl", budget=args.budget, key=key, workers=args.workers
+        rows,
+        numbers,
+        args.out_dir / ("plan.journal.jsonl" if args.plan else "rationale.journal.jsonl"),
+        budget=args.budget,
+        key=key,
+        workers=args.workers,
+        plan=args.plan,
+        known=known,
     )
     write_json(args.out_dir / ANNOTATIONS, {str(number): comment for number, comment in sorted(comments.items())})
     write_json(args.out_dir / "annotate_report.json", {"rows": len(rows), **summary})
@@ -270,7 +358,7 @@ def run_rationale_stage(args: argparse.Namespace) -> None:
 def run_rationale_finalize(args: argparse.Namespace) -> None:
     rows = read_jsonl(args.out_dir / "annotated_rft_sft.jsonl")
     where = {int(number): found for number, found in json.loads((args.out_dir / ROW_MAP).read_text("utf-8")).items()}
-    kept, dropped = rationale.drop_unverified(rows, where, args.scores)
+    kept, dropped = rationale.drop_unverified(rows, where, args.scores, only_verified=args.only_verified)
     write_jsonl(args.target, kept)
     report = {
         "rows_in": len(rows),
@@ -279,8 +367,52 @@ def run_rationale_finalize(args: argparse.Namespace) -> None:
         "dropped_rows": dropped,
         "rows_out": len(kept),
     }
+    if args.only_verified:
+        report["unannotated_excluded"] = len(rows) - len(where)
     write_json(args.out_dir / "finalize_report.json", report)
     sys.stdout.write(json.dumps(report) + "\n")
+
+
+def file_entry(path: Path) -> dict:
+    return {"rows": count_lines(path), "bytes": path.stat().st_size, "sha256": file_digest(path)}
+
+
+def run_export_release(args: argparse.Namespace) -> None:
+    items = load_items(args.items)
+    index = final_rows.ids_by_fingerprint(items)
+    teacher_records = []
+    for row in read_jsonl(args.teacher_rows):
+        (found,) = index[prompt_fingerprint(row)]
+        teacher_records.append(
+            {"id": row.get("id", found), "teacher": row.get("teacher", args.teacher), "prompt": row["prompt"]}
+        )
+    teacher_path = args.out_dir / final_rows.TEACHER_ROWS_FILE
+    write_jsonl(teacher_path, teacher_records)
+    final_rows.load_teacher_rows(teacher_path, items)
+    comments = {int(number): comment for number, comment in json.loads(args.annotations.read_text("utf-8")).items()}
+    rationale_path = args.out_dir / final_rows.RATIONALE_FILE
+    write_jsonl(rationale_path, final_rows.annotation_records(read_jsonl(args.dataset), comments, items))
+    final_rows.load_annotations(rationale_path, items)
+    copies = {TRAINING_FILE: args.training_file, **{f"replay/{path.name}": path for path in args.replay}}
+    for name, source in copies.items():
+        (args.out_dir / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, args.out_dir / name)
+    names = [final_rows.TEACHER_ROWS_FILE, final_rows.RATIONALE_FILE, *copies]
+    manifest = {
+        "reproduce": REPRODUCE_COMMAND,
+        "files": {name: file_entry(args.out_dir / name) for name in names},
+        "teachers": dict(Counter(record["teacher"] for record in teacher_records)),
+        "teacher_prompts": len({record["id"] for record in teacher_records}),
+        "sources": {
+            "items": [str(path) for path in args.items],
+            "teacher_rows": str(args.teacher_rows),
+            "dataset_before_rationale": str(args.dataset),
+            "annotations": str(args.annotations),
+            **{name: str(source) for name, source in copies.items()},
+        },
+    }
+    write_json(args.out_dir / "manifest.json", manifest)
+    sys.stdout.write(json.dumps({name: entry["rows"] for name, entry in manifest["files"].items()}) + "\n")
 
 
 def row_identity(row: dict) -> tuple[str, str]:
@@ -354,7 +486,11 @@ def run_select_lowpass(args: argparse.Namespace) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="python -m docs_over_priors.distill", description=__doc__)
+    parser = argparse.ArgumentParser(
+        prog="python -m docs_over_priors.distill",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     commands = parser.add_subparsers(dest="command", required=True)
 
     hard = commands.add_parser("hard", help="find prompts with no passing student sample and draw the probe subset")
@@ -436,6 +572,11 @@ def build_parser() -> argparse.ArgumentParser:
     annotate.add_argument("--out-dir", type=Path, required=True)
     annotate.add_argument("--budget", type=float, required=True, help="USD cap, journal included")
     annotate.add_argument("--workers", type=int, default=WORKERS)
+    annotate.add_argument("--plan", action="store_true", help="write a labeled 3–5 line plan per answer")
+    annotate.add_argument(
+        "--reuse-dataset", type=Path, help="an earlier run's dataset; its identical rows keep comments"
+    )
+    annotate.add_argument("--reuse-annotations", type=Path, help="that run's annotations.json")
     annotate.set_defaults(handler=run_rationale_annotate)
 
     stage = commands.add_parser("rationale-stage", help="insert the comments and write the Modal scoring input")
@@ -448,7 +589,25 @@ def build_parser() -> argparse.ArgumentParser:
     finalize.add_argument("--out-dir", type=Path, required=True)
     finalize.add_argument("--scores", type=Path, required=True, help="output of modal/score_batch.py")
     finalize.add_argument("--target", type=Path, required=True, help="the dataset file to write")
+    finalize.add_argument(
+        "--only-verified", action="store_true", help="require a score for each annotation and exclude unannotated rows"
+    )
     finalize.set_defaults(handler=run_rationale_finalize)
+
+    export = commands.add_parser(
+        "export-release", help="write the teacher-rows and rationale files the recipe reads (no API call)"
+    )
+    export.add_argument("--items", type=Path, nargs="+", required=True, help="the run's train items")
+    export.add_argument("--teacher-rows", type=Path, required=True, help="teacher_rows_all.jsonl of select-lowpass")
+    export.add_argument("--teacher", choices=sorted(TEACHERS), default=PREFERRED_TEACHER, help="for rows without one")
+    export.add_argument(
+        "--dataset", type=Path, required=True, help="the SFT rows annotations.json numbers, unannotated"
+    )
+    export.add_argument("--annotations", type=Path, required=True, help="annotations.json of rationale-annotate")
+    export.add_argument("--training-file", type=Path, required=True, help="the annotated dataset the model trained on")
+    export.add_argument("--replay", type=Path, nargs="+", required=True, help="the recipe's replay files")
+    export.add_argument("--out-dir", type=Path, required=True)
+    export.set_defaults(handler=run_export_release)
     return parser
 
 

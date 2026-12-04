@@ -1,5 +1,8 @@
 import io
 import json
+import re
+
+import pytest
 
 from docs_over_priors.data_pipeline.jsonl import read_jsonl, write_jsonl
 from docs_over_priors.distill import cli, rationale
@@ -10,6 +13,7 @@ SYSTEM = "You are a careful Python programmer."
 CODE = "import lib_api\n\ndef solve(x):\n    return lib_api.f(x)"
 ANSWER = f"```python\n{CODE}\n```"
 GOOD = "# Docs: f now takes (x); the call follows the new order."
+PLAN = "# Docs: f now takes x.\n# Effect: pass x as the only argument.\n# Plan: return f(x)."
 
 
 class FakeResponse(io.BytesIO):
@@ -85,6 +89,29 @@ def test_insert_comment_leaves_the_code_byte_identical():
     assert rationale.insert_comment("no fence here", comment) is None
 
 
+def test_plan_validation_requires_labeled_comment_only_lines():
+    assert rationale.parse_comment(PLAN, plan=True) == PLAN
+    longest = PLAN + "\n# Another step.\n# " + "x" * 118
+    assert rationale.parse_comment(longest, plan=True) == longest
+    for bad in (
+        GOOD,
+        PLAN.replace("# Effect:", "# Result:"),
+        PLAN.replace("return f(x).", " "),
+        PLAN + "\n# ```",
+        PLAN + "\nx = 1",
+        longest + "x",
+        longest + "\n# Too many lines.",
+    ):
+        assert rationale.parse_comment(bad, plan=True) is None
+    assert rationale.parse_comment(PLAN) is None
+
+
+def test_plan_prompt_asks_for_lines_below_the_character_limit():
+    soft_limit = int(re.search(r"under (\d+) characters", rationale.PLAN_SYSTEM_MESSAGE).group(1))
+    assert soft_limit < rationale.MAX_COMMENT_CHARS
+    assert f"at most {rationale.MAX_COMMENT_CHARS} characters" in rationale.PLAN_SYSTEM_MESSAGE
+
+
 def test_task_rows_exclude_replay_rows():
     rows, replay = rows_and_replay()
     assert rationale.task_row_numbers(rows, replay) == [0, 2, 3]
@@ -120,6 +147,26 @@ def test_annotation_prompt_shows_the_task_messages_and_the_answer():
     assert messages[0]["role"] == "system" and "at most 120 characters" in messages[0]["content"]
     assert "[system]\n" + SYSTEM in messages[1]["content"] and "the docs" in messages[1]["content"]
     assert ANSWER in messages[1]["content"]
+
+
+def test_plan_requests_retry_invalid_plans_and_keep_the_answer(tmp_path):
+    rows = [chat("task one"), chat("task two")]
+    original_send, seen = responder({"task one": [PLAN], "task two": [GOOD, PLAN]})
+
+    def send(request, timeout):
+        body = json.loads(request.data)
+        assert body["messages"][0]["content"] == rationale.PLAN_SYSTEM_MESSAGE
+        assert ANSWER in body["messages"][1]["content"]
+        assert body["temperature"] == rationale.TEMPERATURE and body["max_tokens"] == rationale.MAX_TOKENS
+        return original_send(request, timeout)
+
+    comments, report = rationale.annotate(
+        rows, [0, 1], tmp_path / "j.jsonl", budget=5, key=KEY, workers=1, plan=True, send=send
+    )
+    assert seen == ["task one", "task two", "task two"]
+    assert comments == {0: PLAN, 1: PLAN} and report["annotated_first_try"] == 1
+    for row in rationale.apply_comments(rows, comments):
+        assert row["prompt"][-1]["content"].removeprefix(f"```python\n{PLAN}\n") == ANSWER.removeprefix("```python\n")
 
 
 def test_apply_comments_keeps_order_replay_rows_and_code():
@@ -172,6 +219,23 @@ def test_a_commented_row_without_a_score_is_dropped(tmp_path):
     assert dropped == [0] and len(kept) == 3
 
 
+def test_strict_verification_requires_all_scores_and_keeps_only_commented_passes(tmp_path):
+    rows, _ = rows_and_replay()
+    commented = rationale.apply_comments(rows, {0: GOOD, 2: GOOD})
+    where = {0: ["item-0", 0], 2: ["item-2", 0]}
+    scores = [
+        {"id": "item-0", "index": 0, "passed": True, "status": "passed"},
+        {"id": "item-2", "index": 0, "passed": False, "status": "failed"},
+    ]
+    path = tmp_path / "scores.jsonl"
+    write_jsonl(path, scores[:1])
+    with pytest.raises(ValueError, match="score coverage"):
+        rationale.drop_unverified(commented, where, path, only_verified=True)
+    write_jsonl(path, scores)
+    kept, dropped = rationale.drop_unverified(commented, where, path, only_verified=True)
+    assert dropped == [2] and kept == [commented[0]]
+
+
 def test_scoring_input_groups_two_answers_of_one_prompt_and_refuses_an_unknown_prompt():
     rows = [chat("same"), chat("same", "```python\nx = 2\n```")]
     item = {"id": "i", "prompt": rows[0]["prompt"][:-1], "shim_source": "S", "tests": {}}
@@ -213,3 +277,52 @@ def test_cli_stage_and_finalize_keep_row_order(tmp_path):
 
 def test_the_annotator_is_a_registered_teacher_with_a_key_variable():
     assert TEACHERS[rationale.ANNOTATOR].key_env == "MISTRAL_API_KEY"
+
+
+def test_reuse_comments_matches_on_messages_and_answer_only():
+    prior = [chat("task one"), chat("task two"), chat("task three")]
+    rows = [chat("task two"), chat("task one", "```python\nother = 1\n```"), chat("task three"), chat("new")]
+    assert rationale.reuse_comments(rows, [0, 1, 2, 3], prior, {0: "# one", 1: "# two", 2: "# three"}) == {
+        0: "# two",
+        2: "# three",
+    }
+
+
+def test_annotate_sends_only_rows_without_a_known_comment(tmp_path):
+    rows, replay = rows_and_replay()
+    numbers = rationale.task_row_numbers(rows, replay)
+    send, seen = responder({"task two": [GOOD], "task three": [GOOD]})
+    comments, summary = rationale.annotate(
+        rows,
+        numbers,
+        tmp_path / "j.jsonl",
+        budget=5,
+        key=KEY,
+        workers=1,
+        known={0: "# known", 1: "# replay row, not a task row"},
+        send=send,
+        pause=lambda s: None,
+    )
+    assert comments == {0: "# known", 2: GOOD, 3: GOOD}
+    assert sorted(seen) == ["task three", "task two"]
+    assert summary["reused"] == 1 and summary["annotated_first_try"] == 2 and summary["annotated"] == 3
+
+
+def test_annotate_with_every_comment_known_sends_nothing(tmp_path):
+    rows, replay = rows_and_replay()
+    numbers = rationale.task_row_numbers(rows, replay)
+
+    def refuse(request, timeout):
+        raise AssertionError("no request expected")
+
+    comments, summary = rationale.annotate(
+        rows,
+        numbers,
+        tmp_path / "j.jsonl",
+        budget=5,
+        key=KEY,
+        workers=1,
+        known={n: GOOD for n in numbers},
+        send=refuse,
+    )
+    assert comments == {n: GOOD for n in numbers} and summary["cost_usd"] == 0

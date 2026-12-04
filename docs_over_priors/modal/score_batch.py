@@ -28,6 +28,7 @@ from docs_over_priors.harness.pandas_surface import VERSION as PANDAS_VERSION
 REPO_PACKAGE = Path(__file__).resolve().parents[1]
 REMOTE_ROOT = "/root"
 CPU_CORES = 8
+CHUNK_TIMEOUT = 1800
 
 app = modal.App("halo-dop-score-batch")
 
@@ -51,7 +52,7 @@ def score_completion(item_id: str, index: int, response: str, shim_source: str, 
     return {"id": item_id, "index": index, "passed": result.passed, "status": result.status}
 
 
-@app.function(image=image, cpu=CPU_CORES, memory=4096, timeout=1800)
+@app.function(image=image, cpu=CPU_CORES, memory=4096, timeout=CHUNK_TIMEOUT)
 def score_chunk(rows: list[dict]) -> dict:
     started = time.monotonic()
     with ThreadPoolExecutor(max_workers=CPU_CORES) as pool:
@@ -65,7 +66,9 @@ def score_chunk(rows: list[dict]) -> dict:
 
 
 @app.local_entrypoint()
-def main(input_path: str, output_path: str, chunk_items: int = 25) -> None:
+def main(input_path: str, output_path: str, chunk_items: int = 25, chunk_timeout: int = CHUNK_TIMEOUT) -> None:
+    if chunk_timeout < 1:
+        raise SystemExit("--chunk-timeout must be positive")
     source = Path(input_path)
     if not source.is_file():
         raise SystemExit("--input-path must point at the JSONL written by `data_pipeline score-input`")
@@ -76,7 +79,8 @@ def main(input_path: str, output_path: str, chunk_items: int = 25) -> None:
     started = time.monotonic()
     results: list[dict] = []
     container_seconds = 0.0
-    for chunk_result in score_chunk.map(chunks):
+    scorer = score_chunk if chunk_timeout == CHUNK_TIMEOUT else score_chunk.with_options(timeout=chunk_timeout)
+    for chunk_result in scorer.map(chunks):
         results.extend(chunk_result["results"])
         container_seconds += chunk_result["seconds"]
     wall_seconds = time.monotonic() - started

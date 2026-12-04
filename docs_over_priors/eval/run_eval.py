@@ -37,15 +37,18 @@ from docs_over_priors.catalog import LEVELS
 from docs_over_priors.catalog.in_place import MODULE, PRESENTATIONS
 from docs_over_priors.catalog.prompts import SYSTEM_MESSAGE
 from docs_over_priors.data_pipeline.jsonl import write_jsonl
-from docs_over_priors.eval import code_update_arena, general_slice, humaneval
+from docs_over_priors.eval import code_update_arena, faithqa, general_slice, gsm8k, humaneval, libevol, mbpp_test
 from docs_over_priors.eval.breakdown import Rate, pooled
 from docs_over_priors.eval.hf_generation import Completion, HfGenerator, RenderingError
 from docs_over_priors.eval.settings import (
+    ANSWER_INSTRUCTIONS,
     DEFAULT_BATCH_SIZE,
     DEFAULT_ITEMS,
     DEFAULT_MAX_NEW_TOKENS,
     DEFAULT_SEEDS,
     DEFAULT_TEMPERATURE,
+    NO_INSTRUCTION,
+    append_answer_instruction,
 )
 from docs_over_priors.harness.sandbox import require_container
 from docs_over_priors.harness.scoring import score_response
@@ -56,7 +59,13 @@ EXTERNAL_EVALS = {
     natural_evaluation.NAME: natural_evaluation,
     general_slice.NAME: general_slice,
     humaneval.NAME: humaneval,
+    mbpp_test.NAME: mbpp_test,
+    gsm8k.NAME: gsm8k,
+    faithqa.NAME: faithqa,
+    libevol.NAME: libevol,
 }
+# The externals whose prompts take `--answer-instruction`; the others are refused rather than silently unchanged.
+INSTRUCTED_EXTERNALS = frozenset({"code_update_arena"})
 EXTERNAL_UNAVAILABLE_EXIT_CODE = 3
 MAIN_STAGE = "main"
 PENDING, COMPLETED, FAILED = "pending", "completed", "failed"
@@ -142,6 +151,7 @@ class Settings:
     pools: str = STDLIB
     adapter: Path | None = None
     adapter_name: str | None = None
+    answer_instruction: str = NO_INSTRUCTION
 
 
 def _log(message: str) -> None:
@@ -210,6 +220,13 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="base functions of the eval items: the standard library, an opt-in pool (numpy, pandas; they need the "
         "locked sandbox container), `all` (the standard library and numpy) or a comma list such as stdlib,pandas",
     )
+    parser.add_argument(
+        "--answer-instruction",
+        choices=list(ANSWER_INSTRUCTIONS),
+        default=NO_INSTRUCTION,
+        help="append a fixed sentence to the user turn of the synthetic items and of code_update_arena (the sentence "
+        "is recorded in the result); every other part of the prompt and the decoding stay as they are",
+    )
     parser.add_argument("--out", type=Path, default=None, help="result JSON (default: a file in the system temp dir)")
     parser.add_argument(
         "--completions-out", type=Path, default=None, help="optional JSONL with every scored row and its answer"
@@ -219,16 +236,40 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         action=ExternalNames,
         default=[],
         help=(
-            "also run evaluation-only benchmarks, comma-separated or repeated: "
-            f"{', '.join(sorted(EXTERNAL_EVALS))} (code_update_arena and humaneval download their data; "
-            "natural and general need no network)"
+            f"also run evaluation-only benchmarks, comma-separated or repeated: {', '.join(sorted(EXTERNAL_EVALS))}"
         ),
     )
+    parser.add_argument("--external-only", action="store_true", help="skip all synthetic Docs-over-Priors slices")
     code_update_arena.add_arguments(parser)
     natural_evaluation.add_arguments(parser)
     general_slice.add_arguments(parser)
     humaneval.add_arguments(parser)
+    mbpp_test.add_arguments(parser)
+    gsm8k.add_arguments(parser)
+    faithqa.add_arguments(parser)
+    libevol.add_arguments(parser)
     args = parser.parse_args(argv)
+    uninstructed = [name for name in args.external if name not in INSTRUCTED_EXTERNALS]
+    if args.answer_instruction != NO_INSTRUCTION and uninstructed:
+        parser.error(f"--answer-instruction does not apply to --external {', '.join(uninstructed)}")
+    if args.external_only and not args.external:
+        parser.error("--external-only needs --external")
+    if not 1 <= args.gsm8k_n <= gsm8k.DATASET.size:
+        parser.error(f"--gsm8k-n must be between 1 and {gsm8k.DATASET.size}")
+    if not 1 <= args.faithqa_n <= faithqa.POOL_SIZE:
+        parser.error(f"--faithqa-n must be between 1 and {faithqa.POOL_SIZE}")
+    if args.libevol_per_category < 0:
+        parser.error("--libevol-per-category must be non-negative")
+    if (
+        min(
+            args.mbpp_test_max_new_tokens,
+            args.gsm8k_max_new_tokens,
+            args.faithqa_max_new_tokens,
+            args.libevol_max_new_tokens,
+        )
+        < 1
+    ):
+        parser.error("external token limits must be positive")
     if len(set(args.seeds)) != len(args.seeds) or min(args.seeds) < 0:
         parser.error("--seeds must be distinct non-negative integers")
     if args.adapter_label is not None and args.adapter is None:
@@ -496,13 +537,13 @@ def run_external(
     """Run one external benchmark; an unavailable one is reported as skipped, never as passed."""
     module = EXTERNAL_EVALS[name]
     try:
-        return module.run(module.options_from_args(args), _text_generator(generator), args.workers, record=record)
+        return module.run(module.options_from_args(args), text_generator(generator), args.workers, record=record)
     except code_update_arena.ExternalEvalUnavailable as error:
         _log(f"external eval {name} skipped: {error}")
         return {"status": "skipped", "reason": str(error)}
 
 
-def _text_generator(generator: Generator) -> Callable[[list[list[dict]], int, int], list[str]]:
+def text_generator(generator: Generator) -> Callable[[list[list[dict]], int, int], list[str]]:
     return lambda prompts, seed, max_new_tokens: [c.text for c in generator(prompts, seed, max_new_tokens)]
 
 
@@ -511,7 +552,8 @@ def run_evaluation(settings: Settings, generator: Generator, item_sets: dict) ->
     timing = {"generation_seconds": 0.0, "scoring_seconds": 0.0}
     for seed, (rows, _) in item_sets.items():
         started = time.monotonic()
-        completions = generator([row["prompt"] for row in rows], seed, settings.max_new_tokens)
+        prompts = [append_answer_instruction(row["prompt"], settings.answer_instruction) for row in rows]
+        completions = generator(prompts, seed, settings.max_new_tokens)
         generated = time.monotonic()
         scored[seed] = score_rows(rows, seed, completions, settings.workers)
         timing["generation_seconds"] += generated - started
@@ -531,6 +573,10 @@ def run_evaluation(settings: Settings, generator: Generator, item_sets: dict) ->
             "presentation": settings.presentation,
             "pools": settings.pools,
             "adapter": settings.adapter_name,
+            "answer_instruction": {
+                "name": settings.answer_instruction,
+                "text": ANSWER_INSTRUCTIONS[settings.answer_instruction],
+            },
         },
         **summarize(scored, settings.pools, settings.presentation),
         "hygiene": summarize_hygiene(scored),
@@ -555,26 +601,34 @@ def main(argv: list[str] | None = None, *, load_generator=load_hf_generator, bui
         pools=args.pools,
         adapter=args.adapter,
         adapter_name=args.adapter_label or (None if args.adapter is None else str(args.adapter)),
+        answer_instruction=args.answer_instruction,
     )
-    if settings.pools != STDLIB:
+    if mbpp_test.NAME in args.external:
+        require_container("MBPP test items")
+    if not args.external_only and settings.pools != STDLIB:
         # Building the items already runs the reference and naive solutions, so the check precedes everything.
         require_container()
-    item_sets = build_item_sets(settings, build_rows)
+    item_sets = {} if args.external_only else build_item_sets(settings, build_rows)
     started = time.monotonic()
     generator = load_generator(settings)
     _log(f"model loaded in {time.monotonic() - started:.0f}s")
     result, rows = run_evaluation(settings, generator, item_sets)
+    if args.external_only:
+        result = {"settings": {**result["settings"], "items": 0, "external_only": True}}
     path = args.out or default_output_path(args)
     # Throughput of the main evaluation alone; external benchmarks add their own generation afterwards.
     result |= {"generation": generator.describe(), "external": {}}
     external = result["external"]
-    stages = {MAIN_STAGE: COMPLETED, **dict.fromkeys(args.external, PENDING)}
+    stages = dict.fromkeys(args.external, PENDING)
+    if not args.external_only:
+        stages = {MAIN_STAGE: COMPLETED, **stages}
     # Each finished stage is on disk before the next one starts, so a failure there cannot lose it.
     if args.external:
         write_checkpoint(result, stages, None, rows, path, args.completions_out)
     else:
         write_outputs(result, rows, path, args.completions_out)
-    sys.stdout.write(f"{format_report(result)}\n")
+    if not args.external_only:
+        sys.stdout.write(f"{format_report(result)}\n")
     sys.stdout.flush()
     for name in args.external:
         try:

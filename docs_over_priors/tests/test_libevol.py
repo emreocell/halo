@@ -1,0 +1,182 @@
+import hashlib
+import io
+import json
+import tarfile
+from types import SimpleNamespace
+
+import pytest
+
+from docs_over_priors.eval import libevol, paired, run_eval
+from docs_over_priors.eval.libevol_dry_run import estimate
+
+
+def write_archive(path, members):
+    with tarfile.open(path, "w:gz") as archive:
+        for name, rows in members.items():
+            body = "".join(json.dumps(row) + "\n" for row in rows).encode()
+            member = tarfile.TarInfo(name)
+            member.size = len(body)
+            archive.addfile(member, io.BytesIO(body))
+
+
+@pytest.fixture
+def options(tmp_path, monkeypatch):
+    docs = {
+        "torch/v_1_2_0.jsonl": [{"API_Call": "torch.op", "Signature": "op(x)", "Detailed_Description": "v1 doc"}],
+        "torch/v_2_0_0.jsonl": [{"API_Call": "torch.op", "Signature": "op(x, y)", "Detailed_Description": "v2 doc"}],
+        "matplotlib/3_2_0.jsonl": [{"API_Call": "matplotlib.op", "Signature": "op(x)"}],
+    }
+    categories = {}
+    archives = {"package_apis.tar.gz": docs}
+    for name, (archive, library, api_field, _) in libevol.CATEGORIES.items():
+        version = "v_1_2_0" if library == "torch" else "3_2_0"
+        categories[name] = (archive, library, api_field, 3)
+        rows = [
+            {"prompt": f"out{index} = {library}", "target": ".op(x)", api_field: f"{library}.op"} for index in range(2)
+        ]
+        rows.append({"prompt": "absent", "target": ".missing(x)", api_field: f"{library}.missing"})
+        members = archives.setdefault(archive, {})
+        members[f"{name}/{version}.jsonl"] = rows
+        members[f"{name}/._{version}.jsonl"] = [{"unexpected": "AppleDouble entry"}]
+    for name, members in archives.items():
+        write_archive(tmp_path / name, members)
+    monkeypatch.setattr(libevol, "CATEGORIES", categories)
+    monkeypatch.setattr(libevol, "ARCHIVES", {name: libevol.archive_digest(tmp_path / name) for name in archives})
+    monkeypatch.setattr(
+        libevol.urllib.request, "urlopen", lambda *args, **kwargs: pytest.fail("cache must be offline")
+    )
+    return libevol.Options(tmp_path, per_category=1)
+
+
+class ParserFixture:
+    def parse(self, text):
+        error = text.count(b"(") > text.count(b")")
+        child = SimpleNamespace(type="ERROR" if error else ")", has_error=error, children=[])
+        return SimpleNamespace(root_node=SimpleNamespace(type="module", has_error=error, children=[child]))
+
+
+def test_source_join_selection_and_identical_prefix(options):
+    chosen, counts = libevol.select_items(options)
+    assert [item.id for item in chosen] == [item.id for item in libevol.select_items(options)[0]]
+    assert len(chosen) == len(counts) == 4
+    assert all(count == {"released": 3, "eligible": 2, "selected": 1} for count in counts.values())
+    full, _ = libevol.select_items(libevol.Options(options.cache_dir, per_category=0))
+    assert len({item.id for item in full}) == 8
+    torch = chosen[0]
+    left = libevol.build_messages(torch, libevol.WITHOUT_DOCS)[1]["content"]
+    right = libevol.build_messages(torch, libevol.WITH_DOCS)[1]["content"]
+    assert "v1 doc" in right and "v2 doc" not in right
+    assert right.replace(f"\n\nAPI documentation for this version\n{torch.documentation}", "") == left
+    assert torch.target not in left
+    assert left.endswith(torch.prefix)
+
+
+def test_archive_cache_writes_only_verified_content(tmp_path, monkeypatch):
+    data = b"fixture archive bytes"
+    name = "fixture.tar.gz"
+    monkeypatch.setattr(libevol, "ARCHIVES", {name: hashlib.sha256(data).hexdigest()})
+    requests = []
+
+    def download(url, *, timeout):
+        requests.append(url)
+        return io.BytesIO(b"wrong bytes" if len(requests) == 1 else data)
+
+    monkeypatch.setattr(libevol.urllib.request, "urlopen", download)
+    with pytest.raises(libevol.ExternalEvalUnavailable, match="SHA-256"):
+        libevol.fetch_archive(tmp_path, name)
+    assert list(tmp_path.iterdir()) == []
+    assert libevol.fetch_archive(tmp_path, name).read_bytes() == data
+    assert libevol.fetch_archive(tmp_path, name).read_bytes() == data
+    assert requests == [f"https://raw.githubusercontent.com/{libevol.REPOSITORY}/{libevol.REVISION}/data/{name}"] * 2
+
+
+def test_upstream_scoring_keeps_multiline_and_matches_the_first_call():
+    parser = ParserFixture()
+    assert libevol.score_completion(parser, "a = demo", ".op(\n    x) # comment\nx = 4", ".op(\n    x)") == {
+        "em": True,
+        "es": 100,
+        "api_em": True,
+    }
+    assert libevol.score_completion(parser, "a = ", "```python\nop(y)\n```", "op(x)// comment") == {
+        "em": False,
+        "es": 80,
+        "api_em": True,
+    }
+    assert libevol.score_completion(parser, "", "tide", "diet")["es"] == 25
+    assert libevol.score_completion(parser, "", "", "op(x)") == {"em": False, "es": 0, "api_em": False}
+
+
+def test_external_only_report_and_paired_comparison(options, monkeypatch, tmp_path):
+    monkeypatch.setattr(libevol, "load_parser", ParserFixture)
+    rows_a, rows_b = [], []
+
+    def tuned(prompts, seed, limit):
+        assert len(prompts) == 8 and seed == libevol.SAMPLE_SEED and limit == options.max_new_tokens
+        return [".op(x)" if "API documentation for this version" in p[1]["content"] else ".wrong(x)" for p in prompts]
+
+    def base(prompts, seed, limit):
+        return [".wrong(x)"] * len(prompts)
+
+    class FakeGenerator:
+        def __call__(self, prompts, seed, max_new_tokens):
+            return [SimpleNamespace(text=text) for text in tuned(prompts, seed, max_new_tokens)]
+
+        def describe(self):
+            return {}
+
+    def reject_main(*args):
+        pytest.fail("external-only must skip synthetic items and their executor")
+
+    output, completions = tmp_path / "result.json", tmp_path / "completions.jsonl"
+    args = [
+        "--model",
+        "fixture",
+        "--external",
+        "libevol",
+        "--external-only",
+        "--libevol-cache-dir",
+        str(options.cache_dir),
+        "--libevol-per-category",
+        "1",
+        "--out",
+        str(output),
+        "--completions-out",
+        str(completions),
+    ]
+    assert run_eval.main(args, load_generator=lambda _: FakeGenerator(), build_rows=reject_main) == 0
+    report = json.loads(output.read_text())["external"][libevol.NAME]
+    rows_b = [json.loads(line) for line in completions.read_text().splitlines()]
+    libevol.run(options, base, 1, record=rows_a.append)
+    assert report["dataset"]["revision"] == libevol.REVISION
+    assert report["overall"]["n"] == 4
+    assert report["overall"]["doc_gain"]["em"] == 100
+    assert report["by_library"]["torch"]["n"] == 2
+    assert all(part["doc_gain"]["em"] == 100 for part in report["by_category"].values())
+    assert all({"text", "prompt", "target", "documentation"}.isdisjoint(row) for row in rows_b)
+    comparison = paired.compare_runs(rows_a, list(reversed(rows_b)))
+    assert comparison["libevol_with_docs_em"]["b_better"] == 4
+    assert comparison["libevol_with_docs_em"]["test"] == "mcnemar_exact"
+    assert comparison["libevol_without_docs_em"]["difference"] == 0
+    assert comparison["libevol_doc_gain_em"]["difference"] == 1
+    assert comparison["libevol_doc_gain_es"]["test"] == "sign_exact"
+    with pytest.raises(ValueError, match="both documentation conditions"):
+        paired.collect_metrics(rows_b[1:])
+
+
+def test_dry_run_counts_padding_and_renders_three_pairs(options):
+    class Tokenizer:
+        def apply_chat_template(self, messages, *, tokenize, add_generation_prompt):
+            return " ".join(message["content"] for message in messages)
+
+        def __call__(self, texts, *, add_special_tokens):
+            return {"input_ids": [text.split() for text in texts]}
+
+    items, _ = libevol.select_items(options)
+    report, examples = estimate(Tokenizer(), items, batch_size=8, max_new_tokens=16)
+    assert report["prompts"] == 8 and report["decode_token_budget"] == 128
+    assert report["padded_prompt_tokens"] == 8 * report["longest_prompt_tokens"]
+    assert (
+        report["prompt_tokens_by_condition"][libevol.WITH_DOCS]
+        > report["prompt_tokens_by_condition"][libevol.WITHOUT_DOCS]
+    )
+    assert len(examples) == 6 and len({row["id"] for row in examples}) == 3

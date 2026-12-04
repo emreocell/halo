@@ -30,23 +30,28 @@ RATE_LIMIT_RETRIES = 4
 RATE_LIMIT_WAIT_SECONDS = 20
 RECORD_FILE = "fetch_record.json"
 DOCS_ROOT = "https://docs.python.org/3.14"
-WHATS_NEW_PAGES = (f"{DOCS_ROOT}/whatsnew/3.13.html", f"{DOCS_ROOT}/whatsnew/3.14.html")
+WHATS_NEW_PAGES = tuple(f"{DOCS_ROOT}/whatsnew/{version}.html" for version in ("3.12", "3.13", "3.14"))
 LIBRARY_MODULES = (
     "bisect",
+    "calendar",
     "collections",
     "copy",
     "datetime",
     "decimal",
+    "enum",
     "fractions",
+    "functions",
     "functools",
     "heapq",
     "itertools",
+    "json",
     "math",
     "operator",
     "re",
     "statistics",
     "string",
     "textwrap",
+    "typing",
 )
 DEFAULT_PAGES = (*WHATS_NEW_PAGES, *(f"{DOCS_ROOT}/library/{name}.html" for name in LIBRARY_MODULES))
 

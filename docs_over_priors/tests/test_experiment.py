@@ -1,9 +1,7 @@
 """The experiment orchestrator and its report, driven by a fake command runner: no Modal, no network, no GPU."""
 
-import ast
 import json
 import os
-import re
 import runpy
 import sys
 import threading
@@ -24,6 +22,7 @@ from docs_over_priors.data_pipeline.leakage import LeakageError, check_train_ite
 from docs_over_priors.data_pipeline.records import read_jsonl
 from docs_over_priors.data_pipeline.reference_sft import reference_answer
 from docs_over_priors.data_pipeline.stage_inputs import scoring_rows
+from docs_over_priors.eval import libevol
 from docs_over_priors.eval.run_eval import EXTERNAL_EVALS
 from docs_over_priors.harness.numpy_surface import CONTAINER_MARKER
 from docs_over_priors.harness.pandas_surface import NUMPY_VERSION
@@ -217,7 +216,7 @@ def clear_sleeps():
 def modal_eval(monkeypatch, tmp_path):
     volume = SimpleNamespace(reload=lambda: None, commit=lambda: None)
     image = SimpleNamespace(imports=nullcontext)
-    for method in ("entrypoint", "env", "add_local_dir"):
+    for method in ("entrypoint", "env", "pip_install", "add_local_dir"):
         setattr(image, method, lambda *args, **kwargs: image)
     # What the script asks of its image, for the tests of what the container sets.
     image.environment = {}
@@ -772,7 +771,11 @@ class TestPools:
 
     def test_the_evaluation_image_sets_the_marker(self, modal_eval):
         assert modal_eval["image"].environment[CONTAINER_MARKER] == "1"
-        assert modal_eval["image"].packages == [f"numpy=={NUMPY_VERSION}", f"pandas=={PANDAS_VERSION}"]
+        assert modal_eval["image"].packages == [
+            f"numpy=={NUMPY_VERSION}",
+            f"pandas=={PANDAS_VERSION}",
+            *libevol.PARSER_REQUIREMENTS,
+        ]
 
     def test_the_scoring_image_sets_the_marker(self, monkeypatch):
         environment, packages = {}, []
@@ -1050,7 +1053,7 @@ class TestEvalVerification:
     def test_failed_modal_worker_cannot_read_another_invocations_result(self, modal_eval, monkeypatch):
         paths = []
 
-        def run_module(module, arguments):
+        def run_module(module, arguments, timeout=None):
             path = Path(option(arguments, "--out"))
             paths.append(path)
             if len(paths) == 1:
@@ -1150,19 +1153,8 @@ class TestEvalVerification:
 
         assert eval_seconds("--external-natural") == eval_seconds() + exp.EVAL_SECONDS_NATURAL
 
-    def test_the_modal_wrapper_splits_a_comma_or_space_list_into_one_flag_each(self):
-        # The wrapper imports modal, which the test environment lacks, so only its two pure definitions are run.
-        tree = ast.parse((REPO_ROOT / "docs_over_priors/modal/run_eval.py").read_text(encoding="utf-8"))
-        wanted = {"EXTERNAL_EVALS", "external_arguments"}
-        nodes = [
-            node
-            for node in tree.body
-            if (isinstance(node, ast.FunctionDef) and node.name in wanted)
-            or (isinstance(node, ast.Assign) and getattr(node.targets[0], "id", None) in wanted)
-        ]
-        namespace = {"re": re}
-        exec(compile(ast.Module(nodes, []), "run_eval.py", "exec"), namespace)
-        split = namespace["external_arguments"]
+    def test_the_modal_wrapper_splits_a_comma_or_space_list_into_one_flag_each(self, modal_eval):
+        split = modal_eval["external_arguments"]
         both = ["--external", "code_update_arena", "--external", "natural"]
         assert split("code_update_arena,natural") == both
         assert split("code_update_arena natural") == both
@@ -1170,7 +1162,85 @@ class TestEvalVerification:
         assert split("") == []
         with pytest.raises(SystemExit, match="bogus"):
             split("natural,bogus")
-        assert set(namespace["EXTERNAL_EVALS"]) == set(EXTERNAL_EVALS)
+        assert set(modal_eval["EXTERNAL_EVALS"]) == set(EXTERNAL_EVALS)
+
+    def test_modal_passes_libevol_limits_and_uses_the_volume_cache(self, modal_eval, monkeypatch, tmp_path):
+        def remote(model, flags, submitted_at):
+            assert model == modal_eval["MODEL_ID"]
+            assert option(flags, "--external") == "libevol"
+            assert "--external-only" in flags
+            assert option(flags, "--libevol-per-category") == "0"
+            assert option(flags, "--libevol-max-new-tokens") == "80"
+            revision = modal_eval["libevol"].REVISION
+            assert option(flags, "--libevol-cache-dir") == f"{tmp_path.as_posix()}/external/libevol/{revision}"
+            return {"returncode": 0, "result": None}
+
+        monkeypatch.setattr(modal_eval["evaluate"], "remote", remote)
+        modal_eval["main"](
+            stage="eval", external="libevol", external_only=True, libevol_per_category=0, libevol_max_new_tokens=80
+        )
+
+    def test_modal_private_adapter_uses_the_bounded_remote_and_fetched_checkpoint(
+        self, modal_eval, tmp_path, monkeypatch
+    ):
+        uri = "hf://datasets/owner/workspace/runs/example-0123456789ab/outputs/adapter"
+        path = "runs/example-0123456789ab/outputs/adapter"
+        seen = {}
+
+        def snapshot(repo, **options):
+            seen["snapshot"] = (repo, options)
+            for file in options["allow_patterns"]:
+                target = options["local_dir"] / file
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.touch()
+
+        def remote(model, flags, submitted_at, adapter):
+            seen["remote"] = (model, flags, adapter)
+            return {"returncode": 0, "result": None}
+
+        def with_options(**options):
+            seen["options"] = options
+            return SimpleNamespace(remote=remote)
+
+        bounded = modal_eval["evaluate_bounded"]
+        monkeypatch.setattr(bounded, "with_options", with_options, raising=False)
+        monkeypatch.setattr(sys.modules["modal"], "Secret", SimpleNamespace(from_dict=lambda env: env), raising=False)
+        monkeypatch.setitem(modal_eval, "snapshot_download", snapshot)
+        monkeypatch.setenv("HF_TOKEN", "fixture")
+        modal_eval["main"](
+            stage="eval", external="mbpp_test,gsm8k", external_only=True, gsm8k_n=500, adapter=uri, bounded=True
+        )
+        model, flags, adapter = seen["remote"]
+        assert model == modal_eval["MODEL_ID"] and adapter == uri
+        assert seen["options"] == {"secrets": [{"HF_TOKEN": "fixture"}]}
+        assert "--external-only" in flags and option(flags, "--gsm8k-n") == "500"
+        assert [flags[i + 1] for i, flag in enumerate(flags) if flag == "--external"] == ["mbpp_test", "gsm8k"]
+        assert modal_eval["fetch_adapter"](uri, tmp_path) == [
+            "--adapter",
+            str(tmp_path / path),
+            "--adapter-label",
+            uri,
+        ]
+        assert seen["snapshot"] == (
+            "owner/workspace",
+            {
+                "repo_type": "dataset",
+                "token": "fixture",
+                "local_dir": tmp_path,
+                "allow_patterns": [f"{path}/adapter_config.json", f"{path}/adapter_model.safetensors"],
+            },
+        )
+
+    def test_modal_eval_subprocess_runs_without_hub_credentials(self, modal_eval, monkeypatch):
+        monkeypatch.setenv("HF_TOKEN", "fixture")
+
+        def subprocess_run(command, *, env, **kwargs):
+            assert "HF_TOKEN" not in env
+            assert env["HF_HUB_DISABLE_IMPLICIT_TOKEN"] == "1"
+            return CompletedProcess(command, 0)
+
+        monkeypatch.setitem(modal_eval, "subprocess", SimpleNamespace(run=subprocess_run))
+        assert modal_eval["run_module"]("eval", []).returncode == 0
 
     def test_cua_zero_needs_no_external_result(self, tmp_path):
         settings = parse(tmp_path, "--cua-n", "0", methods=("base",))

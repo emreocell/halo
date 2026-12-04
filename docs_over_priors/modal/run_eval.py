@@ -1,7 +1,7 @@
-"""Modal wrapper that runs the single-command evaluation on Halo's public training image (no vLLM, no token).
+"""Modal wrapper that runs the single-command evaluation on Halo's public training image.
 
-The container is the one the competition judges use: `public.ecr.aws/whitecircle/halo:hopper-1.3.0` with this
-repository's `docs_over_priors` package copied in. The evaluation itself is `python -m docs_over_priors.eval.run_eval`,
+The container starts from `public.ecr.aws/whitecircle/halo:hopper-1.3.0` and adds the LibEvolutionEval parser and
+this repository's `docs_over_priors` package. The evaluation itself is `python -m docs_over_priors.eval.run_eval`,
 started exactly as a judge would start it; this file only provisions the container, samples GPU memory and returns the
 result. The model comes from the public Hub, or from the merged SFT smoke model on the Volume.
 
@@ -15,6 +15,7 @@ result. The model comes from the public Hub, or from the merged SFT smoke model 
     modal run docs_over_priors/modal/run_eval.py --stage eval --external code_update_arena --completions-out base.jsonl
     modal run docs_over_priors/modal/run_eval.py --stage eval --external code_update_arena --cua-samples 5
     modal run docs_over_priors/modal/run_eval.py --stage eval --external code_update_arena,natural,general,humaneval
+    modal run docs_over_priors/modal/run_eval.py --stage eval --external-only --external libevol --temperature 0
     modal volume get halo-dop-smoke eval_out/base.jsonl ./base.jsonl
 
 `--model` takes `base`, `smoke-sft` or any Hub id or Volume path.
@@ -22,6 +23,7 @@ result. The model comes from the public Hub, or from the merged SFT smoke model 
 
 import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
@@ -32,17 +34,22 @@ from pathlib import Path
 import modal
 
 from docs_over_priors.build.splits import STDLIB, resolve_pools
+from docs_over_priors.eval import faithqa, gsm8k, libevol
 from docs_over_priors.eval.code_update_arena import DEFAULT_ITEMS as DEFAULT_CUA_ITEMS
+from docs_over_priors.eval.run_eval import EXTERNAL_EVALS
 from docs_over_priors.eval.settings import (
+    ANSWER_INSTRUCTIONS,
     DEFAULT_BATCH_SIZE,
     DEFAULT_ITEMS,
     DEFAULT_MAX_NEW_TOKENS,
     DEFAULT_SEEDS,
     DEFAULT_TEMPERATURE,
+    NO_INSTRUCTION,
 )
 from docs_over_priors.harness.numpy_surface import CONTAINER_MARKER
 from docs_over_priors.harness.pandas_surface import NUMPY_VERSION
 from docs_over_priors.harness.pandas_surface import VERSION as PANDAS_VERSION
+from docs_over_priors.hf_jobs.stages import ARTIFACT_URI, validate_artifact
 from docs_over_priors.modal.gpu_memory import measure_gpu_memory
 
 HALO_IMAGE = "public.ecr.aws/whitecircle/halo:hopper-1.3.0"
@@ -55,7 +62,9 @@ STDOUT_TAIL_CHARS = 6000
 # The Mistral-format copy of the weights is not what transformers reads.
 SKIPPED_MODEL_FILES = ["consolidated*.safetensors"]
 PRESENTATIONS = ("module", "in_place", "mixed")
-EXTERNAL_EVALS = ("code_update_arena", "natural", "general", "humaneval")
+ADAPTER_FILES = ("adapter_config.json", "adapter_model.safetensors")
+BOUNDED_TIMEOUT_SECONDS = 1200
+OUTPUT_GRACE_SECONDS = 20
 
 REPO_ROOT = Path(__file__).resolve().parents[2] if modal.is_local() else Path(WORKSPACE)
 
@@ -66,6 +75,7 @@ image = (
     .entrypoint([])
     # The scoring pair of numpy and pandas items, the same as `score_batch` installs; Halo's lock pins an older numpy.
     .pip_install(f"numpy=={NUMPY_VERSION}", f"pandas=={PANDAS_VERSION}")
+    .pip_install(*libevol.PARSER_REQUIREMENTS)
     .env(
         {
             "PYTHONPATH": WORKSPACE,
@@ -107,10 +117,46 @@ def external_arguments(external: str) -> list[str]:
     return [argument for name in names for argument in ("--external", name)]
 
 
-def run_module(module: str, arguments: list[str]) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        [sys.executable, "-m", module, *arguments], cwd=WORKSPACE, capture_output=True, text=True, check=False
+def run_module(module: str, arguments: list[str], timeout: float | None = None) -> subprocess.CompletedProcess:
+    environment = {name: value for name, value in os.environ.items() if name != "HF_TOKEN"}
+    environment["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
+    command = [sys.executable, "-m", module, *arguments]
+    try:
+        return subprocess.run(
+            command, cwd=WORKSPACE, env=environment, capture_output=True, text=True, check=False, timeout=timeout
+        )
+    except subprocess.TimeoutExpired as error:
+        stdout = (error.stdout or b"").decode("utf-8", errors="replace")
+        stderr = (error.stderr or b"").decode("utf-8", errors="replace")
+        return subprocess.CompletedProcess(command, 124, stdout, f"{stderr}\nEval reached its time limit.")
+
+
+def parse_adapter_uri(uri: str) -> tuple[str, str]:
+    match = re.fullmatch(r"hf://datasets/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(.*)", uri)
+    if match is None or not uri.startswith(ARTIFACT_URI):
+        raise ValueError("--adapter requires an hf://datasets/<owner>/<repo>/runs/.../outputs/adapter URI")
+    repo_id = match[1]
+    return repo_id, validate_artifact(uri, repo_id, "adapter")
+
+
+def fetch_adapter(uri: str, directory: Path) -> list[str]:
+    repo_id, path = parse_adapter_uri(uri)
+    token = os.environ.get("HF_TOKEN")
+    if not token:
+        raise RuntimeError("The Modal eval container needs HF_TOKEN to download a private adapter")
+    snapshot_download(
+        repo_id,
+        repo_type="dataset",
+        token=token,
+        local_dir=directory,
+        allow_patterns=[f"{path}/{filename}" for filename in ADAPTER_FILES],
     )
+    adapter = directory / path
+    if not all((adapter / filename).is_file() for filename in ADAPTER_FILES):
+        raise FileNotFoundError(
+            "The requested artifact must contain adapter_config.json and adapter_model.safetensors"
+        )
+    return ["--adapter", str(adapter), "--adapter-label", uri]
 
 
 def count_regex_fix_changes(model: str, rendered: list[str]) -> int:
@@ -173,17 +219,20 @@ def cua_references(count: int) -> dict:
     }
 
 
-# Several CodeUpdateArena samples per item make the run several times longer; the billing follows the time used.
-@app.function(image=image, gpu="H100", cpu=8, memory=65536, volumes={VOLUME_MOUNT: volume}, timeout=4 * 3600)
-def evaluate(model: str, arguments: list[str], submitted_at: float) -> dict:
+def _evaluate(model: str, arguments: list[str], submitted_at: float, adapter: str, timeout: int | None = None) -> dict:
     entered = time.monotonic()
     queue_seconds = time.time() - submitted_at
     volume.reload()
     with tempfile.TemporaryDirectory(prefix="dop-eval-") as directory:
         out_path = Path(directory) / "result.json"
+        if adapter:
+            arguments = [*arguments, *fetch_adapter(adapter, Path(directory))]
+        remaining = None if timeout is None else max(1, timeout - OUTPUT_GRACE_SECONDS - (time.monotonic() - entered))
         with measure_gpu_memory(GPU_POLL_SECONDS) as (peaks, errors):
             started = time.monotonic()
-            done = run_module("docs_over_priors.eval.run_eval", ["--model", model, "--out", str(out_path), *arguments])
+            done = run_module(
+                "docs_over_priors.eval.run_eval", ["--model", model, "--out", str(out_path), *arguments], remaining
+            )
             wall_seconds = time.monotonic() - started
         result = json.loads(out_path.read_text(encoding="utf-8")) if out_path.is_file() else None
     volume.commit()
@@ -198,6 +247,29 @@ def evaluate(model: str, arguments: list[str], submitted_at: float) -> dict:
         "stderr_tail": done.stderr[-STDOUT_TAIL_CHARS:],
         "result": result,
     }
+
+
+# Several CodeUpdateArena samples per item make the run several times longer.
+@app.function(image=image, gpu="H100", cpu=8, memory=65536, volumes={VOLUME_MOUNT: volume}, timeout=4 * 3600)
+def evaluate(model: str, arguments: list[str], submitted_at: float, adapter: str = "") -> dict:
+    return _evaluate(model, arguments, submitted_at, adapter)
+
+
+@app.function(
+    image=image,
+    gpu="H100!",
+    cpu=(8, 8),
+    memory=(65536, 65536),
+    volumes={VOLUME_MOUNT: volume},
+    timeout=BOUNDED_TIMEOUT_SECONDS,
+    startup_timeout=60,
+    max_containers=1,
+    scaledown_window=5,
+    retries=0,
+    single_use_containers=True,
+)
+def evaluate_bounded(model: str, arguments: list[str], submitted_at: float, adapter: str = "") -> dict:
+    return _evaluate(model, arguments, submitted_at, adapter, BOUNDED_TIMEOUT_SECONDS)
 
 
 @app.local_entrypoint()
@@ -217,17 +289,29 @@ def main(
     cua_samples: int = 1,
     out: str = "",
     completions_out: str = "",
+    adapter: str = "",
+    external_only: bool = False,
+    gsm8k_n: int = gsm8k.DATASET.size,
+    faithqa_n: int = faithqa.DEFAULT_ROWS,
+    libevol_per_category: int = libevol.DEFAULT_PER_CATEGORY,
+    libevol_max_new_tokens: int = libevol.DEFAULT_MAX_NEW_TOKENS,
+    answer_instruction: str = NO_INSTRUCTION,
+    bounded: bool = False,
 ) -> None:
     """`out` is a local path (outside the repository) that receives the full result JSON of an eval stage.
 
     `external` lists the evaluation-only benchmarks to add, separated by commas or spaces."""
     target = resolve_model(model)
+    if stage != "eval" and (adapter or external_only or bounded):
+        raise SystemExit("--adapter, --external-only and --bounded require --stage eval")
     if presentation not in PRESENTATIONS:
         raise SystemExit(f"--presentation must be one of {', '.join(PRESENTATIONS)}")
     try:
         pools = resolve_pools(pools)
     except ValueError as error:
         raise SystemExit(f"--pools: {error}") from error
+    if answer_instruction not in ANSWER_INSTRUCTIONS:
+        raise SystemExit(f"--answer-instruction must be one of {', '.join(ANSWER_INSTRUCTIONS)}")
     if stage == "probe":
         result = probe.remote(target)
     elif stage == "download":
@@ -257,13 +341,46 @@ def main(
             "--cua-samples",
             str(cua_samples),
         ]
-        arguments += external_arguments(external)
+        external_flags = external_arguments(external)
+        arguments += external_flags
+        if answer_instruction != NO_INSTRUCTION:
+            arguments += ["--answer-instruction", answer_instruction]
+        if faithqa_n != faithqa.DEFAULT_ROWS:
+            arguments += ["--faithqa-n", str(faithqa_n)]
+        if libevol.NAME in external_flags[1::2]:
+            if libevol_per_category < 0 or libevol_max_new_tokens < 1:
+                raise ValueError("--libevol-per-category must be non-negative and --libevol-max-new-tokens positive")
+            arguments += [
+                "--libevol-per-category",
+                str(libevol_per_category),
+                "--libevol-max-new-tokens",
+                str(libevol_max_new_tokens),
+                "--libevol-cache-dir",
+                f"{VOLUME_MOUNT}/external/{libevol.NAME}/{libevol.REVISION}",
+            ]
+        if external_only:
+            if not external:
+                raise ValueError("--external-only needs --external")
+            arguments += ["--external-only"]
+        if gsm8k_n != gsm8k.DATASET.size:
+            if not 1 <= gsm8k_n <= gsm8k.DATASET.size:
+                raise ValueError(f"--gsm8k-n must be between 1 and {gsm8k.DATASET.size}")
+            arguments += ["--gsm8k-n", str(gsm8k_n)]
         if completions_out:
             if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*", completions_out):
                 raise ValueError("--completions-out requires a filename under eval_out")
             filename = completions_out.removesuffix(".jsonl") + ".jsonl"
             arguments += ["--completions-out", f"{VOLUME_MOUNT}/eval_out/{filename}"]
-        result = evaluate.remote(target, arguments, time.time())
+        runner = evaluate_bounded if bounded else evaluate
+        if adapter:
+            parse_adapter_uri(adapter)
+            token = os.environ.get("HF_TOKEN")
+            if not token:
+                raise RuntimeError("The credential launcher must inject HF_TOKEN for private adapter eval")
+            runner = runner.with_options(secrets=[modal.Secret.from_dict({"HF_TOKEN": token})])
+            result = runner.remote(target, arguments, time.time(), adapter)
+        else:
+            result = runner.remote(target, arguments, time.time())
         if out and result["result"] is not None:
             Path(out).write_text(json.dumps(result["result"], indent=2) + "\n", encoding="utf-8")
         result = {key: value for key, value in result.items() if key != "result"}

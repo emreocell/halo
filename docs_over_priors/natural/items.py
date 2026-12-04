@@ -3,6 +3,7 @@
 import inspect
 
 from docs_over_priors.catalog.prompts import build_in_place_prompt
+from docs_over_priors.catalog.shim import UNPATCHED_SHIM
 from docs_over_priors.catalog.update_notice import STANDARD_LIBRARY
 from docs_over_priors.harness.expectations import Case, Suite, suite_to_data
 from docs_over_priors.natural.changes import CHANGES, WHATS_NEW, Change
@@ -35,7 +36,8 @@ def render_doc(change: Change) -> str:
 
 
 def shim_source(change: Change) -> str:
-    return inspect.getsource(change.shim)
+    """The source that gives the sandbox interpreter the release's behavior; none for a change of 3.12 itself."""
+    return UNPATCHED_SHIM if change.shim is None else inspect.getsource(change.shim)
 
 
 def build_row(index: int, task: NaturalTask) -> dict:

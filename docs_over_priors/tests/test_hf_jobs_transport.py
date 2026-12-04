@@ -19,6 +19,7 @@ launcher = import_module("docs_over_priors.hf_jobs.__main__")
 hub_retry = import_module("docs_over_priors.hf_jobs.hub_retry")
 workspace = import_module("docs_over_priors.hf_jobs.workspace")
 worker = import_module("docs_over_priors.hf_jobs.worker")
+local_stages = import_module("docs_over_priors.hf_jobs.local_stages")
 
 
 def test_poller_uses_job_id_as_keyword(monkeypatch):
@@ -82,7 +83,9 @@ def test_train_passes_overrides_to_halo_as_argv_items_and_records_them(tmp_path:
     assert pinned["kl_beta"] == 0.0 and pinned["learning_rate"] == 5.0e-6
 
 
-@pytest.mark.parametrize(("name", "method"), [("grpo_offline", "grpo/offline"), ("sft_reference", "sft")])
+@pytest.mark.parametrize(
+    ("name", "method"), [("grpo_offline", "grpo/offline"), ("sft_reference", "sft"), ("dpo_prior", "preference/dpo")]
+)
 def test_train_launches_the_registered_method_without_extra_flags(tmp_path: Path, monkeypatch, name, method):
     command, summary = run_train(tmp_path, monkeypatch, {"config_name": name, "max_steps": 0, "overrides": []})
     assert command[:3] == ["halo", "launch", method]
@@ -107,7 +110,7 @@ def test_merge_selects_latest_complete_adapter(tmp_path: Path):
         for name in worker.ADAPTER_FILES:
             if step != 20 or name != "trainer_state.json":
                 (path / name).touch()
-    assert worker.latest_adapter(tmp_path).name == "checkpoint-10"
+    assert local_stages.latest_adapter(tmp_path).name == "checkpoint-10"
 
 
 def test_stage_child_does_not_inherit_workspace_credential(tmp_path: Path, monkeypatch):

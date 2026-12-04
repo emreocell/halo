@@ -1028,6 +1028,7 @@ def test_one_sample_keeps_the_result_shape_and_marks_rows_as_sample_zero(tmp_pat
         "status",
         "dataset",
         "libraries",
+        "answer_instruction",
         "references",
         "conditions",
         "paired",
@@ -1143,7 +1144,16 @@ def test_external_accepts_a_comma_list_repeated_flags_and_no_duplicates():
         "general",
     ]
     assert parse(["--model", "m"]).external == []
-    assert set(run_eval.EXTERNAL_EVALS) == {"code_update_arena", "natural", "general", "humaneval"}
+    assert set(run_eval.EXTERNAL_EVALS) == {
+        "code_update_arena",
+        "natural",
+        "general",
+        "humaneval",
+        "mbpp_test",
+        "gsm8k",
+        "faithqa",
+        "libevol",
+    }
     for bad in ("general,nope", ","):
         with pytest.raises(SystemExit):
             parse(["--model", "m", "--external", bad])
