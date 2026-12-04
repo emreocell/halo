@@ -33,22 +33,22 @@ STANDARD_LIBRARY = Wording(
     "No change: the signature and behavior are those of the standard release.",
     "the standard library",
 )
-NUMPY = Wording(
-    "NumPy update notice",
-    "The update below is installed in the Python environment the code runs in. It changes NumPy in place: import "
-    "`numpy` as usual; there is no separate package.",
-    "No update is installed for the functions below: they behave exactly as in the released NumPy.",
-    "No change: the signature and behavior are those of the released NumPy.",
-    "NumPy",
-)
-PANDAS = Wording(
-    "pandas update notice",
-    "The update below is installed in the Python environment the code runs in. It changes pandas in place: import "
-    "`pandas` as usual; there is no separate package.",
-    "No update is installed for the functions below: they behave exactly as in the released pandas.",
-    "No change: the signature and behavior are those of the released pandas.",
-    "pandas",
-)
+
+
+def package_wording(name: str, module: str) -> Wording:
+    """The wording of a notice for an installed package: `name` as readers know it, `module` as code imports it."""
+    return Wording(
+        f"{name} update notice",
+        "The update below is installed in the Python environment the code runs in. It changes "
+        f"{name} in place: import `{module}` as usual; there is no separate package.",
+        f"No update is installed for the functions below: they behave exactly as in the released {name}.",
+        f"No change: the signature and behavior are those of the released {name}.",
+        name,
+    )
+
+
+NUMPY = package_wording("NumPy", "numpy")
+PANDAS = package_wording("pandas", "pandas")
 WORDINGS = {"numpy": NUMPY, "pandas": PANDAS}
 # The patched function exposes only the parameters the pool function has (no `key`, `flags` or `hi`).
 COMPLETE_SIGNATURE = "The signature is complete: the updated function accepts no other parameters."

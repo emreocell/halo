@@ -39,7 +39,14 @@ from docs_over_priors.data_pipeline.jsonl import read_jsonl, write_jsonl
 from docs_over_priors.distill import rationale
 from docs_over_priors.distill.teachers import BASETEN_TEACHERS, TEACHERS, latest_requests, query_teacher
 from docs_over_priors.realchange.helper import DEFAULT_HELPER, PROVIDER_KEYS, ask_helper, reopen_truncated
-from docs_over_priors.realchange.mass_drafts import FIRST_TASK, draft_prompt, parse_draft, variant_prompt
+from docs_over_priors.realchange.mass_drafts import (
+    EXPECTED_DRAFT_TOKENS,
+    FIRST_TASK,
+    draft_prompt,
+    drafting_cost,
+    parse_draft,
+    variant_prompt,
+)
 from docs_over_priors.realchange.mass_items import (
     MAX_TASKS_PER_CHANGE,
     contamination_row,
@@ -62,7 +69,7 @@ from docs_over_priors.realchange.mass_rows import (
     select_answers,
     teacher_row,
 )
-from docs_over_priors.realchange.mined import MinedChange, select_scope
+from docs_over_priors.realchange.mined import MinedChange, runtime_pair, select_scope
 from docs_over_priors.realchange.overlap import arena_updates, natural_records
 from docs_over_priors.realchange.verifykit import WORKERS, Run, load_runner, run_all
 
@@ -165,16 +172,32 @@ def _changes(work: Path) -> dict[str, MinedChange]:
     return {row["id"]: MinedChange.from_json(row) for row in read_jsonl(work / "changes.jsonl")}
 
 
+def _drafting_usd(changes: list[MinedChange]) -> dict[str, float]:
+    """The first drafting pass on the default helper: expected at an assumed reply length, and the worst case the
+    spend meter reserves (every reply at the token limit). Nebius fallbacks and variants come on top."""
+    return {
+        "expected": round(drafting_cost(changes, EXPECTED_DRAFT_TOKENS), 4),
+        "worst_case": round(drafting_cost(changes, HELPER_MAX_TOKENS), 4),
+    }
+
+
 def run_scope(args: argparse.Namespace) -> int:
     rows = [row for path in args.mined for row in read_jsonl(path)]
     kept, dropped = select_scope(rows)
     write_jsonl(args.work / "changes.jsonl", (change.to_json() for change in kept))
+    libraries = sorted({change.library for change in kept})
     summary = {
         "mined_rows": len(rows),
         "in_scope": len(kept),
         "dropped": dict(sorted(Counter(dropped.values()).items())),
+        "in_scope_by_library": dict(sorted(Counter(c.library for c in kept).items())),
         "in_scope_by_release": dict(sorted(Counter(f"{c.library} {c.release}" for c in kept).items())),
+        "in_scope_by_runtimes": dict(sorted(Counter(" -> ".join(runtime_pair(c)) for c in kept).items())),
         "in_scope_by_change_type": dict(sorted(Counter(c.change_type for c in kept).items())),
+        "drafting_usd": _drafting_usd(kept),
+        "drafting_usd_by_library": {
+            library: _drafting_usd([c for c in kept if c.library == library]) for library in libraries
+        },
     }
     _write_json(args.work / "scope.json", summary)
     _print(summary)
@@ -512,7 +535,7 @@ def run_report(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    scope = commands.add_parser("scope", help="mined rows -> in-scope changes (CPython 3.7-3.11, NumPy)")
+    scope = commands.add_parser("scope", help="mined rows -> in-scope changes (CPython 3.7-3.11, NumPy, ladders)")
     scope.add_argument("--mined", type=Path, nargs="+", required=True)
     scope.set_defaults(run=run_scope)
     draft = commands.add_parser("draft", help="helper triage and drafts, one task per change")
