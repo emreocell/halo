@@ -57,6 +57,20 @@ def find_constant_answer(suite: Suite) -> str:
     return ""
 
 
+def trivial_passers(suite: Suite, answers: list[dict]) -> list[str]:
+    """The labels of every battery candidate that passes every case, in battery order.
+
+    `answers` holds the battery's answer dict for each case, in case order.
+    """
+    pairs = [(values, case.expected) for values, case in zip(answers, suite.cases, strict=True)]
+    labels = dict.fromkeys(label for values, _ in pairs for label in values)
+    return [
+        label
+        for label in labels
+        if all(label in values and matches(values[label], expected) for values, expected in pairs)
+    ]
+
+
 def find_trivial_passer(suite: Suite, limits: SandboxLimits = DEFAULT_LIMITS) -> str:
     """The label of the first battery candidate that passes every case, or an empty string.
 
@@ -66,9 +80,5 @@ def find_trivial_passer(suite: Suite, limits: SandboxLimits = DEFAULT_LIMITS) ->
     result = run_in_sandbox(BATTERY_SOURCE, NO_SHIM, [list(case.args) for case in suite.cases], limits)
     if result.status != RAN or not all(outcome.ok for outcome in result.outcomes):
         raise RuntimeError(f"the degenerate-solution battery did not run: {result.status}: {result.detail}")
-    answers = [(outcome.value, case.expected) for outcome, case in zip(result.outcomes, suite.cases, strict=True)]
-    labels = dict.fromkeys(label for values, _ in answers for label in values)
-    for label in labels:
-        if all(label in values and matches(values[label], expected) for values, expected in answers):
-            return label
-    return ""
+    passers = trivial_passers(suite, [outcome.value for outcome in result.outcomes])
+    return passers[0] if passers else ""

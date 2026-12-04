@@ -51,6 +51,7 @@ from docs_over_priors.realchange.mass_items import (
     MAX_TASKS_PER_CHANGE,
     contamination_row,
     funnel,
+    gate_names,
     in_train_range,
     item_row,
     judge_record,
@@ -63,17 +64,19 @@ from docs_over_priors.realchange.mass_items import (
 )
 from docs_over_priors.realchange.mass_report import render
 from docs_over_priors.realchange.mass_rows import (
+    EXPLICIT_ARG,
+    answer_gate,
     answer_old_run,
     answer_run,
     parse_answer,
     plan_code_matches,
-    relies_on_change,
     select_answers,
     teacher_row,
 )
 from docs_over_priors.realchange.mined import MinedChange, runtime_pair, select_scope
 from docs_over_priors.realchange.overlap import arena_updates, natural_records
 from docs_over_priors.realchange.verifykit import WORKERS, Run, load_runner, run_all
+from docs_over_priors.realchange.version_sniff import SNIFF_KINDS, screened_out, version_sniffs
 
 DRAFTS_DIR = "drafts"
 MINED_SOURCE = "mined"
@@ -313,7 +316,7 @@ def run_verify(args: argparse.Namespace) -> int:
     records = load_drafts(args.work)
     run_one = load_runner(args.verify_kit)
     journal = args.work / VERDICT_JOURNAL
-    runs = {record["id"]: verification_runs(record) for record in records}
+    runs = {record["id"]: verification_runs(record, battery=args.degenerate_battery) for record in records}
     verdicts = run_all(
         [run for found in runs.values() for run in (found.old, found.new)], journal, run_one, workers=args.jobs
     )
@@ -321,13 +324,16 @@ def run_verify(args: argparse.Namespace) -> int:
     def judge_all() -> dict[str, dict]:
         return {record["id"]: judge_record(record, runs[record["id"]], verdicts) for record in records}
 
-    # The OLD diagnostic only for what verify-kit keeps, then the newest runtime only for what the gate keeps.
-    for wanted, run_of in (("verifykit_kept", "diagnostic"), ("gate", "latest")):
+    # The OLD diagnostic only for what verify-kit keeps, the battery (opt-in) only for what the STRICT gate keeps, then
+    # the newest runtime only for what the gate keeps.
+    battery = [("strict_gate", "battery")] if args.degenerate_battery else []
+    for wanted, run_of in (("verifykit_kept", "diagnostic"), *battery, ("gate", "latest")):
         judged = judge_all()
         chosen = [
             getattr(runs[key], run_of)
             for key, row in judged.items()
-            if (row["gate"]["kept"] if wanted == "gate" else row[wanted]) and getattr(runs[key], run_of) is not None
+            if (row[wanted] if wanted == "verifykit_kept" else row[wanted]["kept"])
+            and getattr(runs[key], run_of) is not None
         ]
         verdicts |= run_all(chosen, journal, run_one, workers=args.jobs)
     judged = judge_all()
@@ -441,9 +447,33 @@ def run_teach(args: argparse.Namespace) -> int:
     }
     old_verdicts = run_all(list(old_runs.values()), journal, run_one, workers=args.jobs)
     old = {key: old_verdicts[run.key] for key, run in old_runs.items()}
-    relies = {key: key in old and relies_on_change(verdicts[runs[key].key], old[key]) for key in runs}
-    chosen = select_answers(answers, relies)
-    write_jsonl(args.out / "teacher_rows.jsonl", (teacher_row(answer, items[answer.item]) for answer in chosen))
+    gates, sniffed = {}, []
+    for answer in answers:
+        key = (answer.teacher, answer.sample, answer.item)
+        if not passed[key]:
+            continue
+        item = items[answer.item]
+        gate = answer_gate(
+            answer, item, verdicts[runs[key].key], old.get(key), accept_explicit_default=args.accept_explicit_default
+        )
+        found = version_sniffs(answer.code, gate_names(item).api) if args.screen_version_sniff else []
+        dropped = bool(found) and screened_out(found, args.screen_version_sniff)
+        if found:
+            reasons = [f"{sniff.kind} {sniff}" for sniff in found]
+            sniffed.append(
+                {"teacher": answer.teacher, "sample": answer.sample, "item": answer.item, "gate": gate}
+                | {"dropped": dropped, "reasons": reasons}
+            )
+        if gate is not None and not dropped:
+            gates[key] = gate
+    chosen = select_answers(answers, {key: key in gates for key in runs})
+    labelled = args.accept_explicit_default
+    write_jsonl(
+        args.out / "teacher_rows.jsonl",
+        (teacher_row(a, items[a.item], gates[(a.teacher, a.sample, a.item)] if labelled else None) for a in chosen),
+    )
+    if args.screen_version_sniff:
+        _write_json(args.work / "version_sniffs.json", {"level": args.screen_version_sniff, "answers": sniffed})
     summary = {}
     for teacher in sorted({answer.teacher for answer in answers}):
         mine = [answer for answer in answers if answer.teacher == teacher]
@@ -456,6 +486,14 @@ def run_teach(args: argparse.Namespace) -> int:
             "old_infra": sum(old[key]["infra"] for key in old if key[0] == teacher),
             "kept_rows": sum(answer.teacher == teacher for answer in chosen),
         }
+        if args.accept_explicit_default:
+            summary[teacher]["explicit_arg_rows"] = sum(
+                a.teacher == teacher and gates[(a.teacher, a.sample, a.item)] == EXPLICIT_ARG for a in chosen
+            )
+        if args.screen_version_sniff:
+            summary[teacher]["version_sniff_dropped"] = sum(
+                row["dropped"] and row["gate"] is not None for row in sniffed if row["teacher"] == teacher
+            )
     summary["rows"] = len(chosen)
     summary["items_with_rows"] = len({answer.item for answer in chosen})
     _write_json(args.work / "teacher_summary.json", summary)
@@ -557,12 +595,29 @@ def build_parser() -> argparse.ArgumentParser:
     imported.add_argument("--source", required=True, help="label of the drafts (the file name under drafts/)")
     imported.set_defaults(run=run_import)
     verify = commands.add_parser("verify", help="verify-kit OLD/NEW, the OLD diagnostic and the STRICT gate")
+    verify.add_argument(
+        "--degenerate-battery",
+        action="store_true",
+        help="also run the degenerate-answer battery on NEW: a constant or argument echo that passes every assert "
+        "drops the draft (trivial_answer_passes)",
+    )
     verify.set_defaults(run=run_verify)
     assemble = commands.add_parser("assemble", help="gate-kept drafts -> overlap-free items.jsonl")
     assemble.add_argument("--arena", type=Path, required=True, help="CodeUpdateArena arena-ungrouped.jsonl")
     assemble.set_defaults(run=run_assemble)
     teach = commands.add_parser("teach", help="teacher answers passing NEW and failing OLD -> teacher_rows.jsonl")
     teach.add_argument("--skip-mistral", action="store_true", help="GLM-5.3 takes every sample")
+    teach.add_argument(
+        "--screen-version-sniff",
+        choices=SNIFF_KINDS,
+        help="never keep an answer with a version-sniff finding of this kind or a stronger one (kinds strongest first)",
+    )
+    teach.add_argument(
+        "--accept-explicit-default",
+        action="store_true",
+        help="also keep a default_change answer passing NEW whose calls pass the documented NEW default by keyword; "
+        "rows carry meta gate fail_old or explicit_arg",
+    )
     teach.set_defaults(run=_locked(run_teach))
     longplan = commands.add_parser("longplan", help="# Docs / # Effect / # Plan comments, re-verified")
     longplan.add_argument("--annotator", choices=sorted(ANNOTATORS), default="glm")

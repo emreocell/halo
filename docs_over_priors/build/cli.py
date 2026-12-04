@@ -11,6 +11,7 @@ from docs_over_priors.build.splits import POOL_CHOICES, POOL_NAMES, SPLITS, STDL
 from docs_over_priors.catalog import LEVELS
 from docs_over_priors.catalog.in_place import MODULE
 from docs_over_priors.catalog.item_options import DOC_STYLE_CHOICES, MAX_DISTRACTOR_CHANGES, ItemOptions
+from docs_over_priors.data_pipeline.function_paths import load_paths
 from docs_over_priors.data_pipeline.jsonl import write_jsonl as write_jsonl
 
 
@@ -66,6 +67,12 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         action="store_true",
         help="wrap the documented call in ordinary steps: a loop over requests and/or a small computation",
     )
+    parser.add_argument(
+        "--exclude-function-paths",
+        type=Path,
+        default=None,
+        help="JSON list of function paths (data_pipeline cua-paths): reject every in-place attempt whose plan calls one",
+    )
     args = parser.parse_args(argv)
     if args.n < 0 or args.workers < 1:
         parser.error("--n must be non-negative and --workers at least 1")
@@ -115,6 +122,7 @@ def main(argv: list[str] | None = None) -> int:
         args.presentation,
         args.pools,
         args.options,
+        load_paths(args.exclude_function_paths) if args.exclude_function_paths is not None else frozenset(),
     )
     write_jsonl(args.out, rows)
     controls = sum(row["control"] for row in rows)

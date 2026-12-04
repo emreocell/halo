@@ -109,7 +109,7 @@ def render_notice(updates: list[Update], style: str, rng: random.Random) -> str:
 def _section(update: Update, style: str, rng: random.Random, wording: Wording) -> str:
     entry = update.entry
     target = IN_PLACE_TARGETS[entry.function.name]
-    original = f"{target.owner}.{target.attribute}"
+    original = target.path
     current = f"{target.owner}.{entry.view.name}"
     docstring = textwrap.indent(STYLES[style](function_doc(entry, [], True, target.owner)), "    ")
     if not update.family:

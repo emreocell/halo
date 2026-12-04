@@ -97,11 +97,11 @@ class GateResult:
         return {**asdict(self), "names": list(self.names)}
 
 
-def diagnostic_tests(tests: str) -> str:
-    """`tests` rewritten so every top-level assert runs on its own; raises SyntaxError when they do not parse."""
+def top_level_statements(tests: str) -> list[tuple[int, bool, str]]:
+    """(index, is not an assert, source) of every top-level statement; raises SyntaxError when `tests` does not parse."""
     tree = ast.parse(tests)
     lines = tests.splitlines()
-    steps = [
+    return [
         (
             index,
             not isinstance(node, ast.Assert),
@@ -112,7 +112,11 @@ def diagnostic_tests(tests: str) -> str:
         )
         for index, node in enumerate(tree.body)
     ]
-    return DIAGNOSTIC.format(steps=steps, limit=MAX_FAILURE_CHARS, marker=MARKER)
+
+
+def diagnostic_tests(tests: str) -> str:
+    """`tests` rewritten so every top-level assert runs on its own; raises SyntaxError when they do not parse."""
+    return DIAGNOSTIC.format(steps=top_level_statements(tests), limit=MAX_FAILURE_CHARS, marker=MARKER)
 
 
 def parse_failures(verdict: dict) -> list[Failure]:

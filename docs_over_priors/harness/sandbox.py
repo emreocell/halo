@@ -218,7 +218,7 @@ def _parse(stdout: bytes, stderr: bytes, nonce: str, returncode: int, expected_c
             raise ValueError(f"unknown status {status!r}")
         if status != RAN:
             return status, str(payload["detail"]), ()
-        outcomes = tuple(_outcome(entry) for entry in payload["outcomes"])
+        outcomes = tuple(decode_outcome(entry) for entry in payload["outcomes"])
         if len(outcomes) != expected_calls:
             raise ValueError(f"{len(outcomes)} outcomes for {expected_calls} calls")
     except (ValueError, TypeError, KeyError, RecursionError) as error:
@@ -227,7 +227,8 @@ def _parse(stdout: bytes, stderr: bytes, nonce: str, returncode: int, expected_c
     return RAN, "", outcomes
 
 
-def _outcome(entry) -> CallOutcome:
+def decode_outcome(entry) -> CallOutcome:
+    """One `["ok", value]` or `["error", text]` entry of the runner's answer; raises ValueError when malformed."""
     if type(entry) is not list or len(entry) != 2:
         raise ValueError("malformed outcome")
     kind, body = entry

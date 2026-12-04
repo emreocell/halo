@@ -17,6 +17,14 @@ from docs_over_priors.realchange.mined import CPYTHON, CPYTHON_RUNTIMES, LADDER_
 from docs_over_priors.realchange.mined import NUMPY as NUMPY_LIBRARY
 from docs_over_priors.realchange.recheck import classify_change
 from docs_over_priors.realchange.strict_gate import ChangeNames, change_names, decide, diagnostic_tests
+from docs_over_priors.realchange.trivial_answers import (
+    BATTERY_UNAVAILABLE,
+    SEPARATOR,
+    TRIVIAL_ANSWER_PASSES,
+    battery_tests,
+    constant_expected,
+    parse_passers,
+)
 from docs_over_priors.realchange.verifykit import Run
 
 PANDAS_LIBRARY = "pandas"
@@ -105,29 +113,46 @@ def gate_names(record: dict) -> ChangeNames:
 
 @dataclass(frozen=True)
 class VerificationRuns:
-    """The container runs one record needs: verify-kit's OLD and NEW, the OLD diagnostic and the newest runtime."""
+    """The container runs one record needs: verify-kit's OLD and NEW, the OLD diagnostic and the newest runtime.
+
+    `battery` (opt-in) runs the degenerate-answer battery as the tests on NEW; `battery_requested` tells a record whose
+    tests did not parse (no battery run) from a gate without the battery.
+    """
 
     old: Run
     new: Run
     diagnostic: Run | None
     latest: Run
+    battery: Run | None = None
+    battery_requested: bool = False
 
     def all(self) -> list[Run]:
-        return [run for run in (self.old, self.new, self.diagnostic, self.latest) if run is not None]
+        return [run for run in (self.old, self.new, self.diagnostic, self.latest, self.battery) if run is not None]
 
 
-def verification_runs(record: dict) -> VerificationRuns:
-    """The runs of a record; a record whose tests do not parse gets no diagnostic run and fails the gate."""
+def verification_runs(record: dict, *, battery: bool = False) -> VerificationRuns:
+    """The runs of a record; a record whose tests do not parse gets no diagnostic (or battery) run and fails the gate.
+
+    With `battery`, the record also gets the degenerate-answer battery run on NEW (`trivial_answers`).
+    """
     reference, tests = record["reference_code"], record["tests_code"]
     try:
         diagnostic = Run(record["runtime_old"], reference, diagnostic_tests(tests))
     except (SyntaxError, ValueError):
         diagnostic = None
+    battery_run = None
+    if battery:
+        try:
+            battery_run = Run(record["runtime_new"], reference, battery_tests(tests, record["entry_point"]))
+        except (SyntaxError, ValueError):
+            battery_run = None
     return VerificationRuns(
         Run(record["runtime_old"], reference, tests),
         Run(record["runtime_new"], reference, tests),
         diagnostic,
         Run(LATEST[record["library"]], reference, tests),
+        battery_run,
+        battery,
     )
 
 
@@ -136,10 +161,23 @@ def record_digest(record: dict) -> str:
     return hashlib.sha256(json.dumps(record, sort_keys=True).encode("utf-8")).hexdigest()
 
 
+def _battery_evidence(record: dict, runs: VerificationRuns, verdicts: dict[str, dict]) -> dict:
+    """The battery's labels of passing candidates (None when it did not run), its verdict and the constant expected."""
+    verdict = verdicts.get(runs.battery.key) if runs.battery else None
+    try:
+        constant = constant_expected(record["tests_code"], record["entry_point"])
+    except SyntaxError:
+        constant = ""
+    trivial = parse_passers(verdict) if verdict is not None else None
+    return {"trivial": trivial, "constant_expected": constant, "verdict": verdict}
+
+
 def judge_record(record: dict, runs: VerificationRuns, verdicts: dict[str, dict]) -> dict:
     """The verification row of a record: the gate's decision, its rule and evidence, and every verdict.
 
-    The diagnostic runs only for a record verify-kit keeps; without its verdict the gate refuses.
+    The diagnostic runs only for a record verify-kit keeps; without its verdict the gate refuses. With the battery
+    requested, a record the STRICT gate keeps (`strict_gate`) is kept only when its battery ran and no candidate passed
+    every assert (`battery`).
     """
     old, new = verdicts[runs.old.key], verdicts[runs.new.key]
     diagnostic = verdicts.get(runs.diagnostic.key) if runs.diagnostic else None
@@ -148,20 +186,31 @@ def judge_record(record: dict, runs: VerificationRuns, verdicts: dict[str, dict]
         result = decide(old, new, diagnostic, record["reference_code"], names)
     except SyntaxError:
         result = None
+    gate = (
+        result.to_json()
+        if result
+        else {"kept": False, "rule": "reference_does_not_parse", "evidence": "", "names": []}
+    )
+    battery = {}
+    if runs.battery_requested:
+        evidence = _battery_evidence(record, runs, verdicts)
+        battery = {"battery": evidence, "strict_gate": gate}
+        if gate["kept"] and evidence["trivial"] != []:
+            rule = TRIVIAL_ANSWER_PASSES if evidence["trivial"] else BATTERY_UNAVAILABLE
+            gate = {**gate, "kept": False, "rule": rule, "evidence": SEPARATOR.join(evidence["trivial"] or [])[:300]}
     return {
         "id": record["id"],
         "candidate_id": record["candidate_id"],
         "record_sha256": record_digest(record),
         "verifykit_kept": bool(new["passed"] and not old["passed"] and not old["infra"]),
-        "gate": result.to_json()
-        if result
-        else {"kept": False, "rule": "reference_does_not_parse", "evidence": "", "names": []},
+        "gate": gate,
         "old": old,
         "new": new,
         "diagnostic_old": diagnostic,
         "latest": {"runtime": runs.latest.runtime, **verdicts[runs.latest.key]}
         if runs.latest.key in verdicts
         else None,
+        **battery,
     }
 
 

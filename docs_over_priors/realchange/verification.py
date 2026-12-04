@@ -18,12 +18,20 @@ from docs_over_priors.harness.screening import ALLOWED_IMPORTS
 from docs_over_priors.realchange.candidates import Candidate
 from docs_over_priors.realchange.drafts import Draft
 from docs_over_priors.realchange.pages import PREVIOUS
+from docs_over_priors.realchange.trivial_answers import (
+    BATTERY_UNAVAILABLE,
+    SEPARATOR,
+    TRIVIAL_ANSWER_PASSES,
+    battery_job,
+    judge_battery_run,
+)
 
 PILOT_INTERPRETERS = ("3.9", "3.10", "3.11", "3.12")
 INTERPRETERS = ("3.6", "3.7", "3.8", "3.9", "3.10", "3.11", "3.12")
 SCORING_RUNTIME = "3.12"
 REFERENCE = "reference"
 NAIVE = "naive"
+BATTERY = "battery"
 KEPT = "kept"
 SYNTAX_ERROR = "SyntaxError"
 # The ways a reference may fail on the old release and still show the change: a wrong value or a raised error.
@@ -43,11 +51,14 @@ def suite_of(draft: Draft) -> Suite:
     return Suite(tuple(Case(args, expected) for args, expected in draft.cases), entry_point=draft.entry_point)
 
 
-def build_jobs(drafts: list[Draft], candidates: dict[str, Candidate] | None = None) -> list[dict]:
+def build_jobs(
+    drafts: list[Draft], candidates: dict[str, Candidate] | None = None, *, battery: bool = False
+) -> list[dict]:
     """A reference job and a habit-solution job per draft, the sandbox's own call arguments and limits.
 
     With `candidates`, each job names the interpreters it runs under (`interpreters_for`); without, every one runs
-    under the pilot's four.
+    under the pilot's four. With `battery`, each draft also gets a degenerate-answer battery job under the scoring
+    runtime.
     """
     jobs = []
     for draft in drafts:
@@ -69,6 +80,8 @@ def build_jobs(drafts: list[Draft], candidates: dict[str, Candidate] | None = No
                     "memory_bytes": DEFAULT_LIMITS.memory_bytes,
                 }
             )
+        if battery:
+            jobs.append(battery_job(job_id(draft, BATTERY), suite_of(draft), [SCORING_RUNTIME]))
     return jobs
 
 
@@ -128,9 +141,18 @@ def decide(statuses: dict[str, dict[str, dict[str, str]]], version: str) -> str:
     return KEPT
 
 
-def judge_all(drafts: list[Draft], candidates: dict[str, Candidate], results: dict[str, dict]) -> list[Verdict]:
-    """One verdict per draft from the container results ({interpreter: {"python", "runs"}})."""
+def judge_all(
+    drafts: list[Draft], candidates: dict[str, Candidate], results: dict[str, dict], *, battery: bool = False
+) -> list[Verdict]:
+    """One verdict per draft from the container results ({interpreter: {"python", "runs"}}).
+
+    With `battery`, a kept draft is dropped when a battery candidate passes every case (`trivial_answer_passes`) or
+    its battery job did not run (`battery_unavailable`); the labels are recorded under the `battery` role. Raises
+    ValueError when `battery` is asked for and the results hold no battery job at all.
+    """
     runs = {version: {run["job"]: run for run in result["runs"]} for version, result in results.items()}
+    if battery and drafts and not any(job.endswith(f":{BATTERY}") for found in runs.values() for job in found):
+        raise ValueError("the runs hold no battery job: prepare the jobs with --degenerate-battery")
     verdicts = []
     for draft in drafts:
         suite = suite_of(draft)
@@ -141,6 +163,12 @@ def judge_all(drafts: list[Draft], candidates: dict[str, Candidate], results: di
                 score = judge_run(run, suite) if run else ScoreResult("not_run")
                 statuses[role][version] = {"status": score.status, "detail": score.detail}
         reason = decide(statuses, candidates[draft.candidate].version)
+        if battery:
+            passers = judge_battery_run(runs.get(SCORING_RUNTIME, {}).get(job_id(draft, BATTERY)), suite)
+            status = BATTERY_UNAVAILABLE if passers is None else TRIVIAL_ANSWER_PASSES if passers else PASSED
+            statuses[BATTERY] = {SCORING_RUNTIME: {"status": status, "detail": SEPARATOR.join(passers or [])}}
+            if reason == KEPT and status != PASSED:
+                reason = status
         verdicts.append(
             Verdict(draft.candidate, draft.attempt, reason, statuses, {v: r["python"] for v, r in results.items()})
         )

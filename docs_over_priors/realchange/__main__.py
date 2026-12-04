@@ -5,6 +5,7 @@
     python -m docs_over_priors.realchange draft --work DIR [--budget USD]
     python -m docs_over_priors.realchange prepare --work DIR --attempt N
     modal run docs_over_priors/realchange/modal_verify.py --jobs DIR/jobs-N.json --out DIR/runs-N.json
+      (or, key-free: python -m docs_over_priors.realchange.docker_verify --jobs DIR/jobs-N.json --out DIR/runs-N.json)
     python -m docs_over_priors.realchange judge --work DIR --attempt N
     python -m docs_over_priors.realchange repair --work DIR [--budget USD]
     python -m docs_over_priors.realchange variant --work DIR [--budget USD]    (then prepare/modal/judge --attempt 3)
@@ -162,7 +163,7 @@ def run_draft(args: argparse.Namespace) -> int:
 
 
 def run_prepare(args: argparse.Namespace) -> int:
-    jobs = build_jobs(_drafts(args.work, args.attempt), _candidates(args.work))
+    jobs = build_jobs(_drafts(args.work, args.attempt), _candidates(args.work), battery=args.degenerate_battery)
     (args.work / f"jobs-{args.attempt}.json").write_text(json.dumps(jobs), encoding="utf-8", newline="\n")
     sys.stdout.write(f"{len(jobs)} jobs written\n")
     return 0
@@ -171,7 +172,7 @@ def run_prepare(args: argparse.Namespace) -> int:
 def run_judge(args: argparse.Namespace) -> int:
     candidates = _candidates(args.work)
     results = json.loads((args.work / f"runs-{args.attempt}.json").read_text(encoding="utf-8"))
-    verdicts = judge_all(_drafts(args.work, args.attempt), candidates, results)
+    verdicts = judge_all(_drafts(args.work, args.attempt), candidates, results, battery=args.degenerate_battery)
     write_jsonl(args.work / f"verdicts-{args.attempt}.jsonl", (verdict.to_json() for verdict in verdicts))
     report = {
         **summarize(verdicts, candidates),
@@ -360,6 +361,12 @@ def build_parser() -> argparse.ArgumentParser:
         )
         command.add_argument("--work", type=Path, required=True)
         command.add_argument("--attempt", type=int, choices=ATTEMPTS, required=True)
+        command.add_argument(
+            "--degenerate-battery",
+            action="store_true",
+            help="add (prepare) and judge (judge) a degenerate-answer battery job per draft; a constant or argument "
+            "echo that passes every case drops the draft",
+        )
     assemble_command = commands.add_parser("assemble", help="verdicts -> overlap-free items")
     assemble_command.add_argument("--work", type=Path, required=True)
     assemble_command.add_argument("--arena", type=Path, required=True, help="cached CodeUpdateArena JSONL")
