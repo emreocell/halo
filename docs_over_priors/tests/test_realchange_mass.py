@@ -22,7 +22,7 @@ from docs_over_priors.realchange.mass_items import (
     task_messages,
     verification_runs,
 )
-from docs_over_priors.realchange.mass_rows import parse_answer, plan_code_matches, select_answers
+from docs_over_priors.realchange.mass_rows import parse_answer, plan_code_matches, relies_on_change, select_answers
 from docs_over_priors.realchange.mined import mined_change
 from docs_over_priors.realchange.strict_gate import (
     ASSERTION_WITH_CHANGED_CALL,
@@ -394,7 +394,9 @@ def test_teach_moves_mistral_samples_to_glm_after_a_402_and_keeps_verified_rows(
 
     monkeypatch.setattr(mass_cli, "query_teacher", fake_query)
     monkeypatch.setattr(
-        mass_cli, "load_runner", lambda kit: lambda runtime, code, tests: verdict("value = 1" not in code)
+        mass_cli,
+        "load_runner",
+        lambda kit: lambda runtime, code, tests: verdict(runtime == "py39" and "value = 1" not in code),
     )
     (tmp_path / "requests").mkdir()
     mass_cli.main(["teach", "--work", str(tmp_path), "--out", str(out), "--verify-kit", str(tmp_path)])
@@ -414,6 +416,85 @@ def test_teach_moves_mistral_samples_to_glm_after_a_402_and_keeps_verified_rows(
     summary = json.loads((tmp_path / "teacher_summary.json").read_text(encoding="utf-8"))
     assert summary["rows"] == 4 and summary["zai-org/GLM-5.3"]["answers"] == 6
     assert KEY not in "".join(path.read_text(encoding="utf-8") for path in tmp_path.rglob("*.jsonl"))
+
+
+@pytest.mark.parametrize(
+    ("new", "old", "relies"),
+    [
+        (verdict(True), verdict(False, "AttributeError", "no attribute"), True),
+        (verdict(True), verdict(True), False),
+        (verdict(True), verdict(False, "Timeout", "exceeded 20 s", infra=True), False),
+        (verdict(False, "AssertionError"), verdict(False, "AttributeError"), False),
+    ],
+)
+def test_an_answer_relies_on_the_change_only_when_it_passes_new_and_really_fails_old(new, old, relies):
+    assert relies_on_change(new, old) is relies
+
+
+def test_teach_keeps_answers_failing_old_and_retries_old_infrastructure_failures(tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    gate = {"rule": EXCEPTION_NAMES_CHANGE, "evidence": "names 'lcm'"}
+    write_jsonl(out / "items.jsonl", [record("i1", "c1", verification={"gate": gate})])
+    monkeypatch.setenv("BASETEN_API_KEY", KEY)
+    monkeypatch.setenv("MISTRAL_API_KEY", KEY)
+    # GLM: 1 passes NEW only, 3 fails NEW. Mistral: 0 passes both (hedged), 2 times out on OLD, then fails there.
+    bodies = {"zai-org/GLM-5.3": ("return 1", "return 3"), "mistral-large-4-0": ("return 0", "return 2")}
+
+    def fake_query(teacher, prompts, journal, *, samples, **options):
+        done = {(r["id"], r["sample"]) for r in read_jsonl(journal)} if journal.exists() else set()
+        rows = [
+            {"id": "i1", "sample": sample, "error": "", "cost": 0.01,
+             "text": f"```python\ndef period_of(cycles):\n    {bodies[teacher.model][sample]}\n```"}
+            for sample in range(samples) if ("i1", sample) not in done
+        ]  # fmt: skip
+        with journal.open("a", encoding="utf-8") as stream:
+            stream.writelines(json.dumps(row) + "\n" for row in rows)
+        return {"budget_stop": False}
+
+    sent, old_timeouts = [], {"return 2"}
+
+    def fake_run(runtime, code, tests):
+        body = code.strip().split("\n")[-1].strip()
+        sent.append((runtime, body))
+        if runtime == "py39":
+            return verdict(body != "return 3")
+        if body in old_timeouts:
+            return verdict(False, "Timeout", "exceeded 20 s", infra=True)
+        return verdict(body == "return 0", None if body == "return 0" else "AttributeError")
+
+    monkeypatch.setattr(mass_cli, "query_teacher", fake_query)
+    monkeypatch.setattr(mass_cli, "load_runner", lambda kit: fake_run)
+    (tmp_path / "requests").mkdir()
+    teach = ["teach", "--work", str(tmp_path), "--out", str(out), "--verify-kit", str(tmp_path)]
+
+    def kept_and_counts():
+        rows = read_jsonl(out / "teacher_rows.jsonl")
+        summary = json.loads((tmp_path / "teacher_summary.json").read_text(encoding="utf-8"))
+        counts = {
+            name: (s["passed"], s["passed_old_too"], s["old_infra"], s["kept_rows"])
+            for name, s in summary.items()
+            if isinstance(s, dict)
+        }
+        return [(r["meta"]["teacher"], r["meta"]["sample"]) for r in rows], counts
+
+    mass_cli.main(teach)
+    assert sorted(body for runtime, body in sent if runtime == "py38") == ["return 0", "return 1", "return 2"]
+    assert kept_and_counts() == (
+        [("zai-org/GLM-5.3", 0)],
+        {"zai-org/GLM-5.3": (1, 0, 0, 1), "mistral-large-4-0": (2, 1, 1, 0)},
+    )
+    sent.clear()
+    old_timeouts.clear()
+    mass_cli.main(teach)
+    assert sent == [("py38", "return 2")]
+    assert kept_and_counts() == (
+        [("zai-org/GLM-5.3", 0), ("mistral-large-4-0", 1)],
+        {"zai-org/GLM-5.3": (1, 0, 0, 1), "mistral-large-4-0": (2, 1, 0, 1)},
+    )
+    mass_cli.main(["report", "--work", str(tmp_path), "--out", str(out)])
+    text = (out / "report.md").read_text(encoding="utf-8")
+    assert "| also passed OLD | OLD infra | items passed NEW |" in text
+    assert "| mistral-large-4-0 | 2 | 2 | 2 | 1 | 0 | 1 | 1 |" in text
 
 
 def test_longplan_keeps_reverified_rows_and_reuses_comments_by_row_content(tmp_path, monkeypatch):

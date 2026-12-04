@@ -1,6 +1,7 @@
-"""Teacher rows of the mass pool: answers verified on the NEW runtime, at most two per item, then a long-plan comment.
+"""Teacher rows of the mass pool: answers that rely on the change, at most two per item, then a long-plan comment.
 
-An answer counts when it is one python fence and its code passes the item's tests in the item's NEW container. Up to
+An answer counts when it is one python fence and its code passes the item's tests in the item's NEW container and fails
+them in its OLD one: an answer that also passes OLD does not rely on the documented change. Up to
 `MAX_ROWS_PER_ITEM` distinct answers are kept per item, one per teacher first. The long-plan pass then prefixes each
 kept answer's code with `# Docs / # Effect / # Plan` lines; the annotated code must be the comment lines followed by
 the verified code byte for byte, and it runs in the NEW container again before it is kept.
@@ -37,6 +38,16 @@ def parse_answer(teacher: str, item: str, sample: int, text: str) -> Answer:
 def answer_run(answer: Answer, item: dict) -> Run | None:
     """The NEW-runtime run that verifies an answer, or None for an answer without code."""
     return None if answer.code is None else Run(item["runtime_new"], answer.code, item["tests_code"])
+
+
+def answer_old_run(answer: Answer, item: dict) -> Run | None:
+    """The OLD-runtime run that shows whether an answer relies on the change, or None for an answer without code."""
+    return None if answer.code is None else Run(item["runtime_old"], answer.code, item["tests_code"])
+
+
+def relies_on_change(new: dict, old: dict) -> bool:
+    """verify-kit's `kept` for an answer: it passes NEW and fails OLD, an OLD infrastructure failure not counting."""
+    return new["passed"] and not old["passed"] and not old["infra"]
 
 
 def select_answers(answers: list[Answer], passed: dict[tuple[str, int, str], bool]) -> list[Answer]:
