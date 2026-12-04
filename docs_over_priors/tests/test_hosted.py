@@ -204,3 +204,55 @@ def test_request_pacing_spaces_attempts(tmp_path, own_item, monkeypatch):
         pause=pause,
     )
     assert sent == [0, 4, 8]
+
+
+def test_preflight_estimate_over_budget_needs_explicit_opt_in(tmp_path, own_item, capsys):
+    items = tmp_path / "items.jsonl"
+    write_jsonl(
+        items,
+        [
+            {
+                "id": "control",
+                "family": "rename",
+                "function": "example",
+                "control": True,
+                "prompt": own_item.messages,
+                "meta": {"difficulty": 3, "family_seen": True, "primary_family_seen": True},
+                "tests": {"imports": ["numpy"]},
+            }
+        ],
+    )
+    base = ["estimate", "--endpoint", "https://example.invalid/v1", "--model", "m", "--own-items", str(items)]
+    base += ["--prices", "1", "1", "1", "--budget", "0.0001"]
+    with pytest.raises(SystemExit):
+        hosted.main(base)
+    # The journal still enforces the budget per HTTP attempt, so the opt-in only skips the worst-case preflight.
+    assert hosted.main([*base, "--allow-over-estimate"]) == 0
+    assert '"requests": 1' in capsys.readouterr().out
+
+
+def test_extra_body_is_sent_and_cannot_replace_core_fields(tmp_path, own_item):
+    args = Namespace(
+        endpoint="https://example.invalid/v1",
+        model="hosted",
+        temperature=0.7,
+        workers=1,
+        no_store=False,
+        extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+    )
+    seen = []
+
+    def request(http, *, timeout):
+        seen.append(json.loads(http.data))
+        reply = {"choices": [{"message": {"content": "x"}}], "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+        return BytesIO(json.dumps(reply).encode())
+
+    journal = Journal(tmp_path / "journal.jsonl", "config", 1)
+    generate([own_item], args, Prices(1, 1, 1), "fake-key", journal, request=request)
+    assert seen[0]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert seen[0]["model"] == "hosted" and seen[0]["messages"] == own_item.messages
+    with pytest.raises(SystemExit):
+        hosted.main(
+            ["estimate", "--model", "m", "--endpoint", "e", "--own-items", "x", "--prices", "1", "1", "1"]
+            + ["--budget", "1", "--extra-body", '{"model": "other"}']
+        )

@@ -27,6 +27,7 @@ DEFAULT_WORKERS = 8
 MAX_WORKERS = 32
 MAX_ATTEMPTS = 4
 BASETEN_ENDPOINT = "https://inference.baseten.co/v1"
+CORE_FIELDS = frozenset({"model", "messages", "temperature", "max_tokens", "max_completion_tokens", "store"})
 
 
 @dataclass(frozen=True)
@@ -189,6 +190,7 @@ def generate(
         }
         if args.no_store:
             payload["store"] = False
+        payload.update(getattr(args, "extra_body", None) or {})
         http = Request(
             args.endpoint.rstrip("/") + "/chat/completions",
             json.dumps(payload).encode("utf-8"),
@@ -285,7 +287,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--prices", nargs=3, type=float, metavar=("INPUT", "CACHED", "OUTPUT"), required=True)
     parser.add_argument("--budget", type=float, required=True)
     parser.add_argument("--no-store", action="store_true", help="send store=false when supported by the endpoint")
+    parser.add_argument(
+        "--allow-over-estimate",
+        action="store_true",
+        help="skip the worst-case preflight check; the journal still refuses any attempt that would exceed --budget",
+    )
+    parser.add_argument(
+        "--extra-body",
+        type=json.loads,
+        help="JSON object merged into every request body, e.g. chat_template_kwargs to turn thinking off",
+    )
     args = parser.parse_args(argv)
+    if args.extra_body is not None and (not isinstance(args.extra_body, dict) or CORE_FIELDS & args.extra_body.keys()):
+        parser.error(f"--extra-body must be a JSON object that leaves {sorted(CORE_FIELDS)} alone")
     if args.requests_per_minute is not None and args.requests_per_minute <= 0:
         parser.error("--requests-per-minute must be positive")
     if args.provider == "baseten":
@@ -318,7 +332,7 @@ def main(argv: list[str] | None = None) -> int:
         json.dumps({"model": args.model, "requests": len(prompts), "cap_estimate_usd": round(estimate, 8)}) + "\n"
     )
     sys.stdout.flush()
-    if not prompts or estimate > args.budget:
+    if not prompts or (estimate > args.budget and not args.allow_over_estimate):
         parser.error("empty workload or preflight estimate exceeds --budget")
     if args.action == "estimate":
         return 0
@@ -335,6 +349,8 @@ def main(argv: list[str] | None = None) -> int:
     ]
     if args.provider != "openai":
         configuration.append(args.provider)
+    if args.extra_body:
+        configuration.append(args.extra_body)
     fingerprint = hashlib.sha256(json.dumps(configuration).encode("utf-8")).hexdigest()
     journal = Journal(args.out.with_suffix(".journal.jsonl"), fingerprint, args.budget)
     try:
