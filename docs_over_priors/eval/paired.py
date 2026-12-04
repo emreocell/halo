@@ -4,6 +4,8 @@
 
 The difference is b minus a. With one sample per item, binary metrics use exact McNemar and other scores use an
 exact sign test. With several samples, a sign test and sign-flip permutation test use the per-item means.
+`--clusters` adds, for CodeUpdateArena, sign-flip p-values over API and update clusters (items sharing one API or one
+update are not independent); `--half dev|test` keeps only that half of CodeUpdateArena.
 """
 
 import argparse
@@ -13,17 +15,20 @@ import random
 import statistics
 import sys
 from collections import Counter, defaultdict
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from docs_over_priors.catalog.in_place import MODULE
 from docs_over_priors.data_pipeline.jsonl import read_jsonl
 from docs_over_priors.eval import faithqa, general_slice, gsm8k, humaneval, libevol, mbpp_test
-from docs_over_priors.eval.code_update_arena import WILSON_Z
+from docs_over_priors.eval.code_update_arena import CLUSTER_LEVELS, WILSON_Z, is_dev, resolve_cluster
 from docs_over_priors.natural import evaluation as natural_evaluation
 
 DEFAULT_RESAMPLES = 100_000
 CUA_BENCHMARK = "code_update_arena"
 CUA_CONDITIONS = ("documented", "undocumented")
+CUA_METRIC_PREFIX = "cua_"
+HALVES = ("dev", "test")
 PASS_BENCHMARKS = (
     general_slice.NAME,
     humaneval.NAME,
@@ -37,6 +42,8 @@ MAGNITUDE_DIGITS = 9
 
 # metric name -> item key -> one value per sample
 Metrics = dict[str, dict[tuple, list[float]]]
+# cluster level -> item key -> cluster name
+Clusterings = Mapping[str, Callable[[tuple], str]]
 
 
 def _add(metrics: Metrics, name: str, key: tuple, values: list[float]) -> None:
@@ -127,6 +134,14 @@ def permutation_p(differences: list[float], resamples: int, seed: int) -> float:
     return (hits + 1) / (resamples + 1)
 
 
+def cluster_permutation_p(differences: list[float], clusters: list[str], resamples: int, seed: int) -> float:
+    """Sign-flip permutation p of the mean difference, flipping each cluster's items together."""
+    totals: dict[str, float] = defaultdict(float)
+    for difference, cluster in zip(differences, clusters, strict=True):
+        totals[cluster] += difference
+    return permutation_p(list(totals.values()), resamples, seed)
+
+
 def compare_metric(
     first: dict[tuple, list[float]],
     second: dict[tuple, list[float]],
@@ -134,8 +149,12 @@ def compare_metric(
     seed: int,
     *,
     binary: bool = True,
+    clusterings: Clusterings | None = None,
 ) -> dict:
-    """Paired difference (second minus first) over the items both runs scored, with the test for its sample count."""
+    """Paired difference (second minus first) over the items both runs scored, with the test for its sample count.
+
+    Each of `clusterings` adds `cluster_p[level]`: the cluster count and the clustered sign-flip p.
+    """
     keys = sorted(first.keys() & second.keys(), key=repr)
     means_a = [statistics.fmean(first[key]) for key in keys]
     means_b = [statistics.fmean(second[key]) for key in keys]
@@ -168,11 +187,45 @@ def compare_metric(
             "sign_p": exact_binomial_p(wins, losses),
             "permutation_resamples": resamples,
         }
+    if clusterings and keys:
+        result["cluster_p"] = {}
+        for level, cluster_of in clusterings.items():
+            clusters = [cluster_of(key) for key in keys]
+            result["cluster_p"][level] = {
+                "clusters": len(set(clusters)),
+                "p": cluster_permutation_p(differences, clusters, resamples, seed),
+            }
     return result
 
 
-def compare_runs(first: list[dict], second: list[dict], resamples: int = DEFAULT_RESAMPLES, seed: int = 0) -> dict:
+def _cua_clusterings() -> Clusterings:
+    return {level: lambda key, level=level: resolve_cluster(key[0], level) for level in CLUSTER_LEVELS}
+
+
+def _keep_half(metrics: Metrics, half: str) -> Metrics:
+    """Only the CodeUpdateArena metrics, restricted to the DEV or TEST half of their items."""
+    if half not in HALVES:
+        raise ValueError(f"half must be one of {HALVES}, not {half!r}")
+    return {
+        name: {key: values for key, values in items.items() if is_dev(key[0]) == (half == "dev")}
+        for name, items in metrics.items()
+        if name.startswith(CUA_METRIC_PREFIX)
+    }
+
+
+def compare_runs(
+    first: list[dict],
+    second: list[dict],
+    resamples: int = DEFAULT_RESAMPLES,
+    seed: int = 0,
+    *,
+    clusters: bool = False,
+    half: str | None = None,
+) -> dict:
+    """Every metric both runs hold; `clusters` adds API- and update-clustered p-values to the CodeUpdateArena ones."""
     metrics_a, metrics_b = collect_metrics(first), collect_metrics(second)
+    if half is not None:
+        metrics_a, metrics_b = _keep_half(metrics_a, half), _keep_half(metrics_b, half)
     return {
         name: compare_metric(
             metrics_a[name],
@@ -182,6 +235,7 @@ def compare_runs(first: list[dict], second: list[dict], resamples: int = DEFAULT
             binary=not (
                 name.startswith("libevol_doc_gain_") or (name.startswith("libevol_") and name.endswith("_es"))
             ),
+            clusterings=_cua_clusterings() if clusters and name.startswith(CUA_METRIC_PREFIX) else None,
         )
         for name in sorted(metrics_a.keys() & metrics_b.keys())
     }
@@ -192,13 +246,17 @@ def _format_row(name: str, entry: dict) -> str:
         return f"{name:<32}{0:>5}  no item scored by both runs"
     interval = "n/a" if entry["ci95"] is None else f"[{entry['ci95'][0]:+.3f}, {entry['ci95'][1]:+.3f}]"
     samples = f"{entry['samples']['a']}/{entry['samples']['b']}"
-    return (
+    row = (
         f"{name:<32}{entry['n']:>5}{samples:>7}{entry['mean_a']:>8.3f}{entry['mean_b']:>8.3f}"
         f"{entry['difference']:>+8.3f}  {interval:<17}{entry['test']:<22}{entry['p']:>7.4f}"
     )
+    for level, cluster in entry.get("cluster_p", {}).items():
+        row += f"  {level} {cluster['p']:.4f} ({cluster['clusters']})"
+    return row
 
 
 def format_report(report: dict) -> str:
+    """The table; a row with clustered p-values ends with `<level> <p> (<clusters>)` per level."""
     lines = [f"{'metric':<32}{'n':>5}{'k a/b':>7}{'a':>8}{'b':>8}{'b - a':>8}  {'95% CI':<17}{'test':<22}{'p':>7}"]
     lines += [_format_row(name, entry) for name, entry in report.items()]
     unpaired = {name: entry["unpaired"] for name, entry in report.items() if any(entry["unpaired"].values())}
@@ -214,11 +272,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--resamples", type=int, default=DEFAULT_RESAMPLES, help="permutation draws when samples > 1")
     parser.add_argument("--seed", type=int, default=0, help="seed of the permutation draws")
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
+    parser.add_argument(
+        "--clusters", action="store_true", help="add API- and update-clustered p-values to CodeUpdateArena metrics"
+    )
+    parser.add_argument("--half", choices=HALVES, help="only CodeUpdateArena, on this half of its items")
     args = parser.parse_args(argv)
     if args.resamples < 1:
         parser.error("--resamples must be positive")
     try:
-        report = compare_runs(read_jsonl(args.a), read_jsonl(args.b), args.resamples, args.seed)
+        report = compare_runs(
+            read_jsonl(args.a), read_jsonl(args.b), args.resamples, args.seed, clusters=args.clusters, half=args.half
+        )
     except (OSError, ValueError, KeyError) as error:
         parser.error(str(error))
     if not report:

@@ -3,7 +3,7 @@ import math
 
 import pytest
 
-from docs_over_priors.eval import paired
+from docs_over_priors.eval import code_update_arena, paired
 
 
 def synthetic(item: str, passed: bool, *, control: bool = False, presentation: str = "module", seed: int = 0) -> dict:
@@ -175,3 +175,71 @@ def test_the_cli_prints_the_table_or_json_and_refuses_files_with_nothing_in_comm
     other.write_text(json.dumps(synthetic("x", True)) + "\n", encoding="utf-8")
     with pytest.raises(SystemExit):
         paired.main(["--a", str(first), "--b", str(other)])
+
+
+def arena_id(api: str, update: int, item: int) -> str:
+    return f"[{api}]:[add-argument]:[update-{update}]:[prog_syn-{item}]"
+
+
+def test_an_arena_id_resolves_to_its_api_and_its_update_and_anything_else_is_refused():
+    item = "[numpy.argsort]:[modify-output-semantics]:[update-2]:[prog_syn-7]"
+    assert code_update_arena.resolve_cluster(item, "api") == "numpy.argsort"
+    assert code_update_arena.resolve_cluster(item, "update") == "[numpy.argsort]:[modify-output-semantics]:[update-2]"
+    with pytest.raises(ValueError):
+        code_update_arena.resolve_cluster("cua-3", "api")
+    with pytest.raises(ValueError):
+        code_update_arena.resolve_cluster(item, "package")
+
+
+def test_one_cluster_per_item_is_the_item_level_test_and_one_cluster_for_all_proves_nothing():
+    differences = [1.0, 1.0, -1.0, 1.0, 0.0, 1.0, 1.0, 0.5]
+    singletons = [f"c{index}" for index in range(len(differences))]
+    assert paired.cluster_permutation_p(differences, singletons, 5000, 3) == paired.permutation_p(differences, 5000, 3)
+    assert paired.cluster_permutation_p(differences, ["one"] * len(differences), 5000, 3) == 1.0
+
+
+def test_a_gain_carried_by_a_few_apis_is_significant_by_item_and_not_by_api():
+    # 4 APIs x 10 items, every item better in b: 2 of the 16 API sign patterns reach the observed total.
+    first = [cua(arena_id(f"m.f{api}", 0, item), False) for api in range(4) for item in range(10)]
+    second = [cua(arena_id(f"m.f{api}", 0, item), True) for api in range(4) for item in range(10)]
+    entry = paired.compare_runs(first, second, 20_000, clusters=True)["cua_documented_upass"]
+    assert entry["p"] < 1e-6
+    assert entry["cluster_p"]["api"]["clusters"] == 4
+    assert entry["cluster_p"]["api"]["p"] == pytest.approx(2 / 16, abs=0.01)
+    assert entry["cluster_p"]["update"] == entry["cluster_p"]["api"]
+
+
+def test_updates_split_an_api_and_clusters_reach_only_the_arena_metrics():
+    first = [cua(arena_id("m.f", item % 5, item), False) for item in range(10)] + [synthetic("x", False)]
+    second = [cua(arena_id("m.f", item % 5, item), item != 0) for item in range(10)] + [synthetic("x", True)]
+    report = paired.compare_runs(first, second, 2000, clusters=True)
+    clusters = report["cua_documented_upass"]["cluster_p"]
+    assert (clusters["api"]["clusters"], clusters["update"]["clusters"]) == (1, 5)
+    assert clusters["api"]["p"] == 1.0 and clusters["update"]["p"] < clusters["api"]["p"]
+    assert "cluster_p" not in report["mutated"]
+    assert all("cluster_p" not in entry for entry in paired.compare_runs(first, second, 2000).values())
+
+
+def test_a_half_keeps_only_its_arena_items():
+    ids = [arena_id("m.f", 0, item) for item in range(40)]
+    dev = {item for item in ids if code_update_arena.is_dev(item)}
+    assert 0 < len(dev) < len(ids)
+    rows = [cua(item, True) for item in ids] + [synthetic("x", True)]
+    for half, expected in (("dev", len(dev)), ("test", len(ids) - len(dev))):
+        report = paired.compare_runs(rows, rows, 100, half=half)
+        assert set(report) == {"cua_documented_new_env_pass", "cua_documented_upass"}
+        assert report["cua_documented_upass"]["n"] == expected
+    with pytest.raises(ValueError):
+        paired.compare_runs(rows, rows, 100, half="train")
+
+
+def test_the_cli_adds_clustered_columns_only_when_asked(tmp_path, capsys):
+    ids = [arena_id(f"m.f{item % 3}", item % 2, item) for item in range(12)]
+    first, second = tmp_path / "a.jsonl", tmp_path / "b.jsonl"
+    first.write_text("".join(json.dumps(cua(item, False)) + "\n" for item in ids), encoding="utf-8")
+    second.write_text("".join(json.dumps(cua(item, True)) + "\n" for item in ids), encoding="utf-8")
+    assert paired.main(["--a", str(first), "--b", str(second)]) == 0
+    assert "api " not in capsys.readouterr().out
+    assert paired.main(["--a", str(first), "--b", str(second), "--clusters", "--resamples", "500"]) == 0
+    line = next(row for row in capsys.readouterr().out.splitlines() if row.startswith("cua_documented_upass"))
+    assert " api " in line and "(3)" in line and " update " in line and "(6)" in line

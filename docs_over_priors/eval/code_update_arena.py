@@ -101,6 +101,9 @@ BANNED_ATTRIBUTES = frozenset(
     }
 )
 MISSING_MODULE = re.compile(r"No module named '([\w.]+)'")
+# prog_syn_id: [api path]:[update type]:[update-N]:[prog_syn-M]; an update is the first three parts.
+ITEM_ID = re.compile(r"^(?P<update>\[(?P<api>[^\]]+)\]:\[[^\]]+\]:\[update-\d+\]):\[prog_syn-\d+\]$")
+CLUSTER_LEVELS = ("api", "update")
 
 INFRA_STATUSES = frozenset({"timeout", "output_overflow", "crashed"})
 STALE_UNRUN = "stale_unrun"
@@ -221,6 +224,19 @@ def select_rows(rows: list[dict], count: int) -> list[dict]:
         return ordered
     chosen = sorted(random.Random(SAMPLE_SEED).sample(range(len(ordered)), count))
     return [ordered[index] for index in chosen]
+
+
+def is_dev(item_id: str) -> bool:
+    """The DEV half: the last hex digit of sha256(id) is even."""
+    return int(hashlib.sha256(item_id.encode("utf-8")).hexdigest()[-1], 16) % 2 == 0
+
+
+def resolve_cluster(item_id: str, level: str) -> str:
+    """The API path (`api`) or the update (`update`: API path, update type and index) an item id names."""
+    match = ITEM_ID.match(item_id)
+    if match is None or level not in CLUSTER_LEVELS:
+        raise ValueError(f"cannot cluster item {item_id!r} by {level!r}: expected a prog_syn_id and {CLUSTER_LEVELS}")
+    return match[level]
 
 
 def build_messages(row: dict, documented: bool, answer_instruction: str = NO_INSTRUCTION) -> list[dict[str, str]]:
