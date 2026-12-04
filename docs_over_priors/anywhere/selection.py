@@ -8,7 +8,6 @@ qualifiers the highest DEV count wins; ties go to HumanEval, then to the own-eva
 but never selected. The TEST half is computed for the winner alone and never ranks anything.
 """
 
-import hashlib
 import json
 import statistics
 from collections.abc import Callable
@@ -18,6 +17,7 @@ from pathlib import Path
 from docs_over_priors.anywhere.candidates import CANDIDATE, REFERENCE, Candidate, Completions, Manifest
 from docs_over_priors.data_pipeline.jsonl import read_jsonl
 from docs_over_priors.eval import humaneval, mbpp_test
+from docs_over_priors.eval.code_update_arena import is_dev
 from docs_over_priors.eval.general_slice import NAME as GENERAL
 from docs_over_priors.eval.paired import DEFAULT_RESAMPLES, Metrics, collect_metrics, compare_metric
 
@@ -25,11 +25,6 @@ GATE_METRICS = (humaneval.NAME, GENERAL, mbpp_test.NAME)
 UPASS = "cua_documented_upass"
 IN_PLACE = "mutated_in_place"
 ALPHA = 0.05
-
-
-def is_dev(item_id: str) -> bool:
-    """The DEV half: the last hex digit of sha256(id) is even."""
-    return int(hashlib.sha256(item_id.encode("utf-8")).hexdigest()[-1], 16) % 2 == 0
 
 
 def load_metrics(files: Completions) -> Metrics:

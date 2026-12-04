@@ -180,3 +180,91 @@ def test_dry_run_counts_padding_and_renders_three_pairs(options):
         > report["prompt_tokens_by_condition"][libevol.WITHOUT_DOCS]
     )
     assert len(examples) == 6 and len({row["id"] for row in examples}) == 3
+
+
+def test_the_slices_split_the_selection_one_in_five_and_their_rows_keep_the_text(options, monkeypatch):
+    ids = [f"libevol-x-1.0.0-{index}" for index in range(2000)]
+    dev = [item for item in ids if libevol.in_slice(item, "dev")]
+    assert 300 < len(dev) < 500 and not [item for item in dev if libevol.in_slice(item, "final")]
+    with pytest.raises(ValueError, match="slice"):
+        libevol.in_slice(ids[0], "test")
+    monkeypatch.setattr(libevol, "load_parser", ParserFixture)
+    everything = libevol.Options(options.cache_dir, per_category=0)
+    items, _ = libevol.select_items(everything)
+    seen = {}
+    for name in libevol.SLICES:
+        rows = []
+        sliced = libevol.Options(options.cache_dir, per_category=0, slice=name)
+        expected = [item.id for item in items if libevol.in_slice(item.id, name)]
+        if not expected:
+            with pytest.raises(ValueError, match="empty"):
+                libevol.run(sliced, lambda prompts, seed, limit: [".op(x)"] * len(prompts), 1)
+            continue
+        result = libevol.run(sliced, lambda prompts, seed, limit: [".op(x)"] * len(prompts), 1, record=rows.append)
+        assert result["slice"] == {"name": name, "items": len(expected)}
+        assert sorted({row["id"] for row in rows}) == sorted(expected)
+        assert all(row["slice"] == name and row["text"] == ".op(x)" for row in rows)
+        seen[name] = set(expected)
+    assert set().union(*seen.values()) <= {item.id for item in items}
+    plain = []
+    assert "slice" not in libevol.run(
+        everything, lambda prompts, seed, limit: [".op(x)"] * len(prompts), 1, record=plain.append
+    )
+    assert all("text" not in row and "slice" not in row for row in plain)
+
+
+@pytest.mark.parametrize(
+    ("prefix", "answer", "expected"),
+    [
+        ("model = ", "```\n    torch.jit.script(m)\n```", "torch.jit.script(m)\n"),  # bare fence, indentation
+        (
+            "model = ",
+            "```python\nmodel = torch.jit.script(m)\nelse:\n",
+            "torch.jit.script(m)\nelse:\n",
+        ),  # restated, open
+        ("x = torch", "```torch.istft(a)```", "torch.istft(a)"),  # same-line fence; prefix ends mid-name
+        ("x = torch", "x = torch.cat(a)", ".cat(a)"),
+        ("y = ", "```python\n# Docs: op changed.\n\nop(x)\n```", "op(x)\n"),
+        ("return ", "returned(x)", "returned(x)"),  # a longer name is no restatement
+        ("    pass\n", "    op(x)", "    op(x)"),  # a new line keeps its indentation
+    ],
+)
+def test_answer_v1_reads_any_fence_and_drops_comments_and_a_restated_prefix(prefix, answer, expected):
+    assert libevol.extract_answer(prefix, answer) == expected
+
+
+def test_the_balanced_cut_ends_at_the_first_complete_line():
+    assert libevol.balanced_cut("op(\n    x,\n    y)\nnext()") == "op(\n    x,\n    y)"
+    assert libevol.balanced_cut('op(\'(\', """\n)""")\nnext()') == 'op(\'(\', """\n)""")'
+    assert libevol.balanced_cut("op(x)  # (open\nnext()") == "op(x)  # (open"
+    assert libevol.balanced_cut("a + \\n  b\nc") == "a + \\n  b"
+    assert libevol.balanced_cut("\nop(x)\nnext()") == "\nop(x)"
+    assert libevol.balanced_cut("op(x") == "op(x"
+
+
+def test_answer_v1_scores_what_upstream_misses_and_only_when_asked():
+    parser = ParserFixture()
+    answer = "```\nmodel = torch.jit.script(m)\nelse:\n    other()\n```"
+    upstream = libevol.score_completion(parser, "if a:\n    model = ", answer, "torch.jit.script(m)")
+    fixed = libevol.score_completion(parser, "if a:\n    model = ", answer, "torch.jit.script(m)", "answer-v1")
+    assert not upstream["em"] and fixed == {"em": True, "es": 100, "api_em": True}
+    # A call named only in a leading comment is not code.
+    comment = libevol.score_completion(parser, "y = ", "```\n# uses op(x)\nother(x)\n```", "op(x)", "answer-v1")
+    assert not comment["api_em"]
+    with pytest.raises(ValueError, match="extraction"):
+        libevol.score_completion(parser, "", "x", "x", "loose")
+
+
+def test_the_extraction_is_recorded_only_when_not_upstream(options, monkeypatch):
+    monkeypatch.setattr(libevol, "load_parser", ParserFixture)
+    rows = []
+    fixed = libevol.Options(options.cache_dir, per_category=1, extraction="answer-v1")
+    result = libevol.run(
+        fixed, lambda prompts, seed, limit: ["```\n.op(x)\n```"] * len(prompts), 1, record=rows.append
+    )
+    assert result["extraction"] == "answer-v1" and all(row["extraction"] == "answer-v1" for row in rows)
+    assert result["overall"][libevol.WITH_DOCS]["em"] == 100
+    args = run_eval.parse_args(
+        ["--model", "m", "--external-only", "--external", "libevol", "--libevol-extraction", "answer-v1"]
+    )
+    assert libevol.options_from_args(args).extraction == "answer-v1"

@@ -316,6 +316,10 @@ def main(
     libevol_max_new_tokens: int = libevol.DEFAULT_MAX_NEW_TOKENS,
     answer_instruction: str = NO_INSTRUCTION,
     bounded: bool = False,
+    cua_prompt_style: str = "",
+    cua_half: str = "",
+    libevol_slice: str = "",
+    libevol_extraction: str = "",
 ) -> None:
     """`out` is a local path (outside the repository) that receives the full result JSON of an eval stage.
 
@@ -364,6 +368,10 @@ def main(
         arguments += external_flags
         if answer_instruction != NO_INSTRUCTION:
             arguments += ["--answer-instruction", answer_instruction]
+        if cua_prompt_style:
+            arguments += ["--cua-prompt-style", cua_prompt_style]
+        if cua_half:
+            arguments += ["--cua-half", cua_half]
         if faithqa_n != faithqa.DEFAULT_ROWS:
             arguments += ["--faithqa-n", str(faithqa_n)]
         if libevol.NAME in external_flags[1::2]:
@@ -377,6 +385,10 @@ def main(
                 "--libevol-cache-dir",
                 f"{VOLUME_MOUNT}/external/{libevol.NAME}/{libevol.REVISION}",
             ]
+            if libevol_slice:
+                arguments += ["--libevol-slice", libevol_slice]
+            if libevol_extraction:
+                arguments += ["--libevol-extraction", libevol_extraction]
         if external_only:
             if not external:
                 raise ValueError("--external-only needs --external")
