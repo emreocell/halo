@@ -25,8 +25,6 @@ from collections.abc import Callable
 from pathlib import Path
 
 from docs_over_priors.data_pipeline.jsonl import read_jsonl, write_jsonl
-from docs_over_priors.natural.changes import CHANGES
-from docs_over_priors.natural.cua_overlap import function_paths as natural_function_paths
 from docs_over_priors.realchange.assemble import assemble, pick_verified, write_outputs
 from docs_over_priors.realchange.candidates import Candidate
 from docs_over_priors.realchange.drafts import (
@@ -46,7 +44,7 @@ from docs_over_priors.realchange.helper import (
     reopen_truncated,
 )
 from docs_over_priors.realchange.mine import extract_candidates
-from docs_over_priors.realchange.overlap import arena_updates, load_natural_records, natural_paths
+from docs_over_priors.realchange.overlap import arena_updates, load_natural_records, natural_paths, natural_records
 from docs_over_priors.realchange.pages import (
     SCOPE_PILOT,
     SCOPE_STDLIB,
@@ -271,23 +269,10 @@ def run_reasons(args: argparse.Namespace) -> int:
     return 0
 
 
-def _natural_records() -> list[dict]:
-    """The natural slice's changes as they are on this branch, in the form `recheck` reads."""
-    return [
-        {
-            "key": key,
-            "module": change.module,
-            "paths": list(natural_function_paths(change)),
-            "text": "\n".join([change.quote, *change.signatures]),
-        }
-        for key, change in CHANGES.items()
-    ]
-
-
 def run_assemble(args: argparse.Namespace) -> int:
     attempts = [attempt for attempt in ATTEMPTS if (args.work / f"verdicts-{attempt}.jsonl").exists()]
     arena = arena_updates(read_jsonl(args.arena))
-    natural = _natural_records() if args.natural is None else natural_paths(load_natural_records(args.natural))
+    natural = natural_records() if args.natural is None else natural_paths(load_natural_records(args.natural))
     reasons = (
         {row["candidate"]: Reason(**row) for row in read_jsonl(args.work / "reasons.jsonl")}
         if (args.work / "reasons.jsonl").exists()

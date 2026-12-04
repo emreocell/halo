@@ -11,6 +11,8 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
+from docs_over_priors.natural.changes import CHANGES
+from docs_over_priors.natural.cua_overlap import function_paths as natural_function_paths
 from docs_over_priors.realchange.candidates import Candidate
 
 SIGNATURE_PATH = re.compile(r"^([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*(?:\(|$)")
@@ -51,9 +53,14 @@ def natural_paths(changes: list[dict]) -> dict[str, str]:
 
 
 def find_hits(candidate: Candidate, arena: dict[str, list[str]], natural: dict[str, str]) -> list[OverlapHit]:
-    """Hits on a candidate's function paths; a method's class path (`collections.Counter` for `.total`) counts too."""
+    """Hits on a candidate's function paths (see `path_hits`)."""
+    return path_hits(function_paths(candidate), arena, natural)
+
+
+def path_hits(paths: tuple[str, ...], arena: dict[str, list[str]], natural: dict[str, str]) -> list[OverlapHit]:
+    """Hits on function paths; a method's class path (`collections.Counter` for `.total`) counts too."""
     hits = []
-    for path in function_paths(candidate):
+    for path in paths:
         for owner in dict.fromkeys((path, path.rpartition(".")[0])):
             if owner in arena:
                 hits.append(OverlapHit(path, "code_update_arena", arena[owner][0][:160]))
@@ -79,3 +86,16 @@ def split_overlaps(
 def load_natural_records(path: Path) -> list[dict]:
     """The `[{"key", "paths", ...}]` JSON list that describes the natural slice's changes."""
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def natural_records() -> list[dict]:
+    """The natural slice's changes as they are on this branch, in the form `recheck` reads."""
+    return [
+        {
+            "key": key,
+            "module": change.module,
+            "paths": list(natural_function_paths(change)),
+            "text": "\n".join([change.quote, *change.signatures]),
+        }
+        for key, change in CHANGES.items()
+    ]
