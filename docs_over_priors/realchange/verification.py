@@ -19,7 +19,8 @@ from docs_over_priors.realchange.candidates import Candidate
 from docs_over_priors.realchange.drafts import Draft
 from docs_over_priors.realchange.pages import PREVIOUS
 
-INTERPRETERS = ("3.9", "3.10", "3.11", "3.12")
+PILOT_INTERPRETERS = ("3.9", "3.10", "3.11", "3.12")
+INTERPRETERS = ("3.6", "3.7", "3.8", "3.9", "3.10", "3.11", "3.12")
 SCORING_RUNTIME = "3.12"
 REFERENCE = "reference"
 NAIVE = "naive"
@@ -27,6 +28,11 @@ KEPT = "kept"
 SYNTAX_ERROR = "SyntaxError"
 # The ways a reference may fail on the old release and still show the change: a wrong value or a raised error.
 OLD_EVIDENCE = frozenset({"failed", "error", "load_error"})
+
+
+def interpreters_for(version: str) -> tuple[str, ...]:
+    """The runs a change needs: the release before it, the release that introduced it and the scoring runtime."""
+    return tuple(dict.fromkeys((PREVIOUS[version], version, SCORING_RUNTIME)))
 
 
 def job_id(draft: Draft, role: str) -> str:
@@ -37,10 +43,17 @@ def suite_of(draft: Draft) -> Suite:
     return Suite(tuple(Case(args, expected) for args, expected in draft.cases), entry_point=draft.entry_point)
 
 
-def build_jobs(drafts: list[Draft]) -> list[dict]:
-    """A reference job and a habit-solution job per draft, the sandbox's own call arguments and limits."""
+def build_jobs(drafts: list[Draft], candidates: dict[str, Candidate] | None = None) -> list[dict]:
+    """A reference job and a habit-solution job per draft, the sandbox's own call arguments and limits.
+
+    With `candidates`, each job names the interpreters it runs under (`interpreters_for`); without, every one runs
+    under the pilot's four.
+    """
     jobs = []
     for draft in drafts:
+        interpreters = (
+            list(interpreters_for(candidates[draft.candidate].version)) if candidates else list(PILOT_INTERPRETERS)
+        )
         calls = [wire.encode(list(args)) for args, _ in draft.cases]
         for role, source in ((REFERENCE, draft.reference), (NAIVE, draft.naive)):
             jobs.append(
@@ -50,6 +63,7 @@ def build_jobs(drafts: list[Draft]) -> list[dict]:
                     "shim": UNPATCHED_SHIM,
                     "entry_point": draft.entry_point,
                     "calls": calls,
+                    "interpreters": interpreters,
                     "allowed_imports": sorted(ALLOWED_IMPORTS),
                     "timeout_seconds": DEFAULT_LIMITS.timeout_seconds,
                     "memory_bytes": DEFAULT_LIMITS.memory_bytes,
@@ -122,8 +136,8 @@ def judge_all(drafts: list[Draft], candidates: dict[str, Candidate], results: di
         suite = suite_of(draft)
         statuses: dict[str, dict[str, dict[str, str]]] = {REFERENCE: {}, NAIVE: {}}
         for role in (REFERENCE, NAIVE):
-            for version in INTERPRETERS:
-                run = runs[version].get(job_id(draft, role))
+            for version in interpreters_for(candidates[draft.candidate].version):
+                run = runs.get(version, {}).get(job_id(draft, role))
                 score = judge_run(run, suite) if run else ScoreResult("not_run")
                 statuses[role][version] = {"status": score.status, "detail": score.detail}
         reason = decide(statuses, candidates[draft.candidate].version)

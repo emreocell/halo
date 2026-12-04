@@ -28,11 +28,12 @@ SYSTEM_MESSAGE = (
     "You extract documented behaviour changes of the Python standard library from official release documentation. "
     "Reply with one JSON object and nothing else."
 )
-INSTRUCTIONS = f"""Read the documentation excerpt below and list the changes of Python standard-library functions or classes that a program can observe through plain data (numbers, strings, lists, tuples, dicts). For each change give:
-- "module": one of {sorted(MODULES)} (use "builtins" for a builtin function or type).
+REFERENCE = re.compile(r"(?:bpo|gh|GH)-\d+|GH-\d+", re.IGNORECASE)
+INSTRUCTIONS = """Read the documentation excerpt below and list the changes of Python standard-library functions or classes that a program can observe through plain data (numbers, strings, lists, tuples, dicts). For each change give:
+- "module": one of {modules} (use "builtins" for a builtin function or type).
 - "api": the dotted name of the function, class or method (for example "itertools.pairwise", "bisect.bisect_left", "int.bit_count").
-- "version": the Python release that introduced the change, one of {list(VERSIONS)}.
-- "kind": one of {list(KINDS)}.
+- "version": the Python release that introduced the change, one of {versions}.
+- "kind": one of {kinds}.
 - "quote": one or two sentences copied VERBATIM from the excerpt that state the change (at most {MAX_QUOTE_CHARS} characters, no rewording, no ellipsis).
 - "signatures": the call signature(s) after the change, as written in the excerpt or the usual documented form, such as "itertools.pairwise(iterable)".
 - "reference": an optional second verbatim excerpt (at most {MAX_QUOTE_CHARS} characters) from the documentation of that function, or "".
@@ -62,17 +63,21 @@ class Candidate:
     page_url: str
     page_sha256: str
     fetched_on: str
+    refs: tuple[str, ...] = ()
 
     def to_json(self) -> dict:
-        return {**asdict(self), "signatures": list(self.signatures)}
+        return {**asdict(self), "signatures": list(self.signatures), "refs": list(self.refs)}
 
     @classmethod
     def from_json(cls, data: dict) -> "Candidate":
-        return cls(**{**data, "signatures": tuple(data["signatures"])})
+        return cls(**{**data, "signatures": tuple(data["signatures"]), "refs": tuple(data.get("refs", ()))})
 
 
-def extraction_prompt(span: Span) -> list[dict[str, str]]:
-    user = f"{INSTRUCTIONS}\n\nExcerpt ({span.url}):\n\n{span.text}"
+def extraction_prompt(span: Span, versions: tuple[str, ...] = VERSIONS) -> list[dict[str, str]]:
+    instructions = INSTRUCTIONS.format(
+        modules=sorted(MODULES), versions=list(versions), kinds=list(KINDS), MAX_QUOTE_CHARS=MAX_QUOTE_CHARS
+    )
+    user = f"{instructions}\n\nExcerpt ({span.url}):\n\n{span.text}"
     return [{"role": "system", "content": SYSTEM_MESSAGE}, {"role": "user", "content": user}]
 
 
@@ -93,11 +98,25 @@ def context_before(text: str, quote: str) -> str:
     return window
 
 
+def find_refs(text: str, quote: str) -> tuple[str, ...]:
+    """The issue or pull request numbers (`bpo-123`, `gh-45`) named in the paragraph that holds `quote`, lowercased."""
+    words = [re.escape(word) for word in quote.split()]
+    found = re.search(r"\s+".join(words), text)
+    if found is None:
+        return ()
+    start = text.rfind("\n\n", 0, found.start()) + 1
+    end = text.find("\n\n", found.end())
+    paragraph = text[start : len(text) if end < 0 else end]
+    return tuple(dict.fromkeys(match.group(0).lower() for match in REFERENCE.finditer(paragraph)))
+
+
 def _text(value: object) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
-def gate_entry(entry: object, span: Span, pages: dict[str, Page]) -> tuple[Candidate | None, str]:
+def gate_entry(
+    entry: object, span: Span, pages: dict[str, Page], versions: tuple[str, ...] = VERSIONS
+) -> tuple[Candidate | None, str]:
     """The candidate an extracted entry makes, or None and the reason it was refused."""
     if not isinstance(entry, dict):
         return None, "malformed"
@@ -108,7 +127,7 @@ def gate_entry(entry: object, span: Span, pages: dict[str, Page]) -> tuple[Candi
         signatures = [signatures]
     if module not in MODULES:
         return None, "module_not_allowed"
-    if version not in VERSIONS:
+    if version not in versions:
         return None, "version_out_of_range"
     if kind not in KINDS:
         return None, "unknown_kind"
@@ -150,11 +169,14 @@ def gate_entry(entry: object, span: Span, pages: dict[str, Page]) -> tuple[Candi
         span.page_url,
         page.sha256,
         page.fetched_on,
+        find_refs(span.text, quote),
     )
     return candidate, "ok"
 
 
-def gate_reply(text: str, span: Span, pages: dict[str, Page]) -> tuple[list[Candidate], Counter[str]]:
+def gate_reply(
+    text: str, span: Span, pages: dict[str, Page], versions: tuple[str, ...] = VERSIONS
+) -> tuple[list[Candidate], Counter[str]]:
     """Every gated candidate of one reply and a count per outcome; an unparsable reply counts as `unparsable`."""
     try:
         entries = parse_json_reply(text)
@@ -164,7 +186,7 @@ def gate_reply(text: str, span: Span, pages: dict[str, Page]) -> tuple[list[Cand
         return [], Counter(unparsable=1)
     found, outcomes = [], Counter()
     for entry in entries["changes"]:
-        candidate, reason = gate_entry(entry, span, pages)
+        candidate, reason = gate_entry(entry, span, pages, versions)
         outcomes[reason] += 1
         if candidate is not None:
             found.append(candidate)
