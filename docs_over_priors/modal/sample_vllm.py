@@ -4,7 +4,8 @@ Runs on Halo's separate vLLM image (the Halo training image carries no vLLM). Th
 format, which applies the model's long-context query scale from params.json. Prompts are always rendered with the
 explicit system message each row carries: the Hub chat template would otherwise add a dated default system prompt.
 
-Input rows: {"id": str, "prompt": [{"role", "content"}, ...]}. Output rows: {"id", "completions": [str, ...]}.
+Input rows: {"id": str, "prompt": [{"role", "content"}, ...]}.
+Output rows: {"id", "completions": [str, ...], "finish_reasons": [str, ...]}.
 
     modal run docs_over_priors/modal/sample_vllm.py --stage probe       # CPU: versions, model class vLLM resolves
     modal run docs_over_priors/modal/sample_vllm.py --stage download    # CPU: model files into the Volume
@@ -191,7 +192,12 @@ def sample(
                     for completion in output.outputs:
                         completion_tokens += len(completion.token_ids)
                         finish_reasons[completion.finish_reason] += 1
-                    sink.write(json.dumps({"id": row["id"], "completions": [c.text for c in output.outputs]}) + "\n")
+                    record = {
+                        "id": row["id"],
+                        "completions": [c.text for c in output.outputs],
+                        "finish_reasons": [c.finish_reason for c in output.outputs],
+                    }
+                    sink.write(json.dumps(record) + "\n")
         generate_seconds = time.monotonic() - started
 
     report = {

@@ -25,6 +25,20 @@ RECIPES = {
     ),
 }
 
+# A dataset has one system message of its own; the plain assistant message is the only other one it may carry, for
+# the safety replay rows asked without the code prompt.
+PLAIN_SYSTEM_MESSAGE = "You are a helpful assistant."
+
+
+def track_system_message(content: str, own: str | None, line_number: int) -> str | None:
+    """The dataset's own system message after one more row: `own` once a row other than the plain one has set it.
+    Raises when a row carries a third message."""
+    if content in (PLAIN_SYSTEM_MESSAGE, own):
+        return own
+    if own is None:
+        return content
+    raise ValueError(f"row {line_number}: system message must be the dataset's own or the plain assistant one")
+
 
 def require_recipe(config_name: str) -> Recipe:
     if config_name not in RECIPES:

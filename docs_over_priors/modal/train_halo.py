@@ -15,7 +15,7 @@ from tempfile import TemporaryDirectory
 import modal
 
 from docs_over_priors.modal.gpu_memory import measure_gpu_memory
-from docs_over_priors.recipes import require_recipe
+from docs_over_priors.recipes import require_recipe, track_system_message
 from docs_over_priors.training_overrides import (
     build_override_flags,
     split_override,
@@ -237,10 +237,7 @@ def check_dataset(config_name: str, values: dict) -> dict:
             row = json.loads(line)
             prompt = row["prompt"]
             validate_messages(prompt, "system")
-            if system_message is None:
-                system_message = prompt[0]["content"]
-            if prompt[0]["content"] != system_message:
-                raise ValueError(f"row {line_number}: system message must be fixed across the dataset")
+            system_message = track_system_message(prompt[0]["content"], system_message, line_number)
             prompt_tokens, completion_tokens, sequence_tokens = count_tokens(
                 row, tokenizer, render, values, line_number
             )
