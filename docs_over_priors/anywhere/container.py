@@ -1,7 +1,10 @@
 """Entry point inside the Halo image: one stage of the run-anywhere pipeline, run with the HF worker's stage logic.
 
+python -m docs_over_priors.anywhere.container prefetch --run-dir DIR
 python -m docs_over_priors.anywhere.container train --run-dir DIR --dataset FILE [--max-steps N] [--override K=V]
 python -m docs_over_priors.anywhere.container eval --run-dir DIR --out FILE [--adapter DIR ...] -- <run_eval flags>
+
+Only `prefetch` takes HF_TOKEN; `eval` runs every candidate in the sandbox service that DOP_SANDBOX_SOCKET names.
 """
 
 import argparse
@@ -12,6 +15,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from docs_over_priors.harness.containment import SERVICE_ENV, wait_for_service
+from docs_over_priors.harness.environment import drop_credentials
 from docs_over_priors.hf_jobs.local_stages import ADAPTER_FILES, build_eval_command, stage_environment, train
 from docs_over_priors.hf_jobs.stages import BASE_MODEL, CONFIG_NAMES
 from docs_over_priors.training_overrides import validate_override
@@ -22,21 +27,26 @@ SOURCE_ROOT = Path(__file__).resolve().parents[2]
 
 
 def protect_process() -> None:
-    """Keep the process that holds HF_TOKEN unreadable to the sandboxed model code its children score."""
+    """Keep the process unreadable to the sandboxed model code its children score."""
     if ctypes.CDLL(None).prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
         raise RuntimeError("Could not protect the container runner process")
 
 
 def prefetch_base_model(root: Path) -> None:
-    """Download the base model into the run's cache with HF_TOKEN when one is set; stage children never see it."""
+    """Download the base model into the run's cache with HF_TOKEN, in a container that runs no other stage."""
     token = os.environ.pop("HF_TOKEN", None)
     if not token:
-        return
+        raise ValueError("prefetch needs HF_TOKEN; without one the stages download the public base model themselves")
     from huggingface_hub import snapshot_download  # noqa: PLC0415 - installed in the image, not on the host
 
     snapshot_download(
         BASE_MODEL, cache_dir=root / "hf" / "hub", token=token, ignore_patterns=["consolidated*.safetensors"]
     )
+
+
+def run_prefetch(args: argparse.Namespace) -> int:
+    prefetch_base_model(Path(args.run_dir))
+    return 0
 
 
 def run_train(args: argparse.Namespace) -> int:
@@ -45,7 +55,6 @@ def run_train(args: argparse.Namespace) -> int:
     shutil.rmtree(root / "checkpoints", ignore_errors=True)
     shutil.rmtree(destination / "adapter", ignore_errors=True)
     destination.mkdir(parents=True, exist_ok=True)
-    prefetch_base_model(root)
     options = {"config_name": args.config_name, "max_steps": args.max_steps, "overrides": args.override}
     train(root, destination, options, Path(args.dataset), SOURCE_ROOT)
     return 0
@@ -59,7 +68,10 @@ def run_eval(args: argparse.Namespace) -> int:
     if adapter is not None and not args.adapter_label:
         raise ValueError("--adapter needs --adapter-label")
     arguments = args.arguments[1:] if args.arguments[:1] == ["--"] else args.arguments
-    prefetch_base_model(root)
+    service = os.environ.get(SERVICE_ENV)
+    if not service:
+        raise ValueError(f"eval scores candidates only in a sandbox service container; set {SERVICE_ENV}")
+    wait_for_service(service)
     command = build_eval_command(
         BASE_MODEL,
         Path(args.out),
@@ -74,6 +86,9 @@ def run_eval(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     stages = parser.add_subparsers(dest="stage", required=True)
+    prefetch_parser = stages.add_parser("prefetch")
+    prefetch_parser.add_argument("--run-dir", required=True)
+    prefetch_parser.set_defaults(run=run_prefetch)
     train_parser = stages.add_parser("train")
     train_parser.add_argument("--run-dir", required=True)
     train_parser.add_argument("--dataset", required=True)
@@ -95,6 +110,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     protect_process()
+    if args.stage != "prefetch":
+        # The pipeline forwards no secret to these stages; a credential set some other way goes no further.
+        drop_credentials()
     return args.run(args)
 
 

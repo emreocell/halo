@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from docs_over_priors.harness.containment import IS_WINDOWS, run_contained_process, unframe_result
+from docs_over_priors.harness.environment import build_untrusted_environment
 
 try:
     import resource
@@ -174,7 +175,8 @@ def default_interpreter() -> str:
 
 
 def child_environment(workdir: str) -> dict[str, str]:
-    """No inherited variable except the dynamic-loader path; one thread per math library; no GPU."""
+    """No inherited variable except the dynamic-loader path; one thread per math library; no GPU. Built through
+    `build_untrusted_environment`, so no credential of the parent reaches the program."""
     environment = {
         "PYTHONHASHSEED": "0",
         "PYTHONUTF8": "1",
@@ -188,9 +190,8 @@ def child_environment(workdir: str) -> dict[str, str]:
     }
     if IS_WINDOWS:
         environment["SYSTEMROOT"] = os.environ.get("SYSTEMROOT", r"C:\Windows")
-    elif "LD_LIBRARY_PATH" in os.environ:
-        environment["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
-    return environment
+        return build_untrusted_environment(environment)
+    return build_untrusted_environment(environment, inherited=("LD_LIBRARY_PATH",))
 
 
 def _decode(stdout: bytes, stderr: bytes, nonce: str) -> ProgramRun:

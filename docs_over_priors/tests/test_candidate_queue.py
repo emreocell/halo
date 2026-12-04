@@ -210,8 +210,11 @@ def test_dry_run_docker_prints_commands_and_writes_nothing(workspace):
     text = "\n".join(lines)
     assert code == 0 and not runner.calls and not workspace["results"].exists()
     assert SENTINEL_TOKEN not in text
-    runs = [line for line in lines if line.startswith("docker run")]
+    runs = [line for line in lines if line.startswith("docker run --rm") and "container prefetch" not in line]
     assert len(runs) == 3, "train, final eval and side-effect eval of one candidate; no base evaluation"
+    assert all("HF_TOKEN" not in line for line in runs)  # only the prefetch container receives the token
+    sandboxes = [line for line in lines if line.startswith("docker run -d")]
+    assert len(sandboxes) == 2 and all("--network none" in line for line in sandboxes)  # one per evaluation
     assert "--override seed=43" in runs[0] and "--override" not in runs[1]
     assert "--external mbpp_test --external faithqa" in runs[2] and "gsm8k" not in runs[2]
     assert "--cua-n 670 --cua-samples 3" in runs[1] and "--difficulty 3" in runs[1] and "--seeds 0 1 2" in runs[1]

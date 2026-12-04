@@ -11,6 +11,7 @@ from time import monotonic
 
 import yaml
 
+from docs_over_priors.harness.environment import without_credentials
 from docs_over_priors.harness.numpy_surface import CONTAINER_MARKER
 from docs_over_priors.hf_jobs.stages import HALO_WORKSPACE
 from docs_over_priors.recipes import require_recipe
@@ -20,9 +21,10 @@ ADAPTER_FILES = ("trainer_state.json", "adapter_config.json", "adapter_model.saf
 
 
 def stage_environment(root: Path, source: Path | None = None) -> dict[str, str]:
-    """The environment of a stage child: the workspace credential is dropped, `source` (default `root/source`, the
-    folder holding the `docs_over_priors` package) joins PYTHONPATH and every cache lives under `root`."""
-    environment = {name: value for name, value in os.environ.items() if name != "HF_TOKEN"}
+    """The environment of a stage child: every credential variable is dropped (`is_credential`), `source` (default
+    `root/source`, the folder holding the `docs_over_priors` package) joins PYTHONPATH and every cache lives under
+    `root`."""
+    environment = without_credentials(os.environ)
     package_root = str(source if source is not None else root / "source")
     environment["PYTHONPATH"] = os.pathsep.join(filter(None, [package_root, environment.get("PYTHONPATH")]))
     for name, path in {

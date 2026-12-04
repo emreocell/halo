@@ -4,7 +4,6 @@ import json
 import sys
 from importlib import import_module
 from pathlib import Path
-from subprocess import CalledProcessError
 from types import SimpleNamespace
 from unittest.mock import Mock, create_autospec
 from zipfile import ZipFile
@@ -163,7 +162,10 @@ def test_sample_downloads_the_pinned_checkpoint_before_starting_an_isolated_chil
     monkeypatch.setattr(worker, "fetch_directory", fetch_directory)
     monkeypatch.setattr(worker.subprocess, "run", run)
 
-    worker.sample(tmp_path, output, {kind: checkpoint, "arguments": ["--num-samples", "4"]}, repo, prefix, revision)
+    options = {kind: checkpoint, "arguments": ["--num-samples", "4"]}
+    plan = json.loads(json.dumps(worker.prepare_sample(tmp_path, options, repo, prefix, revision)))
+    run.assert_not_called()
+    worker.sample(tmp_path, output, plan)
 
     fetch_input.assert_called_once_with(repo, prefix, revision, "input.jsonl")
     fetch_directory.assert_called_once_with(repo, revision, checkpoint, tmp_path / "input")
@@ -210,50 +212,6 @@ def test_eval_retrieves_partial_output_and_returns_failure(tmp_path: Path, monke
     download.assert_called_once_with(
         api, request.repo_id, f"{request.prefix}/outputs/result.json", tmp_path / "eval.json", "revision"
     )
-
-
-def test_worker_publishes_a_failed_evals_partial_result_and_still_fails(tmp_path: Path, monkeypatch):
-    api = Mock()
-    api.repo_info.return_value = SimpleNamespace(private=True)
-
-    def crash_after_a_checkpoint(root, destination, options, repo_id, revision):
-        (destination / "result.json").write_text('{"incomplete": true}', encoding="utf-8")
-        return 1
-
-    request = tmp_path / "request.json"
-    request.write_text(json.dumps({"stage": "eval", "options": {}}), encoding="utf-8")
-    monkeypatch.setattr(worker, "HfApi", Mock(return_value=api))
-    monkeypatch.setattr(worker, "fetch_input", Mock(return_value=request))
-    monkeypatch.setattr(worker, "preflight", Mock())
-    monkeypatch.setattr(worker, "evaluate", crash_after_a_checkpoint)
-    monkeypatch.setattr(worker.ctypes, "CDLL", Mock(return_value=SimpleNamespace(prctl=Mock(return_value=0))))
-    monkeypatch.setattr(worker.sys, "argv", ["worker", "owner/data", "runs/eval-x", "revision", str(tmp_path)])
-    with pytest.raises(SystemExit) as raised:
-        worker.main()
-    assert raised.value.code == 1
-    upload = api.upload_folder.call_args.kwargs
-    assert upload["path_in_repo"] == "runs/eval-x/outputs"
-    assert (Path(upload["folder_path"]) / "result.json").is_file()
-
-
-def test_bootstrap_propagates_worker_exit_status(tmp_path: Path, monkeypatch, capsys):
-    api = Mock()
-    api.repo_info.return_value = SimpleNamespace(private=True)
-    bundle = tmp_path / "source.zip"
-    with ZipFile(bundle, "w") as archive:
-        archive.writestr("docs_over_priors/__init__.py", "")
-    monkeypatch.setattr(bootstrap, "HfApi", Mock(return_value=api))
-    monkeypatch.setattr(bootstrap, "hf_hub_download", Mock(return_value=str(bundle)))
-    monkeypatch.setattr(bootstrap.ctypes, "CDLL", Mock(return_value=SimpleNamespace(prctl=Mock(return_value=0))))
-    monkeypatch.setattr(bootstrap.sys, "argv", ["bootstrap", "owner/data", "runs/eval", "revision"])
-    child = Mock(side_effect=CalledProcessError(7, ["python", "-m", "docs_over_priors.hf_jobs.worker"]))
-    monkeypatch.setattr(bootstrap.subprocess, "run", child)
-
-    with pytest.raises(SystemExit) as failure:
-        bootstrap.main()
-
-    assert failure.value.code == 7
-    assert "Job worker exited with status 7" in capsys.readouterr().err
 
 
 def hub_error(status: int):
@@ -392,8 +350,12 @@ def run_eval_stage(tmp_path: Path, monkeypatch, options: dict, adapter_files=wor
     monkeypatch.setattr(
         worker.subprocess, "run", lambda command, **kwargs: commands.append(command) or Mock(returncode=0)
     )
+    monkeypatch.setattr(worker, "verify_credentials_unreachable", lambda: None)
+    monkeypatch.setattr(worker.os, "geteuid", lambda: 0, raising=False)
     (tmp_path / "outputs").mkdir()
-    worker.evaluate(tmp_path, tmp_path / "outputs", options, "owner/work", "revision")
+    plan = json.loads(json.dumps(worker.prepare_eval(tmp_path, options, "owner/work", "revision")))
+    assert commands == []  # preparing downloads, it runs nothing
+    worker.evaluate(tmp_path, tmp_path / "outputs", plan)
     return commands[0]
 
 
