@@ -1,4 +1,4 @@
-"""Run sandbox requests under THIS interpreter inside a verification container; standard library only, Python 3.9+.
+"""Run sandbox requests under THIS interpreter inside a verification container; standard library only, Python 3.6+.
 
     python container_driver.py < jobs.json > runs.json
 
@@ -19,11 +19,14 @@ from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # Copied next to this file in the container; in the repository it lives in the harness package.
+# Python 3.6 to 3.8 cannot read the runner's annotations (and 3.6, 3.7 have no audit hook): `legacy_runner.py` starts it.
+RUNNER_NAME = "sandbox_runner.py" if sys.version_info >= (3, 9) else "legacy_runner.py"
 RUNNER = next(
     path
     for path in (
-        os.path.join(HERE, "sandbox_runner.py"),
-        os.path.join(HERE, os.pardir, "harness", "sandbox_runner.py"),
+        os.path.join(HERE, RUNNER_NAME),
+        os.path.join(HERE, os.pardir, "harness", RUNNER_NAME),
+        os.path.join(HERE, os.pardir, "realchange", RUNNER_NAME),
     )
     if os.path.exists(path)
 )

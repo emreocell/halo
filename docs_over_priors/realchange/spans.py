@@ -5,6 +5,7 @@ must occur verbatim in that text.
 """
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from docs_over_priors.realchange.pages import (
@@ -33,8 +34,23 @@ BEHAVIOUR_WORDS = re.compile(
     r"\b(?:add(?:ed|s)?|new|now|no longer|remov\w+|deprecat\w+|renam\w+|parameter|argument|keyword|default|support\w*)\b",
     re.IGNORECASE,
 )
+FIX_WORDS = re.compile(
+    r"\b(?:fix\w*|rais\w+|return\w*|correct\w*|allow\w*|accept\w*|handl\w+|preserv\w+|round\w*|incorrect\w*|wrong\w*)\b",
+    re.IGNORECASE,
+)
+FIX_NOISE = re.compile(
+    r"\b(?:crash\w*|segfault\w*|leak\w*|deadlock\w*|refcount\w*|thread\w*|windows|macos|posix|doctest|typo\w*|"
+    r"pickl\w*|memory|overflow|test\w*|docstring\w*|documentation)\b",
+    re.IGNORECASE,
+)
 # Older changelog bullets name a module in backticks without a link, so a dotted name or a quoted module counts too.
-CHANGELOG_MODULE = re.compile(rf"\b(?:{MODULE_NAMES})\.[A-Za-z_]\w+|`(?:{MODULE_NAMES})`")
+BUILTIN_NAMES = (
+    "bool|bytearray|bytes|complex|dict|float|frozenset|int|list|range|set|slice|str|tuple|"
+    "abs|all|any|divmod|enumerate|filter|format|isinstance|len|map|max|min|pow|print|reversed|round|sorted|sum|zip"
+)
+CHANGELOG_MODULE = re.compile(
+    rf"\b(?:{MODULE_NAMES})\.[A-Za-z_]\w+|`(?:{MODULE_NAMES})`|(?<![\w.])(?:{BUILTIN_NAMES})(?:\.[A-Za-z_]\w+|\(\))"
+)
 
 
 @dataclass(frozen=True)
@@ -120,11 +136,8 @@ def library_spans(page: Page) -> list[Span]:
     return spans
 
 
-def changelog_spans(page: Page) -> list[Span]:
-    """Library and Core bullets of the page's own X.0 development cycle that name an allow-list module.
-
-    Bullets that read like a crash or a refactor, with none of BEHAVIOUR_WORDS, are left out.
-    """
+def _changelog_bullets(page: Page, keep: Callable[[str], bool]) -> list[str]:
+    """Library and Core bullets of the page's own X.0 development cycle whose plain text satisfies `keep`."""
     version = page.source.version
     headings = [match.start() for match in CHANGELOG_HEADING.finditer(page.markdown)] + [len(page.markdown)]
     bullets: list[str] = []
@@ -136,23 +149,54 @@ def changelog_spans(page: Page) -> list[Span]:
         for block in _blocks(page.markdown[section.end() : end]):
             if block.startswith("### "):
                 topic = block[4:].split(" [")[0].strip()
-            elif block.startswith("- [") and topic in CHANGELOG_TOPICS:
-                text = plain_text(block)
-                if CHANGELOG_MODULE.search(text) and BEHAVIOUR_WORDS.search(text):
-                    bullets.append(block)
+            elif block.startswith("- [") and topic in CHANGELOG_TOPICS and keep(plain_text(block)):
+                bullets.append(block)
+    return bullets
+
+
+def _changelog_spans(page: Page, bullets: list[str], prefix: str) -> list[Span]:
     return [
         Span(
-            f"{version}-changelog2-{number:03d}",
+            f"{page.source.version}-{prefix}-{number:03d}",
             page.source.url,
             page.source.url,
             CHANGELOG,
-            version,
+            page.source.version,
             plain_text("\n\n".join(group)),
         )
         for number, group in enumerate(_grouped(bullets, CHANGELOG_BATCH_CHARS))
     ]
 
 
+def changelog_spans(page: Page) -> list[Span]:
+    """Bullets that name an allow-list module and read as a behaviour change (one of BEHAVIOUR_WORDS)."""
+    bullets = _changelog_bullets(
+        page, lambda text: bool(CHANGELOG_MODULE.search(text) and BEHAVIOUR_WORDS.search(text))
+    )
+    return _changelog_spans(page, bullets, "changelog2")
+
+
+def changelog_fix_spans(page: Page) -> list[Span]:
+    """Bug-fix bullets (`Fix`, `Raise`, `Return`...) that name an allow-list module and are not about crashes or platforms.
+
+    A fix is a behaviour change when it alters a result; the bullets BEHAVIOUR_WORDS already took are not repeated.
+    """
+
+    def keep(text: str) -> bool:
+        return bool(
+            CHANGELOG_MODULE.search(text)
+            and FIX_WORDS.search(text)
+            and not BEHAVIOUR_WORDS.search(text)
+            and not FIX_NOISE.search(text)
+        )
+
+    return _changelog_spans(page, _changelog_bullets(page, keep), "changelog3")
+
+
 def build_spans(pages: list[Page]) -> list[Span]:
-    cutters = {WHATS_NEW: whats_new_spans, LIBRARY: library_spans, CHANGELOG: changelog_spans}
-    return [span for page in pages for span in cutters[page.source.kind](page)]
+    cutters = {
+        WHATS_NEW: [whats_new_spans],
+        LIBRARY: [library_spans],
+        CHANGELOG: [changelog_spans, changelog_fix_spans],
+    }
+    return [span for page in pages for cut in cutters[page.source.kind] for span in cut(page)]

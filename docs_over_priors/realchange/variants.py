@@ -5,17 +5,26 @@ from docs_over_priors.realchange.drafts import VARIANT_ATTEMPT, Ask, Draft, pars
 
 
 def variant_drafts(
-    candidates: dict[str, Candidate], firsts: dict[str, Draft], ask: Ask, helper: str
+    candidates: dict[str, Candidate],
+    firsts: dict[str, Draft],
+    ask: Ask,
+    helper: str,
+    attempt: int = VARIANT_ATTEMPT,
+    earlier: dict[str, tuple[Draft, ...]] | None = None,
 ) -> tuple[list[Draft], dict]:
-    """One variant draft per verified change (`firsts` maps a candidate id to its verified draft), and outcome counts."""
-    prompts = [{"id": key, "prompt": variant_prompt(candidates[key], first)} for key, first in firsts.items()]
+    """One variant draft per verified change (`firsts` maps a candidate id to its verified draft), and outcome counts.
+
+    `earlier` holds the verified variants a change already has, so the new task differs from those too.
+    """
+    prompts = [
+        {"id": key, "prompt": variant_prompt(candidates[key], first, (earlier or {}).get(key, ()))}
+        for key, first in firsts.items()
+    ]
     replies = ask(prompts)
     variants, outcomes = [], {}
     for key in firsts:
         reply = replies.get(key)
-        draft, reason = (
-            (None, "unanswered") if reply is None else parse_draft(reply, candidates[key], VARIANT_ATTEMPT, helper)
-        )
+        draft, reason = (None, "unanswered") if reply is None else parse_draft(reply, candidates[key], attempt, helper)
         outcomes[reason] = outcomes.get(reason, 0) + 1
         if draft is not None:
             variants.append(draft)

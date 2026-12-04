@@ -52,7 +52,7 @@ def score_completion(item_id: str, index: int, response: str, shim_source: str, 
     return {"id": item_id, "index": index, "passed": result.passed, "status": result.status}
 
 
-@app.function(image=image, cpu=CPU_CORES, memory=4096, timeout=CHUNK_TIMEOUT)
+@app.function(image=image, cpu=CPU_CORES, memory=4096, timeout=CHUNK_TIMEOUT, block_network=True)
 def score_chunk(rows: list[dict]) -> dict:
     started = time.monotonic()
     with ThreadPoolExecutor(max_workers=CPU_CORES) as pool:
