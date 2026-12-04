@@ -463,3 +463,27 @@ def test_the_report_says_not_run_for_missing_stages_and_counts_what_ran(tmp_path
     assert text.startswith("# Mass real-change pool\n\nStatus: no keys.\n\n## Funnel")
     assert "| numpy | 1 | 3 |" in text and "Helper drafting: not run." in text
     assert "## Teachers\n\nNot run." in text and "- rows: not run" in text and "| baseten | 0.0000 | 40.0 |" in text
+
+
+def test_a_variant_rerun_keeps_the_variants_of_changes_already_complete(tmp_path, monkeypatch):
+    first = mined_change(MINED)
+    second = mined_change({**MINED, "function": "math.isqrt", "text": "Added ``math.isqrt``."})
+    write_jsonl(tmp_path / "changes.jsonl", [first.to_json(), second.to_json()])
+    tasks = [record(f"{change.id}-1", change.id) for change in (first, second)]
+    write_jsonl(tmp_path / "drafts" / "mined.jsonl", tasks)
+    done = record(f"{first.id}-2", first.id, source="mined-variants", task_variant=2)
+    write_jsonl(tmp_path / "drafts" / "mined-variants.jsonl", [done])
+    kept = {"gate": {"kept": True}}
+    write_jsonl(tmp_path / "verification.jsonl", [{"id": r["id"], **kept} for r in (*tasks, done)])
+    monkeypatch.setenv("BASETEN_API_KEY", KEY)
+    asked = []
+
+    def fake_ask(prompts, journal, *, model, provider, **options):
+        asked.extend(prompt["id"] for prompt in prompts)
+        return {second.id: draft_reply()}, {}
+
+    monkeypatch.setattr(mass_cli, "ask_helper", fake_ask)
+    mass_cli.main(["variant", "--work", str(tmp_path)])
+    assert asked == [second.id]
+    variants = read_jsonl(tmp_path / "drafts" / "mined-variants.jsonl")
+    assert [(r["id"], r["task_variant"]) for r in variants] == [(done["id"], 2), (f"{second.id}-2", 2)]

@@ -23,6 +23,7 @@ import json
 import os
 import sys
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 
 from docs_over_priors.data_pipeline.jsonl import read_jsonl, write_jsonl
@@ -144,8 +145,11 @@ def run_scope(args: argparse.Namespace) -> int:
     return 0
 
 
-def _ask(args: argparse.Namespace, prompts: list[dict], stage: str) -> dict[str, tuple[str, str, str]]:
-    """Reply text, helper and provider per prompt id: Baseten first, Nebius for what failed or did not parse there."""
+def _ask(
+    args: argparse.Namespace, prompts: list[dict], stage: str, unusable: Callable[[str, str], bool]
+) -> dict[str, tuple[str, str, str]]:
+    """Reply text, helper and provider per prompt id: Baseten first, then Nebius for every prompt Baseten left
+    unanswered or answered with a reply `unusable(prompt_id, text)` refuses."""
     caps = {"baseten": args.baseten_cap, "nebius": args.nebius_cap}
     replies: dict[str, tuple[str, str, str]] = {}
     pending = prompts
@@ -168,7 +172,7 @@ def _ask(args: argparse.Namespace, prompts: list[dict], stage: str) -> dict[str,
         _print({"stage": stage, "provider": provider, **summary})
         for prompt_id, text in found.items():
             replies[prompt_id] = (text, model, provider)
-        pending = [prompt for prompt in pending if prompt["id"] not in found or args.parses(prompt["id"], found)]
+        pending = [p for p in pending if p["id"] not in found or unusable(p["id"], found[p["id"]])]
     return replies
 
 
@@ -177,12 +181,11 @@ def _draft_stage(
 ) -> dict:
     changes = _changes(args.work)
 
-    def fails_to_parse(prompt_id: str, found: dict[str, str]) -> bool:
-        _, outcome = parse_draft(found[prompt_id], changes[prompt_id], task_of[prompt_id], "", "")
+    def unusable(change_id: str, text: str) -> bool:
+        _, outcome = parse_draft(text, changes[change_id], task_of[change_id], "", "")
         return outcome not in ("ok", "infeasible")
 
-    args.parses = fails_to_parse
-    replies = _ask(args, [{"id": key, "prompt": prompt} for key, prompt in prompts.items()], stage)
+    replies = _ask(args, [{"id": key, "prompt": prompt} for key, prompt in prompts.items()], stage, unusable)
     records, outcomes = [], {}
     for change_id in prompts:
         if change_id not in replies:
@@ -228,10 +231,10 @@ def run_variant(args: argparse.Namespace) -> int:
     task_of = {key: len(found) + 1 for key, found in wanted.items()}
     prompts = {key: variant_prompt(changes[key], found) for key, found in wanted.items()}
     result = _draft_stage(args, prompts, task_of, "variant")
-    write_jsonl(
-        args.work / DRAFTS_DIR / f"{VARIANT_SOURCE}.jsonl",
-        ({**r, "source": VARIANT_SOURCE} for r in result["records"]),
-    )
+    path = args.work / DRAFTS_DIR / f"{VARIANT_SOURCE}.jsonl"
+    # A rerun redrafts only the changes still short of tasks; the variants of the others stay.
+    earlier = [record for record in read_jsonl(path) if record["candidate_id"] not in wanted] if path.exists() else []
+    write_jsonl(path, [*earlier, *({**r, "source": VARIANT_SOURCE} for r in result["records"])])
     _print(dict(sorted(Counter(result["outcomes"].values()).items())))
     return 0
 
@@ -297,21 +300,19 @@ def run_assemble(args: argparse.Namespace) -> int:
 def _teacher_answers(args: argparse.Namespace, items: list[dict]) -> list:
     """Ask both teachers (GLM-5.3 taking Mistral's samples once Mistral is out of credit) and parse every reply."""
     prompts = [{"id": item["id"], "prompt": task_messages(item)} for item in items]
-    plan = {"mistral": (TEACHERS[MISTRAL], "MISTRAL_API_KEY", args.mistral_cap, prompts, TEACHER_SAMPLES)}
     journals = {"mistral": _journal(args.work, "mistral-teacher"), "glm": _journal(args.work, "glm-teacher")}
     summaries = {}
     mistral_out = False
     if not args.skip_mistral:
-        teacher, variable, cap, chosen, samples = plan["mistral"]
         summaries["mistral"] = query_teacher(
-            teacher,
-            chosen,
+            TEACHERS[MISTRAL],
+            prompts,
             journals["mistral"],
-            samples=samples,
+            samples=TEACHER_SAMPLES,
             temperature=TEACHER_TEMPERATURE,
             max_tokens=TEACHER_MAX_TOKENS,
-            budget=_budget(args.work, journals["mistral"], "mistral", cap),
-            key=_key(variable),
+            budget=_budget(args.work, journals["mistral"], "mistral", args.mistral_cap),
+            key=_key(TEACHERS[MISTRAL].key_env),
             workers=args.workers,
         )
         rows = latest_requests(journals["mistral"]).values()
