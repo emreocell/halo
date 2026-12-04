@@ -26,9 +26,14 @@ Everything lands in `<scratch>/anywhere/<run-name>/`: `outputs/adapter`, `evals/
 
 Secrets come only from the environment or `--env-file`, never reach a file or a printed command (docker receives
 `-e HF_TOKEN`, a name without its value) and are masked in streamed output. HF_TOKEN is optional: the base model
-is public, and a token only lets the container prefetch it authenticated. The evaluation scores model code in
-the container with DOP_SANDBOX_CONTAINER=1, as on HF Jobs and Modal. Set DOCKER_RUNTIME=nvidia on a host whose
-docker default runtime rejects `--gpus`.
+is public, and a token only lets a `prefetch` container, which runs nothing else, download it authenticated; the
+train and eval containers never receive it. Each evaluation runs beside its own sandbox container
+(`<name>-sandbox`: `--network none`, no secret, no GPU, `--cap-drop ALL`, user `nobody`), and every piece of model
+code is executed there through a unix socket in `<run>/sandbox/<label>/`; the service refuses to start if it can
+reach a network, runs as root or can read a credential. The evaluator in the eval container keeps the network for
+its datasets and still requires DOP_SANDBOX_CONTAINER=1, as on HF Jobs and Modal. HF Jobs cannot start a second
+container, so there every candidate runs as `nobody` in a process tree without credentials, but with the job's
+network (see `hf_jobs.worker`). Set DOCKER_RUNTIME=nvidia on a host whose docker default runtime rejects `--gpus`.
 
 The pre-registered candidate plan runs as a queue over a manifest (`_results/candidates/manifest.json`: every
 training file with its sha256, rows, teacher share and training seed):

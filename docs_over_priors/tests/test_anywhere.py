@@ -18,6 +18,8 @@ from docs_over_priors.anywhere.credentials import mask_secrets, read_env_file, r
 from docs_over_priors.anywhere.docker import DockerConfig, Job, Mount, build_run_command, run_streaming
 from docs_over_priors.anywhere.preflight import Host, PreflightError, choose_gpus, list_gpus
 from docs_over_priors.eval import run_eval
+from docs_over_priors.harness.containment import SERVICE_ENV
+from docs_over_priors.harness.environment import is_credential
 from docs_over_priors.hf_jobs import cli as hf_cli
 from docs_over_priors.hf_jobs import local_stages
 from docs_over_priors.hf_jobs.stages import BASE_MODEL, HALO_IMAGE
@@ -57,10 +59,12 @@ class FakeHost(Host):
 
 
 class FakeRunner:
-    """Stands in for docker: records every job and writes the files the real stage would."""
+    """Stands in for docker: records every job and writes the files the real stage would. Starting and stopping an
+    evaluation's sandbox container is recorded apart, in `sandbox_calls`."""
 
     def __init__(self, fail=(), barrier=None):
         self.calls = []
+        self.sandbox_calls = []
         self.fail = set(fail)
         self.barrier = barrier
         self.lock = threading.Lock()
@@ -70,11 +74,17 @@ class FakeRunner:
         return [job.label for job, _, _ in self.calls]
 
     def __call__(self, job, environment, secrets):
+        if job.label.endswith(("-sandbox", "-sandbox-logs", "-sandbox-stop")):
+            with self.lock:
+                self.sandbox_calls.append((job, dict(environment)))
+            return 0
         with self.lock:
             self.calls.append((job, dict(environment), tuple(secrets)))
         if job.label in self.fail:
             return 1
         run_dir = job.log.parent.parent
+        if job.label == "prefetch":
+            return 0
         if job.label == "train":
             adapter = run_dir / "outputs" / "adapter"
             adapter.mkdir(parents=True, exist_ok=True)
@@ -144,8 +154,11 @@ def test_dry_run_prints_every_docker_command_and_touches_nothing(dataset, scratc
     assert not missing.exists()
     commands = [line for line in lines if line.startswith("docker ")]
     assert commands[0] == f"docker pull {HALO_IMAGE}"
-    runs = [shlex.split(line) for line in commands[1:]]
+    runs = [shlex.split(line) for line in commands[1:] if line.startswith("docker run --rm ")]
     assert len(runs) == 1 + 4 + 2  # train, base/adapter x final/side effects, two comparisons
+    assert sum(line.startswith("docker run -d ") for line in commands) == 4  # one sandbox per evaluation
+    assert sum(line.startswith("docker logs ") for line in commands) == 4
+    assert sum(line.startswith("docker rm -f ") for line in commands) == 4
     for run in runs:
         assert run[:3] == ["docker", "run", "--rm"]
         assert HALO_IMAGE in run and "DOP_SANDBOX_CONTAINER=1" in run and "--cap-add=SYS_PTRACE" in run
@@ -161,6 +174,37 @@ def test_dry_run_prints_every_docker_command_and_touches_nothing(dataset, scratc
     assert gpus == {("device=0",), ("device=1",)}
     assert not any("--gpus" in run for run in runs[5:])  # the comparisons need no GPU
     assert "# dry run" in lines[0]
+
+
+def test_dry_run_scores_each_evaluation_in_a_sandbox_container_without_network(dataset, scratch):
+    code, lines, _ = invoke([*all_args(dataset, scratch), "--dry-run"])
+    assert code == 0
+    commands = [shlex.split(line) for line in lines if line.startswith("docker ")]
+    run_dir = run_dir_of(scratch.resolve())
+    for label in ("base", "r1"):
+        name = f"dop-anywhere-r1-{label}"
+        start = next(i for i, c in enumerate(commands) if c[:3] == ["docker", "run", "-d"] and f"{name}-sandbox" in c)
+        evaluation = next(i for i, c in enumerate(commands) if c[:3] == ["docker", "run", "--rm"] and name in c)
+        logs = commands.index(["docker", "logs", f"{name}-sandbox"])
+        stop = commands.index(["docker", "rm", "-f", f"{name}-sandbox"])
+        assert start < evaluation < logs < stop  # the service's log is saved before its container goes
+        sandbox, scorer = commands[start], commands[evaluation]
+        assert value(sandbox, "--name") == f"{name}-sandbox" and "--rm" not in sandbox
+        assert value(sandbox, "--network") == "none" and value(sandbox, "--user") == "65534:65534"
+        assert value(sandbox, "--cap-drop") == "ALL" and value(sandbox, "--security-opt") == "no-new-privileges"
+        assert value(sandbox, "--ulimit") == "stack=67108864" and "stack=67108864" in scorer
+        assert "--shm-size=128g" in sandbox and value(sandbox, "--pids-limit") == "4096"
+        for flag in ("--gpus", "--cap-add=SYS_PTRACE", "--ipc=host", "HF_TOKEN"):
+            assert not any(flag in part for part in sandbox)
+        socket_mount = f"{run_dir / 'sandbox' / label}:/run/dop-sandbox"
+        mounts = [sandbox[i + 1] for i, part in enumerate(sandbox) if part == "-v"]
+        assert mounts == [f"{cli.PACKAGE_DIR}:/opt/dop/docs_over_priors:ro", socket_mount]  # no scratch volume
+        assert parsed_inner(SimpleNamespace(argv=sandbox)) == [
+            "python", "-m", "docs_over_priors.harness.sandbox_service", "--socket", "/run/dop-sandbox/sandbox.sock",
+        ]  # fmt: skip
+        assert "DOP_SANDBOX_SOCKET=/run/dop-sandbox/sandbox.sock" in scorer and socket_mount in scorer
+        assert parsed_inner(SimpleNamespace(argv=scorer))[3] == "eval"
+    assert not any("--network" in c for c in commands if c[:3] == ["docker", "run", "--rm"])
 
 
 def test_pinned_image_is_the_one_hf_jobs_use():
@@ -527,16 +571,25 @@ def test_a_secret_never_appears_in_a_printed_command_a_file_or_a_log_line(datase
         assert code == 0
     printed = "\n".join(lines) + capsys.readouterr().err
     commands = [" ".join(job.argv) for job, _, _ in runner.calls]
-    assert any("-e HF_TOKEN " in command for command in commands)  # forwarded by name only
+    commands += [" ".join(job.argv) for job, _ in runner.sandbox_calls]
     for text in (printed, *commands):
         assert TOKEN not in text and OTHER_SECRET not in text
     for path in scratch.rglob("*"):
         if path.is_file():
             data = path.read_bytes()
             assert TOKEN.encode() not in data and OTHER_SECRET.encode() not in data
-    for _job, environment, secrets in runner.calls:
-        assert environment["HF_TOKEN"] == TOKEN and "AWS_SECRET_ACCESS_KEY" not in environment
-        assert secrets == (TOKEN,)
+    assert runner.labels[0] == "prefetch"
+    for job, environment, secrets in runner.calls:
+        assert "AWS_SECRET_ACCESS_KEY" not in environment and secrets == (TOKEN,)
+        # Only the prefetch container receives the token (by name); no container that runs model code does.
+        forwarded = "HF_TOKEN" in job.argv
+        assert forwarded == (job.label == "prefetch") == ("HF_TOKEN" in environment)
+        if forwarded:
+            assert environment["HF_TOKEN"] == TOKEN and job.argv[job.argv.index("HF_TOKEN") - 1] == "-e"
+    for job, environment in runner.sandbox_calls:
+        assert "HF_TOKEN" not in job.argv and "HF_TOKEN" not in environment
+    prefetch = [line for line in lines if "anywhere.container prefetch" in line]
+    assert len(prefetch) == 1 and "--gpus" not in prefetch[0] and "-e HF_TOKEN " in prefetch[0]  # the dry run's
 
 
 def test_without_a_token_nothing_is_forwarded(dataset, scratch):
@@ -571,6 +624,14 @@ def test_a_job_past_its_timeout_is_killed_and_reported(tmp_path):
 # --- the container runner -------------------------------------------------------------------------------------------
 
 
+@pytest.fixture
+def credential_free_environ(monkeypatch):
+    """The container runner drops credential variables from os.environ; unset this process's own first, so a test only
+    ever removes what it set and monkeypatch restores everything."""
+    for name in [name for name in os.environ if is_credential(name)]:
+        monkeypatch.delenv(name)
+
+
 def fake_stage_run(monkeypatch, run_dir: Path, calls: list):
     def run(command, **kwargs):
         calls.append((command, kwargs))
@@ -585,7 +646,9 @@ def fake_stage_run(monkeypatch, run_dir: Path, calls: list):
     monkeypatch.setattr(container.subprocess, "run", run)
 
 
-def test_container_train_runs_the_hf_stage_logic_with_the_pinned_config(tmp_path, monkeypatch):
+def test_container_train_runs_the_hf_stage_logic_with_the_pinned_config(
+    tmp_path, monkeypatch, credential_free_environ
+):
     run_dir = tmp_path / "run"
     stale = run_dir / "checkpoints" / "checkpoint-999"
     stale.mkdir(parents=True)
@@ -596,7 +659,6 @@ def test_container_train_runs_the_hf_stage_logic_with_the_pinned_config(tmp_path
     fake_stage_run(monkeypatch, run_dir, calls)
     monkeypatch.setenv("HF_TOKEN", TOKEN)
     monkeypatch.setattr(container, "protect_process", lambda: None)
-    monkeypatch.setattr(container, "prefetch_base_model", lambda root: None)
     dataset = tmp_path / "in.jsonl"
     code = container.main(
         ["train", "--run-dir", str(run_dir), "--dataset", str(dataset), "--max-steps", "5", "--override", "seed=43"]
@@ -605,7 +667,7 @@ def test_container_train_runs_the_hf_stage_logic_with_the_pinned_config(tmp_path
     command, kwargs = calls[0]
     config = run_dir / "train.yaml"
     assert command == ["halo", "launch", "sft", str(config), "-n", "1", "--seed=43"]
-    assert kwargs["cwd"] == "/workspace" and "HF_TOKEN" not in kwargs["env"]
+    assert kwargs["cwd"] == "/workspace" and "HF_TOKEN" not in kwargs["env"] and "HF_TOKEN" not in os.environ
     assert kwargs["env"]["DOP_SANDBOX_CONTAINER"] == "1"
     assert kwargs["env"]["PYTHONPATH"].split(os.pathsep)[0] == str(container.SOURCE_ROOT)
     values = yaml.safe_load(config.read_text())
@@ -617,16 +679,17 @@ def test_container_train_runs_the_hf_stage_logic_with_the_pinned_config(tmp_path
     assert json.loads((run_dir / "outputs" / "training_summary.json").read_text())["checkpoint"] == "checkpoint-4"
 
 
-def test_container_eval_builds_the_evaluator_command(tmp_path, monkeypatch):
+def test_container_eval_builds_the_evaluator_command(tmp_path, monkeypatch, credential_free_environ):
     run_dir, adapter = tmp_path / "run", tmp_path / "adapter"
     adapter.mkdir()
     for name in local_stages.ADAPTER_FILES:
         (adapter / name).write_text("x")
-    calls = []
+    calls, waited = [], []
     fake_stage_run(monkeypatch, run_dir, calls)
     monkeypatch.setenv("HF_TOKEN", TOKEN)
+    monkeypatch.setenv(SERVICE_ENV, "/run/dop-sandbox/sandbox.sock")
     monkeypatch.setattr(container, "protect_process", lambda: None)
-    monkeypatch.setattr(container, "prefetch_base_model", lambda root: None)
+    monkeypatch.setattr(container, "wait_for_service", waited.append)
     code = container.main(
         [
             "eval",
@@ -650,9 +713,23 @@ def test_container_eval_builds_the_evaluator_command(tmp_path, monkeypatch):
     ]  # fmt: skip
     assert kwargs["cwd"] == container.SOURCE_ROOT and "HF_TOKEN" not in kwargs["env"]
     assert kwargs["env"]["DOP_SANDBOX_CONTAINER"] == "1"
+    # The evaluator reaches the sandbox service only after it accepts connections, through the stage environment.
+    assert waited == ["/run/dop-sandbox/sandbox.sock"] == [kwargs["env"][SERVICE_ENV]]
 
 
-def test_container_eval_refuses_an_incomplete_adapter_and_a_missing_label(tmp_path, monkeypatch):
+def test_container_eval_refuses_to_score_without_a_sandbox_service(tmp_path, monkeypatch, credential_free_environ):
+    calls = []
+    fake_stage_run(monkeypatch, tmp_path, calls)
+    monkeypatch.delenv(SERVICE_ENV, raising=False)
+    monkeypatch.setattr(container, "protect_process", lambda: None)
+    with pytest.raises(ValueError, match=SERVICE_ENV):
+        container.main(["eval", "--run-dir", str(tmp_path), "--out", "o.json", "--", "--seeds", "0"])
+    assert calls == []
+
+
+def test_container_eval_refuses_an_incomplete_adapter_and_a_missing_label(
+    tmp_path, monkeypatch, credential_free_environ
+):
     monkeypatch.setattr(container, "protect_process", lambda: None)
     adapter = tmp_path / "adapter"
     adapter.mkdir()
@@ -666,15 +743,17 @@ def test_container_eval_refuses_an_incomplete_adapter_and_a_missing_label(tmp_pa
         container.main([*base, "--", "--seeds", "0"])
 
 
-def test_prefetch_uses_the_token_once_and_hides_it_from_children(tmp_path, monkeypatch):
+def test_prefetch_is_its_own_stage_and_needs_the_token(tmp_path, monkeypatch):
     seen = {}
     fake = SimpleNamespace(snapshot_download=lambda *args, **kwargs: seen.update(args=args, kwargs=kwargs))
     monkeypatch.setitem(sys.modules, "huggingface_hub", fake)
+    monkeypatch.setattr(container, "protect_process", lambda: None)
     monkeypatch.delenv("HF_TOKEN", raising=False)
-    container.prefetch_base_model(tmp_path)
-    assert seen == {}  # no token: the public model downloads anonymously inside the stage
+    with pytest.raises(ValueError, match="HF_TOKEN"):
+        container.main(["prefetch", "--run-dir", str(tmp_path)])
+    assert seen == {}  # without a token the pipeline starts no prefetch container at all
     monkeypatch.setenv("HF_TOKEN", TOKEN)
-    container.prefetch_base_model(tmp_path)
+    assert container.main(["prefetch", "--run-dir", str(tmp_path)]) == 0
     assert seen["args"] == (BASE_MODEL,) and seen["kwargs"]["token"] == TOKEN
     assert seen["kwargs"]["cache_dir"] == tmp_path / "hf" / "hub"
     assert "HF_TOKEN" not in os.environ

@@ -20,6 +20,7 @@ from pathlib import Path
 from docs_over_priors.harness import numpy_surface, pandas_surface, wire
 from docs_over_priors.harness.containment import IS_WINDOWS, run_contained_process, unframe_result
 from docs_over_priors.harness.containment import CappedReader as CappedReader
+from docs_over_priors.harness.environment import build_untrusted_environment
 from docs_over_priors.harness.expectations import DEFAULT_ENTRY_POINT
 from docs_over_priors.harness.screening import ALLOWED_IMPORTS, OPT_IN_IMPORTS
 
@@ -28,6 +29,9 @@ DEFAULT_MEMORY_BYTES = 512 * 1024 * 1024
 MAX_RESULT_BYTES = 1024 * 1024
 MAX_STDERR_BYTES = 4096
 MAX_DETAIL_CHARS = 300
+# The PYTHON* variables the child's interpreter reads (no -E, see `_command`); the hash seed is pinned so candidate
+# behaviour that depends on set order is repeatable.
+CHILD_ENVIRONMENT = {"PYTHONHASHSEED": "0", "PYTHONUTF8": "1"}
 
 
 RAN = "ran"
@@ -165,16 +169,17 @@ def _pandas_request(imports: tuple[str, ...]) -> dict | None:
     return {"directory": pandas_directory(), "names": sorted(pandas_surface.ALLOWED_NAMES)}
 
 
-def _clean_environment(numpy: bool = False) -> dict[str, str]:
-    # The only PYTHON* variables the child sees, so the interpreter must read them: no -E (see _command).
-    # The hash seed is pinned so candidate behavior that depends on set order is repeatable.
-    environment = {"PYTHONHASHSEED": "0", "PYTHONUTF8": "1"}
+def child_environment(numpy: bool = False) -> dict[str, str]:
+    """The child's whole environment, built from `CHILD_ENVIRONMENT` and never inherited, so no credential of the
+    parent reaches it. No PATH, TMPDIR or locale: the child starts no program and opens no file, and the C locale in
+    UTF-8 mode keeps results independent of the host."""
+    environment = dict(CHILD_ENVIRONMENT)
     if numpy:
         environment.update(numpy_surface.THREAD_ENVIRONMENT)
     if IS_WINDOWS:
         # Python cannot start on Windows without it; it holds no secret.
         environment["SYSTEMROOT"] = os.environ.get("SYSTEMROOT", r"C:\Windows")
-    return environment
+    return build_untrusted_environment(environment)
 
 
 def _command() -> list[str]:
@@ -189,7 +194,7 @@ def _execute(workdir: str, request: bytes, nonce: str, limits: SandboxLimits, ex
         _command(),
         request,
         cwd=workdir,
-        env=_clean_environment(numpy),
+        env=child_environment(numpy),
         memory_bytes=limits.memory_bytes,
         cpu_seconds=limits.cpu_seconds,
         timeout_seconds=limits.timeout_seconds,

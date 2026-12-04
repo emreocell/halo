@@ -1,7 +1,15 @@
-"""Run stages and publish their artifacts from a Halo container."""
+"""Run a stage and publish its artifacts from a Halo container, in three processes the bootstrap starts in turn.
 
+`prepare` downloads the request and every input with HF_TOKEN; `run` executes the stage from an environment that
+holds no credential and touches no Hub API; `publish` uploads the outputs with HF_TOKEN. HF Jobs runs one container
+with network access, so model-written code cannot be cut off from the network here; instead the eval stage scores it
+as `nobody` and refuses to start while a process environment it can read holds a credential.
+"""
+
+import argparse
 import ctypes
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -10,7 +18,9 @@ from time import monotonic
 
 from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 
-from docs_over_priors.hf_jobs.bootstrap import PR_SET_DUMPABLE
+from docs_over_priors.harness.containment import SANDBOX_UID_ENV, UNPRIVILEGED_UID
+from docs_over_priors.harness.environment import drop_credentials, verify_credentials_unreachable
+from docs_over_priors.hf_jobs.bootstrap import PR_SET_DUMPABLE, STATUS_FILE
 from docs_over_priors.hf_jobs.local_stages import (
     ADAPTER_FILES,
     build_eval_command,
@@ -19,6 +29,9 @@ from docs_over_priors.hf_jobs.local_stages import (
     write_json,
 )
 from docs_over_priors.hf_jobs.stages import BASE_MODEL, HALO_WORKSPACE, build_artifact_uri
+
+PLAN_FILE = "plan.json"
+MINIMUM_DISK_GIB = {"train": 50, "merge": 50, "eval": 25, "sample": 25}
 
 
 def fetch_input(repo_id: str, prefix: str, revision: str, filename: str) -> Path:
@@ -52,51 +65,80 @@ def preflight(root: Path, min_disk_gib: int, *, gpu: bool) -> None:
         )
 
 
-def evaluate(root: Path, destination: Path, options: dict, repo_id: str, revision: str) -> int:
+def prepare_eval(root: Path, options: dict, repo_id: str, revision: str) -> dict:
     model = options["model"]
     if options["workspace_model"]:
         model = str(fetch_directory(repo_id, revision, model, root / "input"))
     elif model != BASE_MODEL and HfApi().repo_info(model, repo_type="model").private:
         model = snapshot_download(model, ignore_patterns=["consolidated*.safetensors"])
     adapter = fetch_adapter(repo_id, revision, options["adapter"], root / "input") if options["adapter"] else None
+    return {
+        "model": model,
+        "adapter": str(adapter) if adapter is not None else None,
+        "adapter_label": build_artifact_uri(repo_id, options["adapter"]) if adapter is not None else None,
+        "arguments": options["arguments"],
+        "save_completions": options["save_completions"],
+    }
+
+
+def scoring_environment(root: Path) -> dict[str, str]:
+    """The evaluator's environment, with every sandbox child dropped to an unprivileged user: as root a candidate
+    could read a root process's environment or rewrite the bundled source the token-holding publish phase imports.
+    Raises unless this process is root, since only root can drop a child to another user."""
+    if os.geteuid() != 0:
+        raise RuntimeError("the eval stage runs its sandbox children as an unprivileged user, so it must run as root")
+    # The bootstrap's private job folder: the children read their runner from its source tree.
+    root.chmod(0o755)
+    return stage_environment(root) | {SANDBOX_UID_ENV: str(UNPRIVILEGED_UID)}
+
+
+def evaluate(root: Path, destination: Path, plan: dict) -> int:
+    """Run the evaluator, which scores model-written code in its sandbox children; the exit code is the evaluator's."""
+    verify_credentials_unreachable()
+    env = scoring_environment(root)
     command = build_eval_command(
-        model,
+        plan["model"],
         destination / "result.json",
-        options["arguments"],
-        adapter=adapter,
-        adapter_label=build_artifact_uri(repo_id, options["adapter"]) if adapter is not None else None,
-        completions_out=destination / "completions.jsonl" if options["save_completions"] else None,
+        plan["arguments"],
+        adapter=Path(plan["adapter"]) if plan["adapter"] is not None else None,
+        adapter_label=plan["adapter_label"],
+        completions_out=destination / "completions.jsonl" if plan["save_completions"] else None,
     )
-    return subprocess.run(command, cwd=root / "source", env=stage_environment(root), check=False).returncode
+    return subprocess.run(command, cwd=root / "source", env=env, check=False).returncode
 
 
-def sample(root: Path, destination: Path, options: dict, repo_id: str, prefix: str, revision: str) -> None:
-    input_path = fetch_input(repo_id, prefix, revision, "input.jsonl")
+def prepare_sample(root: Path, options: dict, repo_id: str, prefix: str, revision: str) -> dict:
+    model, adapter = options.get("model"), options.get("adapter")
+    return {
+        "input": str(fetch_input(repo_id, prefix, revision, "input.jsonl")),
+        "model": str(fetch_directory(repo_id, revision, model, root / "input")) if model else None,
+        "adapter": str(fetch_adapter(repo_id, revision, adapter, root / "input")) if adapter else None,
+        "arguments": options["arguments"],
+    }
+
+
+def sample(root: Path, destination: Path, plan: dict) -> None:
     command = [
         sys.executable,
         "-m",
         "docs_over_priors.hf_jobs.sampling",
-        str(input_path),
+        plan["input"],
         str(destination / "completions.jsonl"),
-        *options["arguments"],
+        *plan["arguments"],
     ]
-    if model := options.get("model"):
-        model_path = fetch_directory(repo_id, revision, model, root / "input")
-        command += ["--model", str(model_path)]
-    if adapter := options.get("adapter"):
-        adapter_path = fetch_adapter(repo_id, revision, adapter, root / "input")
-        command += ["--adapter", str(adapter_path)]
+    for kind in ("model", "adapter"):
+        if plan[kind] is not None:
+            command += [f"--{kind}", plan[kind]]
     subprocess.run(command, cwd=root / "source", env=stage_environment(root), check=True)
 
 
-def merge(root: Path, destination: Path, options: dict, repo_id: str, revision: str) -> None:
-    adapter = fetch_adapter(repo_id, revision, options["adapter"], root / "input")
+def merge(root: Path, destination: Path, plan: dict) -> None:
     started = monotonic()
     subprocess.run(
         [
             sys.executable,
             "scripts/after_training/merge_peft_adapters.py",
-            f"--adapter_dir={adapter}",
+            f"--adapter_dir={plan['adapter']}",
             f"--output_dir={destination / 'model'}",
             "--device_map=cpu",
         ],
@@ -107,36 +149,81 @@ def merge(root: Path, destination: Path, options: dict, repo_id: str, revision: 
     write_json(destination / "merge_summary.json", {"wall_seconds": round(monotonic() - started, 1)})
 
 
-def main() -> None:
-    repo_id, prefix, revision, directory = sys.argv[1:]
-    if ctypes.CDLL(None).prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
-        raise RuntimeError("Could not protect the job transfer process")
-    root = Path(directory)
+def prepare(repo_id: str, prefix: str, revision: str, root: Path) -> None:
+    """Check the host, download the stage's inputs and write the plan the run phase follows."""
     request = json.loads(fetch_input(repo_id, prefix, revision, "request.json").read_text(encoding="utf-8"))
     stage, options = request["stage"], request["options"]
-    minimum_disk = {"train": 50, "merge": 50, "eval": 25, "sample": 25}
-    preflight(root, minimum_disk[stage], gpu=stage != "merge")
+    preflight(root, MINIMUM_DISK_GIB[stage], gpu=stage != "merge")
+    if stage == "eval":
+        inputs = prepare_eval(root, options, repo_id, revision)
+    elif stage == "merge":
+        inputs = {"adapter": str(fetch_adapter(repo_id, revision, options["adapter"], root / "input"))}
+    elif stage == "train":
+        inputs = {"dataset": str(fetch_input(repo_id, prefix, revision, "input.jsonl")), "options": options}
+    else:
+        inputs = prepare_sample(root, options, repo_id, prefix, revision)
+    write_json(root / PLAN_FILE, {"stage": stage, "inputs": inputs})
+
+
+def run(root: Path) -> int:
+    """Run the planned stage into `root/outputs` and record its exit code; a stage that fails before it has one raises
+    and records nothing, so nothing is published."""
+    drop_credentials()
+    plan = json.loads((root / PLAN_FILE).read_text(encoding="utf-8"))
+    stage, inputs = plan["stage"], plan["inputs"]
     destination = root / "outputs"
     destination.mkdir()
     returncode = 0
     if stage == "eval":
-        returncode = evaluate(root, destination, options, repo_id, revision)
+        returncode = evaluate(root, destination, inputs)
     elif stage == "merge":
-        merge(root, destination, options, repo_id, revision)
+        merge(root, destination, inputs)
     elif stage == "train":
-        train(root, destination, options, fetch_input(repo_id, prefix, revision, "input.jsonl"))
-    elif stage == "sample":
-        sample(root, destination, options, repo_id, prefix, revision)
-    if not returncode or any(destination.iterdir()):
-        api = HfApi()
-        if not api.repo_info(repo_id, repo_type="dataset").private:
-            raise RuntimeError("Workspace must be private to publish job artifacts")
-        api.upload_folder(
-            repo_id=repo_id, repo_type="dataset", folder_path=destination, path_in_repo=f"{prefix}/outputs"
-        )
-    if returncode:
-        raise SystemExit(returncode)
+        train(root, destination, inputs["options"], Path(inputs["dataset"]))
+    else:
+        sample(root, destination, inputs)
+    write_json(root / STATUS_FILE, {"returncode": returncode})
+    return returncode
+
+
+def publish(repo_id: str, prefix: str, root: Path) -> None:
+    """Upload the outputs of a run that recorded its exit code: all of a finished one, a failed eval's partial result."""
+    returncode = json.loads((root / STATUS_FILE).read_text(encoding="utf-8"))["returncode"]
+    destination = root / "outputs"
+    if returncode and not any(destination.iterdir()):
+        return
+    api = HfApi()
+    if not api.repo_info(repo_id, repo_type="dataset").private:
+        raise RuntimeError("Workspace must be private to publish job artifacts")
+    api.upload_folder(repo_id=repo_id, repo_type="dataset", folder_path=destination, path_in_repo=f"{prefix}/outputs")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="python -m docs_over_priors.hf_jobs.worker", description=__doc__)
+    phases = parser.add_subparsers(dest="phase", required=True)
+    for name, workspace in (("prepare", True), ("run", False), ("publish", True)):
+        phase = phases.add_parser(name)
+        if workspace:
+            phase.add_argument("repo_id")
+            phase.add_argument("prefix")
+        if name == "prepare":
+            phase.add_argument("revision")
+        phase.add_argument("root", type=Path)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if ctypes.CDLL(None).prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
+        raise RuntimeError("Could not protect the job transfer process")
+    if args.phase == "prepare":
+        prepare(args.repo_id, args.prefix, args.revision, args.root)
+    elif args.phase == "run":
+        return run(args.root)
+    else:
+        publish(args.repo_id, args.prefix, args.root)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

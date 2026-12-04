@@ -18,12 +18,16 @@ from docs_over_priors.anywhere.docker import (
     INPUT_ROOT,
     PACKAGE_ROOT,
     PULL_TIMEOUT_SECONDS,
+    SANDBOX_SOCKET_ROOT,
     DockerConfig,
     Job,
     Mount,
     Runner,
+    build_logs_command,
     build_pull_command,
+    build_remove_command,
     build_run_command,
+    build_sandbox_command,
     format_command,
 )
 from docs_over_priors.anywhere.evals import (
@@ -32,6 +36,7 @@ from docs_over_priors.anywhere.evals import (
     build_side_effect_arguments,
 )
 from docs_over_priors.anywhere.preflight import Host, PreflightError, run_preflight
+from docs_over_priors.harness.containment import SERVICE_ENV
 from docs_over_priors.modal.experiment_errors import StepFailed
 from docs_over_priors.modal.experiment_workspace import Workspace, file_digest, validate_name, validate_results_dir
 from docs_over_priors.recipes import require_recipe
@@ -42,6 +47,11 @@ ADAPTER_FILES = ("adapter_config.json", "adapter_model.safetensors", "trainer_st
 CONTAINER_MODULE = "docs_over_priors.anywhere.container"
 DRY_RUN_TOKEN = "dry-run"
 TOKEN_LENGTH = 16
+PREFETCH_LABEL = "prefetch"
+SANDBOX_SUFFIX = "-sandbox"
+SANDBOX_SOCKET = SANDBOX_SOCKET_ROOT / "sandbox.sock"
+# `docker run -d`, `docker logs` and `docker rm -f` return once the daemon has acted.
+SANDBOX_CONTROL_TIMEOUT_SECONDS = 300
 
 
 @dataclass(frozen=True)
@@ -152,8 +162,9 @@ class Pipeline:
         self.settings = settings
         self.runner = runner
         self.host = host if host is not None else Host()
-        self.environment = dict(environment or {}) | dict(secrets or {})
-        self.secret_values = tuple((secrets or {}).values())
+        self.secrets = dict(secrets or {})
+        self.environment = {name: value for name, value in (environment or {}).items() if name not in self.secrets}
+        self.secret_values = tuple(self.secrets.values())
         self.say = say
         self.scratch = settings.scratch.resolve()
         try:
@@ -188,10 +199,16 @@ class Pipeline:
     def container_name(self, label: str) -> str:
         return f"dop-anywhere-{self.settings.run_name}-{label}"
 
+    @property
+    def does_prefetch(self) -> bool:
+        """A secret to forward means the base model is fetched with it, in a container of its own."""
+        return bool(self.settings.docker.forwarded)
+
     def container_names(self) -> list[str]:
-        labels = ["train"] if self.does_train else []
+        labels = [PREFETCH_LABEL] if self.does_prefetch else []
+        labels += ["train"] if self.does_train else []
         if self.does_evaluate:
-            labels += [run.label for run in self.eval_runs()]
+            labels += [label for run in self.eval_runs() for label in (run.label, run.label + SANDBOX_SUFFIX)]
             if self.settings.evaluate_base:
                 labels += [f"compare-{name}" for name, _, _ in self.comparisons()]
         return [self.container_name(label) for label in labels]
@@ -216,6 +233,17 @@ class Pipeline:
         if not self.image_present():
             pull = build_pull_command(settings.docker.image)
             self.execute(Job("pull", tuple(pull), self.run_dir / "logs" / "pull.log", PULL_TIMEOUT_SECONDS))
+        if self.does_prefetch:
+            self.prefetch()
+
+    def prefetch(self) -> None:
+        """Download the base model into the run's cache in the only container that receives the secrets: it runs no
+        model-written code, and the train and eval containers never hold a credential."""
+        inner = ["python", "-m", CONTAINER_MODULE, "prefetch", "--run-dir", str(self.run_dir)]
+        job = self.build_job(
+            PREFETCH_LABEL, None, inner, PULL_TIMEOUT_SECONDS, self.build_mounts(), forward_secrets=True
+        )
+        self.execute(job, forward_secrets=True)
 
     def image_present(self) -> bool:
         if self.settings.dry_run:
@@ -226,12 +254,14 @@ class Pipeline:
             return False
         return True
 
-    def execute(self, job: Job) -> None:
-        """Print the command in a dry run, otherwise run it; a nonzero exit raises StepFailed."""
+    def execute(self, job: Job, *, forward_secrets: bool = False) -> None:
+        """Print the command in a dry run, otherwise run it, with the secrets in docker's environment only when
+        `forward_secrets`; a nonzero exit raises StepFailed."""
         if self.settings.dry_run:
             self.say(format_command(job.argv))
             return
-        code = self.runner(job, self.environment, self.secret_values)
+        environment = self.environment | self.secrets if forward_secrets else self.environment
+        code = self.runner(job, environment, self.secret_values)
         if code:
             raise StepFailed(f"{job.label} exited with code {code}; see {job.log}")
 
@@ -242,11 +272,13 @@ class Pipeline:
         """The marker token of a step: a fingerprint of the image and the inputs it names."""
         return fingerprint({"image": self.settings.docker.image, **parts})
 
+    def package_mount(self) -> Mount:
+        return Mount(str(self.settings.package_dir), str(PACKAGE_ROOT / "docs_over_priors"))
+
     def build_mounts(self, *extra: Mount) -> list[Mount]:
         """The scratch volume at its own path (container paths equal host paths), the source package, `extra`."""
         scratch = str(self.scratch)
-        package = Mount(str(self.settings.package_dir), str(PACKAGE_ROOT / "docs_over_priors"))
-        return [Mount(scratch, scratch, read_only=False), package, *extra]
+        return [Mount(scratch, scratch, read_only=False), self.package_mount(), *extra]
 
     def mount_input(self, path: Path, container_name: str, mounts: list[Mount]) -> str:
         """The in-container path of `path`: itself under the scratch volume, else a read-only mount of it."""
@@ -257,11 +289,58 @@ class Pipeline:
         return inside
 
     def build_job(
-        self, label: str, gpu: int | None, inner: list[str], timeout: int, mounts: list[Mount], prefix: str = ""
+        self,
+        label: str,
+        gpu: int | None,
+        inner: list[str],
+        timeout: int,
+        mounts: list[Mount],
+        prefix: str = "",
+        *,
+        environment: Mapping[str, str] | None = None,
+        forward_secrets: bool = False,
     ) -> Job:
         name = self.container_name(label)
-        argv = build_run_command(self.settings.docker, name=name, gpu=gpu, mounts=mounts, inner=inner)
+        argv = build_run_command(
+            self.settings.docker,
+            name=name,
+            gpu=gpu,
+            mounts=mounts,
+            inner=inner,
+            environment=environment,
+            forward_secrets=forward_secrets,
+        )
         return Job(label, tuple(argv), self.run_dir / "logs" / f"{label}.log", timeout, name, prefix)
+
+    def sandbox_socket_mount(self, label: str) -> Mount:
+        """The folder that holds the sandbox socket of evaluation `label`, as both of its containers mount it."""
+        folder = self.run_dir / "sandbox" / label
+        if not self.settings.dry_run:
+            folder.mkdir(parents=True, exist_ok=True)
+            # The service runs as `nobody` and must create its socket in a folder the operator owns.
+            folder.chmod(0o777)
+        return Mount(str(folder), str(SANDBOX_SOCKET_ROOT), read_only=False)
+
+    def start_sandbox(self, label: str, socket_mount: Mount) -> None:
+        """Start the sandbox service of evaluation `label` detached."""
+        name = self.container_name(label + SANDBOX_SUFFIX)
+        mounts = [self.package_mount(), socket_mount]
+        argv = build_sandbox_command(self.settings.docker, name=name, mounts=mounts, socket=str(SANDBOX_SOCKET))
+        log = self.run_dir / "logs" / f"{label}{SANDBOX_SUFFIX}.log"
+        self.execute(Job(label + SANDBOX_SUFFIX, tuple(argv), log, SANDBOX_CONTROL_TIMEOUT_SECONDS))
+
+    def stop_sandbox(self, label: str) -> None:
+        """Save the sandbox service's output to its log, then remove its container. A failure here is reported, not
+        raised, so the evaluation's own outcome stays the one the step reports."""
+        name = self.container_name(label + SANDBOX_SUFFIX)
+        log = self.run_dir / "logs" / f"{label}{SANDBOX_SUFFIX}.log"
+        for action, argv in (("logs", build_logs_command(name)), ("stop", build_remove_command(name))):
+            try:
+                self.execute(
+                    Job(f"{label}{SANDBOX_SUFFIX}-{action}", tuple(argv), log, SANDBOX_CONTROL_TIMEOUT_SECONDS)
+                )
+            except StepFailed as error:
+                self.say(f"sandbox {name}: {error}")
 
     def train(self) -> None:
         settings = self.settings
@@ -339,8 +418,21 @@ class Pipeline:
         def action() -> None:
             gpu = slots.get()
             try:
-                job = self.build_job(run.label, gpu, inner, settings.eval_timeout, mounts, f"[{run.label}] ")
-                self.execute(job)
+                socket_mount = self.sandbox_socket_mount(run.label)
+                try:
+                    self.start_sandbox(run.label, socket_mount)
+                    job = self.build_job(
+                        run.label,
+                        gpu,
+                        inner,
+                        settings.eval_timeout,
+                        [*mounts, socket_mount],
+                        f"[{run.label}] ",
+                        environment={SERVICE_ENV: str(SANDBOX_SOCKET)},
+                    )
+                    self.execute(job)
+                finally:
+                    self.stop_sandbox(run.label)
             finally:
                 slots.put(gpu)
 
