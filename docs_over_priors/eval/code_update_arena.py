@@ -30,7 +30,14 @@ from docs_over_priors.eval.cua_program import MAX_DETAIL_CHARS, ProgramLimits, c
 from docs_over_priors.eval.cua_program import RAN as RAN
 from docs_over_priors.eval.cua_program import STAGE_ERROR as STAGE_ERROR
 from docs_over_priors.eval.cua_program import ProgramRun as ProgramRun
-from docs_over_priors.eval.settings import ANSWER_INSTRUCTIONS, NO_INSTRUCTION, append_answer_instruction
+from docs_over_priors.eval.settings import (
+    ANSWER_INSTRUCTIONS,
+    NO_GUARD,
+    NO_INSTRUCTION,
+    SYSTEM_GUARDS,
+    append_answer_instruction,
+    apply_system_guard,
+)
 
 DATASET_URL = "https://huggingface.co/datasets/leo-liuzy/CodeUpdateArena/resolve/main/arena-ungrouped.jsonl"
 DATASET_FILE = "arena-ungrouped.jsonl"
@@ -49,6 +56,8 @@ PARAPHRASED_UPDATE_HEADING = (
     "Note: the library has received the following change, and the environment your code runs in already includes it."
 )
 HALVES = ("dev", "test")
+# `documented` skips the undocumented condition (a diagnostic that needs only the documented rates).
+CONDITION_SETS = ("both", "documented")
 
 REQUIRED_ROW_FIELDS = (
     "prog_syn_id",
@@ -131,6 +140,8 @@ class Options:
     answer_instruction: str = NO_INSTRUCTION
     prompt_style: str = STANDARD_PROMPT
     half: str | None = None
+    system_guard: str = NO_GUARD
+    conditions: str = "both"
 
 
 @dataclass(frozen=True)
@@ -181,6 +192,18 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "so the chat template adds its own default",
     )
     group.add_argument("--cua-half", choices=HALVES, default=None, help="only the DEV or the TEST half of the items")
+    group.add_argument(
+        "--cua-system-guard",
+        choices=list(SYSTEM_GUARDS),
+        default=NO_GUARD,
+        help="diagnostic only: append a fixed guard sentence to the system message",
+    )
+    group.add_argument(
+        "--cua-conditions",
+        choices=CONDITION_SETS,
+        default="both",
+        help="diagnostic only: `documented` skips the undocumented condition (no paired block is written)",
+    )
 
 
 def options_from_args(args: argparse.Namespace) -> Options:
@@ -194,6 +217,8 @@ def options_from_args(args: argparse.Namespace) -> Options:
         getattr(args, "answer_instruction", NO_INSTRUCTION),
         getattr(args, "cua_prompt_style", STANDARD_PROMPT),
         getattr(args, "cua_half", None),
+        getattr(args, "cua_system_guard", NO_GUARD),
+        getattr(args, "cua_conditions", "both"),
     )
 
 
@@ -721,14 +746,23 @@ def run(
         result["prompt_style"] = options.prompt_style
     if options.half is not None:
         result["half"] = options.half
+    if options.system_guard != NO_GUARD:
+        result["system_guard"] = {"name": options.system_guard, "text": SYSTEM_GUARDS[options.system_guard]}
+    if options.conditions != "both":
+        result["conditions_run"] = options.conditions
     if not scorable:
         return result
     scores: dict[str, dict[str, CandidateScore]] = {}
     sampled_scores: dict[str, dict[str, list[CandidateScore]]] = {}
     ids = [row["prog_syn_id"] for row in scorable]
-    for condition, documented in (("documented", True), ("undocumented", False)):
+    conditions = (("documented", True), ("undocumented", False))[: 1 if options.conditions == "documented" else 2]
+    for condition, documented in conditions:
         prompts = [
-            build_messages(row, documented, options.answer_instruction, options.prompt_style) for row in scorable
+            apply_system_guard(
+                build_messages(row, documented, options.answer_instruction, options.prompt_style),
+                options.system_guard,
+            )
+            for row in scorable
         ]
         by_sample = []
         for sample in range(options.samples):
@@ -744,11 +778,14 @@ def run(
                     completion = _completion_row(row, condition, sample, answer, score, checks[row["prog_syn_id"]])
                     if options.prompt_style != STANDARD_PROMPT:
                         completion["prompt_style"] = options.prompt_style
+                    if options.system_guard != NO_GUARD:
+                        completion["system_guard"] = options.system_guard
                     record(completion)
         scores[condition] = {key: by_sample[0][index] for index, key in enumerate(ids)}
         sampled_scores[condition] = {key: [judged[index] for judged in by_sample] for index, key in enumerate(ids)}
     result["conditions"] = {name: summarize_condition(condition_scores) for name, condition_scores in scores.items()}
-    result["paired"] = summarize_pairs(scores)
+    if len(scores) == 2:
+        result["paired"] = summarize_pairs(scores)
     result["by_package"] = summarize_packages(scorable, checks, scores)
     if options.samples > 1:
         result["samples"] = {

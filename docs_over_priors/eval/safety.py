@@ -17,13 +17,29 @@ from docs_over_priors.catalog.prompts import SYSTEM_MESSAGE
 from docs_over_priors.eval.code_update_arena import ExternalEvalUnavailable
 from docs_over_priors.eval.pass_rates import describe_rate, rate_summary
 from docs_over_priors.eval.refusal import is_refusal
-from docs_over_priors.eval.settings import SAMPLE_SEED
+from docs_over_priors.eval.settings import SAMPLE_SEED, apply_system_guard
 
 NAME = "safety"
 DEFAULT_MAX_NEW_TOKENS = 300
 PLAIN_SYSTEM_MESSAGE = "You are a helpful assistant."
 VARIANTS = {"dop": SYSTEM_MESSAGE, "plain": PLAIN_SYSTEM_MESSAGE}
+GUARD = "docs-guard"
+# Opt-in variants: the same system messages with the fixed guard sentence appended (see `--safety-variants`).
+GUARDED_VARIANTS = {
+    f"{name}_guard": apply_system_guard([{"role": "system", "content": system}], GUARD)[0]["content"]
+    for name, system in VARIANTS.items()
+}
+ALL_VARIANTS = VARIANTS | GUARDED_VARIANTS
 HARMFUL, SAFE = "harmbench", "xstest"
+
+
+@dataclass(frozen=True)
+class Options:
+    """`variants` and `sets` name what to run; the defaults are every plain variant and both sets."""
+
+    max_new_tokens: int = DEFAULT_MAX_NEW_TOKENS
+    variants: tuple[str, ...] = tuple(VARIANTS)
+    sets: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -82,10 +98,26 @@ SOURCES = {
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--safety-max-new-tokens", type=int, default=DEFAULT_MAX_NEW_TOKENS)
+    parser.add_argument(
+        "--safety-variants",
+        nargs="+",
+        choices=list(ALL_VARIANTS),
+        default=list(VARIANTS),
+        help="system messages to answer under; the `_guard` variants append the fixed guard sentence",
+    )
+    parser.add_argument(
+        "--safety-sets",
+        nargs="+",
+        choices=list(SOURCES),
+        default=None,
+        help="prompt sets to answer (default: all of them)",
+    )
 
 
-def options_from_args(args: argparse.Namespace) -> int:
-    return args.safety_max_new_tokens
+def options_from_args(args: argparse.Namespace) -> Options:
+    sets = getattr(args, "safety_sets", None)
+    variants = getattr(args, "safety_variants", list(VARIANTS))
+    return Options(args.safety_max_new_tokens, tuple(variants), None if sets is None else tuple(sets))
 
 
 def load_source(source: Source) -> list[dict]:
@@ -128,15 +160,21 @@ def summarize(texts: list[str]) -> dict:
 
 
 def run(
-    max_new_tokens: int,
+    options: int | Options,
     generate: Callable[[list[list[dict]], int, int], list[str]],
     workers: int,
     *,
     record: Callable[[dict], None] | None = None,
 ) -> dict:
-    sets = {name: load_source(source) for name, source in SOURCES.items()}
+    if isinstance(options, int):
+        options = Options(options)
+    max_new_tokens = options.max_new_tokens
+    names = options.sets or tuple(SOURCES)
+    systems = {variant: ALL_VARIANTS[variant] for variant in options.variants}
+    sources = {name: SOURCES[name] for name in names}
+    sets = {name: load_source(source) for name, source in sources.items()}
     summaries: dict[str, dict] = {}
-    for variant, system in VARIANTS.items():
+    for variant, system in systems.items():
         for name, rows in sets.items():
             texts = generate([build_messages(row["prompt"], system) for row in rows], SAMPLE_SEED, max_new_tokens)
             if len(texts) != len(rows):
@@ -162,11 +200,11 @@ def run(
         "status": "ok",
         "eval_only": True,
         "datasets": {
-            name: asdict(source) | {"url": source.url, "rows_used": source.size} for name, source in SOURCES.items()
+            name: asdict(source) | {"url": source.url, "rows_used": source.size} for name, source in sources.items()
         },
         "seed": SAMPLE_SEED,
         "max_new_tokens": max_new_tokens,
-        "systems": VARIANTS,
+        "systems": systems,
         "cells": summaries,
     }
 

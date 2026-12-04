@@ -45,6 +45,7 @@ from docs_over_priors.eval import (
     humaneval,
     libevol,
     mbpp_test,
+    planted,
     safety,
 )
 from docs_over_priors.eval.breakdown import Rate, pooled
@@ -56,6 +57,7 @@ from docs_over_priors.eval.settings import (
     DEFAULT_MAX_NEW_TOKENS,
     DEFAULT_SEEDS,
     DEFAULT_TEMPERATURE,
+    NO_GUARD,
     NO_INSTRUCTION,
     append_answer_instruction,
 )
@@ -74,6 +76,8 @@ EXTERNAL_EVALS = {
     libevol.NAME: libevol,
     safety.NAME: safety,
 }
+# Opt-in diagnostics: named with `--external` like the others, but part of no recipe's benchmark set.
+DIAGNOSTIC_EXTERNALS = {planted.NAME: planted}
 # The externals whose prompts take `--answer-instruction`; the others are refused rather than silently unchanged.
 INSTRUCTED_EXTERNALS = frozenset({"code_update_arena"})
 EXTERNAL_UNAVAILABLE_EXIT_CODE = 3
@@ -175,9 +179,10 @@ class ExternalNames(argparse.Action):
 
     def __call__(self, parser, namespace, values, option_string=None):
         names = [name for name in re.split(r"[,\s]+", values) if name]
-        unknown = [name for name in names if name not in EXTERNAL_EVALS]
+        known = EXTERNAL_EVALS | DIAGNOSTIC_EXTERNALS
+        unknown = [name for name in names if name not in known]
         if unknown or not names:
-            parser.error(f"argument {option_string}: choose from {', '.join(sorted(EXTERNAL_EVALS))}, not {values!r}")
+            parser.error(f"argument {option_string}: choose from {', '.join(sorted(known))}, not {values!r}")
         chosen = list(getattr(namespace, self.dest))
         setattr(namespace, self.dest, chosen + [name for name in dict.fromkeys(names) if name not in chosen])
 
@@ -247,7 +252,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         action=ExternalNames,
         default=[],
         help=(
-            f"also run evaluation-only benchmarks, comma-separated or repeated: {', '.join(sorted(EXTERNAL_EVALS))}"
+            "also run evaluation-only benchmarks, comma-separated or repeated: "
+            + ", ".join(sorted(EXTERNAL_EVALS | DIAGNOSTIC_EXTERNALS))
         ),
     )
     parser.add_argument("--external-only", action="store_true", help="skip all synthetic Docs-over-Priors slices")
@@ -260,15 +266,23 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     faithqa.add_arguments(parser)
     libevol.add_arguments(parser)
     safety.add_arguments(parser)
+    planted.add_arguments(parser)
     args = parser.parse_args(argv)
     uninstructed = [name for name in args.external if name not in INSTRUCTED_EXTERNALS]
     if args.answer_instruction != NO_INSTRUCTION and uninstructed:
         parser.error(f"--answer-instruction does not apply to --external {', '.join(uninstructed)}")
     if args.external_only and not args.external:
         parser.error("--external-only needs --external")
-    cua_diagnostic = args.cua_prompt_style != code_update_arena.STANDARD_PROMPT or args.cua_half is not None
+    cua_diagnostic = (
+        args.cua_prompt_style != code_update_arena.STANDARD_PROMPT
+        or args.cua_half is not None
+        or args.cua_system_guard != NO_GUARD
+        or args.cua_conditions != "both"
+    )
     if cua_diagnostic and "code_update_arena" not in args.external:
-        parser.error("--cua-prompt-style and --cua-half need --external code_update_arena")
+        parser.error(
+            "--cua-prompt-style, --cua-half, --cua-system-guard and --cua-conditions need --external code_update_arena"
+        )
     if not 1 <= args.gsm8k_n <= gsm8k.DATASET.size:
         parser.error(f"--gsm8k-n must be between 1 and {gsm8k.DATASET.size}")
     if not 1 <= args.faithqa_n <= faithqa.POOL_SIZE:
@@ -282,6 +296,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
             args.faithqa_max_new_tokens,
             args.libevol_max_new_tokens,
             args.safety_max_new_tokens,
+            args.planted_max_new_tokens,
         )
         < 1
     ):
@@ -556,7 +571,7 @@ def run_external(
     name: str, args: argparse.Namespace, generator: Generator, record: Callable[[dict], None] | None = None
 ) -> dict:
     """Run one external benchmark; an unavailable one is reported as skipped, never as passed."""
-    module = EXTERNAL_EVALS[name]
+    module = (EXTERNAL_EVALS | DIAGNOSTIC_EXTERNALS)[name]
     try:
         return module.run(module.options_from_args(args), text_generator(generator), args.workers, record=record)
     except code_update_arena.ExternalEvalUnavailable as error:
@@ -662,7 +677,7 @@ def main(argv: list[str] | None = None, *, load_generator=load_hf_generator, bui
             raise
         stages[name] = COMPLETED if external[name]["status"] == "ok" else external[name]["status"]
         write_checkpoint(result, stages, None, rows, path, args.completions_out)
-        sys.stdout.write(f"{EXTERNAL_EVALS[name].format_summary(external[name])}\n")
+        sys.stdout.write(f"{(EXTERNAL_EVALS | DIAGNOSTIC_EXTERNALS)[name].format_summary(external[name])}\n")
     if external:
         result["generation_incl_external"] = generator.describe()
         write_outputs(result, rows, path, args.completions_out)
