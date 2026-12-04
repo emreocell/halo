@@ -81,9 +81,13 @@ def render(work: Path, out: Path, spent: dict[str, float], caps: dict[str, float
         lines += [f"Assembly: {assembly['stages']}.", ""]
     lines += ["## Teachers", ""]
     if teachers:
-        stats = [(name, s["answers"], s["with_code"], s["passed"], s["items_passed"], s["kept_rows"])
+        # A summary written before the OLD check has no OLD counts.
+        stats = [(name, s["answers"], s["with_code"], s["passed"], s.get("passed_old_too", "not run"),
+                  s.get("old_infra", "not run"), s["items_passed"], s["kept_rows"])
                  for name, s in teachers.items() if isinstance(s, dict)]  # fmt: skip
-        lines += _table(("teacher", "answers", "one fence", "passed NEW", "items passed", "rows kept"), stats)
+        header = ("teacher", "answers", "one fence", "passed NEW", "also passed OLD", "OLD infra", "items passed NEW",
+                  "rows kept")  # fmt: skip
+        lines += _table(header, stats)
         lines += ["", f"Rows {teachers['rows']} on {teachers['items_with_rows']} of {len(items)} items.", ""]
     else:
         lines += ["Not run.", ""]

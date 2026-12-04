@@ -63,9 +63,11 @@ from docs_over_priors.realchange.mass_items import (
 )
 from docs_over_priors.realchange.mass_report import render
 from docs_over_priors.realchange.mass_rows import (
+    answer_old_run,
     answer_run,
     parse_answer,
     plan_code_matches,
+    relies_on_change,
     select_answers,
     teacher_row,
 )
@@ -428,14 +430,19 @@ def run_teach(args: argparse.Namespace) -> int:
     items = {item["id"]: item for item in read_jsonl(args.out / "items.jsonl")}
     answers = [answer for answer in _teacher_answers(args, list(items.values())) if answer.item in items]
     runs = {(a.teacher, a.sample, a.item): answer_run(a, items[a.item]) for a in answers}
-    verdicts = run_all(
-        [run for run in runs.values() if run is not None],
-        args.work / VERDICT_JOURNAL,
-        load_runner(args.verify_kit),
-        workers=args.jobs,
-    )
+    run_one = load_runner(args.verify_kit)
+    journal = args.work / VERDICT_JOURNAL
+    verdicts = run_all([run for run in runs.values() if run is not None], journal, run_one, workers=args.jobs)
     passed = {key: run is not None and verdicts[run.key]["passed"] for key, run in runs.items()}
-    chosen = select_answers(answers, passed)
+    old_runs = {
+        (a.teacher, a.sample, a.item): answer_old_run(a, items[a.item])
+        for a in answers
+        if passed[(a.teacher, a.sample, a.item)]
+    }
+    old_verdicts = run_all(list(old_runs.values()), journal, run_one, workers=args.jobs)
+    old = {key: old_verdicts[run.key] for key, run in old_runs.items()}
+    relies = {key: key in old and relies_on_change(verdicts[runs[key].key], old[key]) for key in runs}
+    chosen = select_answers(answers, relies)
     write_jsonl(args.out / "teacher_rows.jsonl", (teacher_row(answer, items[answer.item]) for answer in chosen))
     summary = {}
     for teacher in sorted({answer.teacher for answer in answers}):
@@ -445,6 +452,8 @@ def run_teach(args: argparse.Namespace) -> int:
             "with_code": sum(answer.code is not None for answer in mine),
             "passed": sum(passed[(a.teacher, a.sample, a.item)] for a in mine),
             "items_passed": len({a.item for a in mine if passed[(a.teacher, a.sample, a.item)]}),
+            "passed_old_too": sum(old[key]["passed"] for key in old if key[0] == teacher),
+            "old_infra": sum(old[key]["infra"] for key in old if key[0] == teacher),
             "kept_rows": sum(answer.teacher == teacher for answer in chosen),
         }
     summary["rows"] = len(chosen)
@@ -552,7 +561,7 @@ def build_parser() -> argparse.ArgumentParser:
     assemble = commands.add_parser("assemble", help="gate-kept drafts -> overlap-free items.jsonl")
     assemble.add_argument("--arena", type=Path, required=True, help="CodeUpdateArena arena-ungrouped.jsonl")
     assemble.set_defaults(run=run_assemble)
-    teach = commands.add_parser("teach", help="teacher answers, verified on NEW -> teacher_rows.jsonl")
+    teach = commands.add_parser("teach", help="teacher answers passing NEW and failing OLD -> teacher_rows.jsonl")
     teach.add_argument("--skip-mistral", action="store_true", help="GLM-5.3 takes every sample")
     teach.set_defaults(run=_locked(run_teach))
     longplan = commands.add_parser("longplan", help="# Docs / # Effect / # Plan comments, re-verified")
