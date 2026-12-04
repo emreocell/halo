@@ -443,3 +443,9 @@ def test_reopen_truncated_marks_only_cut_off_replies_as_failed_and_keeps_their_c
     after = {row["id"]: row for row in map(json.loads, journal.read_text(encoding="utf-8").splitlines())}
     assert after["a"]["error"].startswith("truncated") and after["a"]["cost"] == 0.5
     assert after["b"]["error"] == "" and after["c"]["error"] == "HTTP 500"
+
+
+def test_a_reason_quote_spanning_lines_is_one_line_in_the_notice():
+    cand = candidate()
+    reason = Reason(cand.id, "gh-1", "https://u", "First line\nsecond   line.", "d", "0" * 64)
+    assert '    "First line second line."' in render_doc(cand, reason)

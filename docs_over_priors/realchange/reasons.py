@@ -29,6 +29,7 @@ BPO_THREAD = re.compile(r"^https://bugs\.python\.org/issue(\d+)(?:[/?#].*)?$")
 REF = re.compile(r"^(bpo|gh)-(\d+)$")
 DOCUMENTATION = "documentation"  # the reference came from the change's own documentation entry
 SEARCH = "search"  # the reference came from a web search for the change
+MIGRATION_DETAILS = re.compile(r"<details>.*?</details>", re.DOTALL)  # the tracker fields of a migrated bpo issue
 MAX_REFS = 2
 MAX_BODY_CHARS = 3000
 MAX_COMMENT_CHARS = 700
@@ -98,6 +99,7 @@ def gh_json(path: str) -> object:
 
 
 def assemble_text(title: str, body: str, comments: list[str]) -> str:
+    body = MIGRATION_DETAILS.sub("", body)
     parts = [title, body[:MAX_BODY_CHARS], *(comment[:MAX_COMMENT_CHARS] for comment in comments[:MAX_COMMENTS])]
     return "\n\n".join(part.strip() for part in parts if part and part.strip())
 

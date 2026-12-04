@@ -10,7 +10,7 @@ from docs_over_priors.catalog.update_notice import STANDARD_LIBRARY
 from docs_over_priors.harness.expectations import suite_to_data
 from docs_over_priors.realchange.candidates import Candidate
 from docs_over_priors.realchange.drafts import Draft, task_number
-from docs_over_priors.realchange.pages import CHANGELOG, LIBRARY, PREVIOUS, WHATS_NEW
+from docs_over_priors.realchange.pages import CHANGELOG, LIBRARY, PREVIOUS, WHATS_NEW, squash
 from docs_over_priors.realchange.reasons import Reason
 from docs_over_priors.realchange.verification import SCORING_RUNTIME, Verdict, suite_of
 
@@ -52,7 +52,7 @@ def render_doc(candidate: Candidate, reason: Reason | None = None) -> str:
         f"Released in: Python {candidate.version}",
         f"Changelog entry ({origin}, {candidate.url}):",
         *(f"    {line}" for line in candidate.quote.splitlines()),
-        *([f"Reason ({reason.url}):", f'    "{reason.quote}"'] if reason else []),
+        *([f"Reason ({reason.url}):", f'    "{squash(reason.quote)}"'] if reason else []),
         "Signature:" if len(candidate.signatures) == 1 else "Signatures:",
         *(f"    {signature}" for signature in candidate.signatures),
     ]
