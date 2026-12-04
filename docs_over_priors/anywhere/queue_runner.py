@@ -1,7 +1,8 @@
 """The queue: train every selected candidate and evaluate it with the final-run flags plus the side-effect pass.
 
 Per candidate three steps, each with a marker in the results folder (so a rerun skips what finished and redoes what
-an input change made stale): `train-<name>`, `eval-<name>` (final flags: seeds 0 1 2, n 128, difficulty 3, mixed,
+an input change made stale): `train-<name>` (`adapter-<name>` for an adapter candidate, which is only made ready for
+the evaluator), `eval-<name>` (final flags: seeds 0 1 2, n 128, difficulty 3, mixed,
 pools all, four externals, 670 CodeUpdateArena items at 3 samples) and `eval-<name>-side-effects` (MBPP test and
 FaithfulnessQA, greedy, external-only). A failed candidate does not stop the others. Before anything starts the
 estimate of the pending steps is compared with `--max-usd` and a larger one refuses the run.
@@ -37,6 +38,9 @@ from docs_over_priors.modal.experiment_workspace import Workspace
 
 # MBPP test (500 tasks) and FaithfulnessQA (1000 rows), greedy, one seed: a rough figure, like the pilot timings above.
 SIDE_EFFECT_EVAL_SECONDS = 900.0
+# Upload and CPU merge of an 8B LoRA adapter, priced at the training rate: a rough upper figure.
+ADAPTER_SECONDS = 900.0
+ADAPTER = "adapter"
 SECONDS_PER_HOUR = 3600
 
 
@@ -50,7 +54,7 @@ class Step:
 
     name: str
     candidate: Candidate
-    kind: str  # "train", FINAL or SIDE
+    kind: str  # "train", ADAPTER, FINAL or SIDE
     outputs: tuple[Path, ...]
     token: str
     seconds: float
@@ -64,14 +68,21 @@ def eval_arguments(kind: str) -> list[str]:
 
 
 def step_name(candidate: Candidate, kind: str) -> str:
-    if kind == "train":
-        return f"train-{candidate.name}"
+    if kind in ("train", ADAPTER):
+        return f"{kind}-{candidate.name}"
     return f"eval-{candidate.name}" + (SIDE_SUFFIX if kind == SIDE else "")
+
+
+def model_kind(candidate: Candidate) -> str:
+    """The step that yields the model to evaluate: training, or readying an existing adapter."""
+    return "train" if candidate.adapter is None else ADAPTER
 
 
 def estimate_seconds(candidate: Candidate, kind: str) -> float:
     if kind == "train":
         return TRAIN_FIXED_SECONDS + TRAIN_SECONDS_PER_ROW["sft"] * candidate.rows
+    if kind == ADAPTER:
+        return ADAPTER_SECONDS
     if kind == SIDE:
         return SIDE_EFFECT_EVAL_SECONDS
     return (
@@ -117,11 +128,12 @@ class Queue:
         for candidate in self.candidates:
             base = {"backend": self.backend.name, **self.backend.fingerprint(), "dataset": candidate.sha256}
             base["overrides"] = list(candidate.overrides)
-            for kind in ("train", FINAL, SIDE):
-                outputs = (self.state_file(candidate),) if kind == "train" else self.result_files(candidate.name, kind)
-                flags = {} if kind == "train" else {"arguments": eval_arguments(kind)}
+            for kind in (model_kind(candidate), FINAL, SIDE):
+                evaluation = kind in (FINAL, SIDE)
+                outputs = self.result_files(candidate.name, kind) if evaluation else (self.state_file(candidate),)
+                flags = {"arguments": eval_arguments(kind)} if evaluation else {}
                 seconds = estimate_seconds(candidate, kind)
-                usd = seconds / SECONDS_PER_HOUR * self.backend.usd_per_hour[kind != "train"]
+                usd = seconds / SECONDS_PER_HOUR * self.backend.usd_per_hour[evaluation]
                 name = step_name(candidate, kind)
                 steps.append(Step(name, candidate, kind, outputs, fingerprint({**base, **flags}), seconds, usd))
         return steps
@@ -159,7 +171,8 @@ class Queue:
         context = StepContext(self.results_dir, self.say, self.dry_run)
         for candidate in self.candidates:
             seed = "default" if candidate.seed is None else candidate.seed
-            self.say(f"== {candidate.label} ({candidate.name}): {candidate.rows} rows, seed {seed}")
+            what = f"adapter {candidate.adapter}" if candidate.adapter else f"{candidate.rows} rows, seed {seed}"
+            self.say(f"== {candidate.label} ({candidate.name}): {what}")
             try:
                 for step in (s for s in steps if s.candidate is candidate):
                     run_step(
@@ -177,8 +190,9 @@ class Queue:
 
     def perform(self, step: Step, context: StepContext) -> None:
         candidate = step.candidate
-        if step.kind == "train":
-            self.states[candidate.name] = self.backend.train(candidate, context)
+        if step.kind in ("train", ADAPTER):
+            prepare = self.backend.train if step.kind == "train" else self.backend.prepare_adapter
+            self.states[candidate.name] = prepare(candidate, context)
             if not self.dry_run:
                 self.results_dir.mkdir(parents=True, exist_ok=True)
                 state = json.dumps(self.states[candidate.name], indent=2)
@@ -197,7 +211,7 @@ class Queue:
         shutil.rmtree(staging, ignore_errors=True)
 
     def train_state(self, candidate: Candidate) -> dict:
-        """The state of this run's train step, else the one a finished earlier run saved."""
+        """The state of this run's train (or adapter) step, else the one a finished earlier run saved."""
         if candidate.name in self.states:
             return self.states[candidate.name]
         file = self.state_file(candidate)

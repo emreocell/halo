@@ -558,3 +558,115 @@ def test_verify_action_lists_the_manifest(workspace):
     lines: list[str] = []
     assert cli.main(["queue", "verify", "--manifest", str(workspace["manifest"])], say=lines.append) == 0
     assert any(line.startswith("a ") and "43" in line for line in lines) and "manifest verified" in lines[-1]
+
+
+# --- adapter candidates and a named reference -----------------------------------------------------------------------
+
+
+def adapter_entry(folder: Path, name: str = "soup", **extra) -> dict:
+    folder.mkdir(exist_ok=True)
+    (folder / "adapter_config.json").write_text('{"peft_type": "LORA"}')
+    (folder / "adapter_model.safetensors").write_bytes(b"weights of " + name.encode())
+    return {"name": name, "label": name.upper(), "role": "candidate", "adapter": str(folder),
+            "sha256": digest(folder / "adapter_model.safetensors"), "description": "a weight average", **extra}  # fmt: skip
+
+
+def add_adapter(workspace: dict, **extra) -> Path:
+    folder = workspace["tmp"] / "soup-adapter"
+    rewrite(workspace, lambda raw: raw["candidates"].append(adapter_entry(folder, **extra)))
+    return folder
+
+
+def test_an_adapter_candidate_is_verified_by_its_weights_and_takes_no_training_fields(workspace):
+    folder = add_adapter(workspace)
+    manifest = load_manifest(workspace["manifest"])
+    verify_manifest(manifest)
+    soup = manifest.select(["soup"])[0]
+    assert soup.adapter == folder and soup.path is None and soup.rows is None
+    (folder / "adapter_model.safetensors").write_bytes(b"changed")
+    with pytest.raises(ManifestError, match="adapter_model.safetensors has sha256"):
+        verify_manifest(manifest)
+    (folder / "adapter_config.json").unlink()
+    with pytest.raises(ManifestError, match=r"lacks \['adapter_config.json'\]"):
+        verify_manifest(manifest)
+    for extra, message in (({"rows": 3}, r"drop \['rows'\]"), ({"seed": 43}, r"drop \['seed'\]")):
+        rewrite(workspace, lambda raw: raw["candidates"].pop())
+        add_adapter(workspace, **extra)
+        with pytest.raises(ManifestError, match=message):
+            load_manifest(workspace["manifest"])
+
+
+def test_modal_merges_an_adapter_candidate_without_training_and_evaluates_it(workspace):
+    folder = add_adapter(workspace)
+    code, lines, _, keyed = invoke(workspace, "--backend", "modal", "--only", "soup", "--max-usd", "100")
+    assert code == 0, NL.join(lines)
+    assert not keyed.commands("--stage train") and not keyed.commands("--stage merge --output-name")
+    assert keyed.commands(f"volume put halo-dop-smoke {folder} adapters/queue-soup --force")
+    merges = keyed.commands("--stage merge-adapter --adapter-path adapters/queue-soup --output-name queue-soup")
+    evals = keyed.commands("run_eval.py")
+    assert len(merges) == 1 and len(evals) == 2 and all("--model /mnt/halo/merged/queue-soup" in e for e in evals)
+    results = workspace["results"]
+    assert json.loads((results / "train_soup.json").read_text()) == {"model": "/mnt/halo/merged/queue-soup"}
+    assert (results / "completions_soup.jsonl").is_file() and (
+        results / "completions_soup-side-effects.jsonl"
+    ).is_file()
+    code, lines, _, keyed = invoke(workspace, "--backend", "modal", "--only", "soup", "--max-usd", "100")
+    assert code == 0 and not keyed.calls and sum(line.startswith("skip") for line in lines) == 3
+
+
+def test_docker_evaluates_a_trained_adapter_folder_and_hf_refuses_it(workspace):
+    folder = add_adapter(workspace)
+    code, lines, runner, _ = invoke(workspace, "--backend", "docker", "--only", "soup")
+    assert code == 1 and not runner.calls and "lacks ['trainer_state.json']" in NL.join(lines)
+    (folder / "trainer_state.json").write_text("{}")
+    code, lines, runner, _ = invoke(workspace, "--backend", "docker", "--only", "soup")
+    assert code == 0, NL.join(lines)
+    assert "train" not in [job.label for job, _, _ in runner.calls]
+    assert json.loads((workspace["results"] / "train_soup.json").read_text()) == {"adapter": str(folder)}
+    code, lines, _, keyed = invoke(workspace, "--backend", "hf", "--only", "soup", "--max-usd", "100")
+    assert code == 1 and not keyed.calls and "run adapter candidates with --backend modal or docker" in NL.join(lines)
+
+
+def test_the_adapter_step_is_priced_and_dry_run_prints_the_merge(workspace):
+    add_adapter(workspace)
+    _, lines, _, keyed = invoke(workspace, "--backend", "modal", "--only", "soup", "--dry-run")
+    text = NL.join(lines)
+    assert not keyed.calls and "adapter-soup" in text and "train-soup" not in text
+    assert "train_halo.py --stage merge-adapter --adapter-path adapters/queue-soup" in text
+
+
+def test_a_named_reference_replaces_b_and_is_not_ranked(plan):
+    plan["add"]("rc", dev=30, test=20)
+    plan["add"]("better", dev=31, test=22)
+    plan["add"]("between", dev=25, test=22)
+    manifest = load_manifest(plan["manifest"])
+    against_b = select(manifest, plan["results"], resamples=RESAMPLES)
+    assert [r.name for r in against_b.results if r.qualifies] == ["rc", "better", "between"]
+    calls: list[str] = []
+    selection = select(manifest, plan["results"], resamples=RESAMPLES, test_hook=calls.append, reference_name="rc")
+    assert [r.name for r in selection.results] == ["better", "between"], "the reference itself is not ranked"
+    assert [r.reference_dev_passes for r in selection.results] == [30, 30]
+    assert selection.winner.name == "better" and calls == ["better"]
+    assert selection.test["reference_rate"] == 20 / (3 * len(TEST_IDS))
+    text = format_selection(selection, manifest.reference("RC"))
+    assert "(reference 30)" in text and "vs base" in text and " and RC " in text
+    with pytest.raises(ManifestError, match="names no candidate"):
+        manifest.reference("nope")
+
+
+def test_a_named_reference_needs_its_queue_results(plan):
+    plan["add"]("rc", dev=30, test=20)
+    (plan["results"] / "completions_rc-side-effects.jsonl").unlink()
+    with pytest.raises(FileNotFoundError, match="the reference rc has no queue results"):
+        select(load_manifest(plan["manifest"]), plan["results"], resamples=RESAMPLES, reference_name="rc")
+
+
+def test_report_action_takes_a_reference(plan):
+    plan["add"]("rc", dev=30, test=20)
+    plan["add"]("c2", dev=25, test=21)
+    lines: list[str] = []
+    argv = ["queue", "report", "--manifest", str(plan["manifest"]), "--results-dir", str(plan["results"])]
+    code = cli.main([*argv, "--resamples", "200", "--reference", "rc"], say=lines.append)
+    text = NL.join(lines)
+    assert code == 0 and "No candidate qualifies: the submitted model stays RC" in text and "(reference 30)" in text
+    assert json.loads((plan["results"] / "selection.json").read_text())["winner"] is None
