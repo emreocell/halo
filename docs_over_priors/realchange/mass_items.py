@@ -6,6 +6,8 @@ versions, the changelog `text` and `url`, the drafted `doc` snippet and `reason`
 `entry_point`, and the `helper` that drafted it. The pandas drafts made on another machine already carry this schema.
 """
 
+import hashlib
+import json
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 
@@ -119,8 +121,16 @@ def verification_runs(record: dict) -> VerificationRuns:
     )
 
 
+def record_digest(record: dict) -> str:
+    """A digest of a record's content: a verification row holds only for the record it was judged on."""
+    return hashlib.sha256(json.dumps(record, sort_keys=True).encode("utf-8")).hexdigest()
+
+
 def judge_record(record: dict, runs: VerificationRuns, verdicts: dict[str, dict]) -> dict:
-    """The verification row of a record: the gate's decision, its rule and evidence, and every verdict."""
+    """The verification row of a record: the gate's decision, its rule and evidence, and every verdict.
+
+    The diagnostic runs only for a record verify-kit keeps; without its verdict the gate refuses.
+    """
     old, new = verdicts[runs.old.key], verdicts[runs.new.key]
     diagnostic = verdicts.get(runs.diagnostic.key) if runs.diagnostic else None
     try:
@@ -131,6 +141,7 @@ def judge_record(record: dict, runs: VerificationRuns, verdicts: dict[str, dict]
     return {
         "id": record["id"],
         "candidate_id": record["candidate_id"],
+        "record_sha256": record_digest(record),
         "verifykit_kept": bool(new["passed"] and not old["passed"] and not old["infra"]),
         "gate": result.to_json()
         if result
@@ -145,10 +156,10 @@ def judge_record(record: dict, runs: VerificationRuns, verdicts: dict[str, dict]
 
 
 def pick_per_change(records: list[dict], kept_ids: set[str], limit: int = MAX_TASKS_PER_CHANGE) -> list[dict]:
-    """The kept records in input order, at most `limit` per change (the earliest drafted first)."""
+    """The kept records, at most `limit` per change: first tasks before variants, otherwise in input order."""
     taken: Counter[str] = Counter()
     picked = []
-    for record in records:
+    for record in sorted(records, key=lambda record: record.get("task_variant", 1)):
         if record["id"] in kept_ids and taken[record["candidate_id"]] < limit:
             taken[record["candidate_id"]] += 1
             picked.append(record)

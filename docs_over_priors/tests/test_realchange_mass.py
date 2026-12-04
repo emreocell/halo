@@ -400,7 +400,7 @@ def test_teach_moves_mistral_samples_to_glm_after_a_402_and_keeps_verified_rows(
     mass_cli.main(["teach", "--work", str(tmp_path), "--out", str(out), "--verify-kit", str(tmp_path)])
     assert calls == [
         ("mistral-large-4-0", ["i1", "i2"], 2),
-        ("zai-org/GLM-5.3", ["i1", "i2"], 2),
+        ("zai-org/GLM-5.3", ["i1"], 2),
         ("zai-org/GLM-5.3", ["i2"], 4),
     ]
     rows = read_jsonl(out / "teacher_rows.jsonl")
@@ -416,28 +416,93 @@ def test_teach_moves_mistral_samples_to_glm_after_a_402_and_keeps_verified_rows(
     assert KEY not in "".join(path.read_text(encoding="utf-8") for path in tmp_path.rglob("*.jsonl"))
 
 
-def test_longplan_keeps_only_intact_reverified_rows(tmp_path, monkeypatch):
+def test_longplan_keeps_reverified_rows_and_reuses_comments_by_row_content(tmp_path, monkeypatch):
     out = tmp_path / "out"
     items = [record("i1", "c1")]
     write_jsonl(out / "items.jsonl", items)
-    answers = [
-        "```python\ndef period_of(cycles):\n    return 1\n```",
-        "```python\ndef period_of(cycles):\n    return 2\n```",
-    ]
+    answers = [f"```python\ndef period_of(cycles):\n    return {n}\n```" for n in (1, 2)]
     rows = [
         {"prompt": [*task_messages(items[0]), {"role": "assistant", "content": text}], "meta": {"item": "i1"}}
         for text in answers
     ]
-    write_jsonl(out / "teacher_rows.jsonl", rows)
+    plans = {answers[0]: PLAN, answers[1]: PLAN.replace("f now", "g now")}
+    asked = []
+
+    def fake_annotate(rows, numbers, journal, *, known, **options):
+        asked.append((journal.name, sorted(known)))
+        fresh = {n: plans[rows[n]["prompt"][-1]["content"]] for n in numbers if n not in known}
+        return {**known, **fresh}, {}
+
     monkeypatch.setenv("BASETEN_API_KEY", KEY)
-    monkeypatch.setattr(
-        mass_cli.rationale, "annotate", lambda rows, numbers, journal, **options: ({0: PLAN, 1: PLAN}, {})
-    )
+    monkeypatch.setattr(mass_cli.rationale, "annotate", fake_annotate)
     monkeypatch.setattr(mass_cli, "load_runner", lambda kit: lambda runtime, code, tests: verdict("return 1" in code))
-    mass_cli.main(["longplan", "--work", str(tmp_path), "--out", str(out), "--verify-kit", str(tmp_path)])
+    command = ["longplan", "--work", str(tmp_path), "--out", str(out), "--verify-kit", str(tmp_path)]
+    write_jsonl(out / "teacher_rows.jsonl", rows)
+    mass_cli.main(command)
     kept = read_jsonl(out / "teacher_rows_longplan.jsonl")
-    assert len(kept) == 1 and kept[0]["prompt"][-1]["content"].startswith(f"```python\n{PLAN}\ndef period_of")
+    assert (
+        len(kept) == 1
+        and kept[0]["prompt"][-1]["content"] == f"```python\n{PLAN}\ndef period_of(cycles):\n    return 1\n```"
+    )
     assert kept[0]["meta"]["longplan_annotator"] == "zai-org/GLM-5.3"
+    write_jsonl(out / "teacher_rows.jsonl", rows[::-1])
+    mass_cli.main(command)
+    assert asked[1][1] == [0, 1] and asked[0][0] != asked[1][0]
+    again = read_jsonl(out / "teacher_rows_longplan.jsonl")
+    assert again[0]["prompt"][-1]["content"] == kept[0]["prompt"][-1]["content"]
+
+
+def test_api_stages_refuse_to_run_beside_one_another(tmp_path):
+    import fcntl  # noqa: PLC0415
+
+    (tmp_path / "requests").mkdir()
+    with (tmp_path / "requests" / ".lock").open("w") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        with pytest.raises(SystemExit, match="one at a time"):
+            mass_cli.main(["draft", "--work", str(tmp_path)])
+
+
+def test_assemble_refuses_drafts_changed_after_verification(tmp_path):
+    item = record("i1", "c1")
+    write_jsonl(tmp_path / "drafts" / "mined.jsonl", [item])
+    write_jsonl(tmp_path / "verification.jsonl", [{"id": "i1", "record_sha256": "stale", "gate": {"kept": True}}])
+    arena = tmp_path / "arena.jsonl"
+    write_jsonl(arena, [])
+    with pytest.raises(SystemExit, match="changed after verification"):
+        mass_cli.main(["assemble", "--work", str(tmp_path), "--out", str(tmp_path / "out"), "--arena", str(arena)])
+
+
+def test_a_report_at_the_length_limit_counts_as_cut():
+    # Every group shown names the change; a group cut off after them could have been an unrelated error.
+    message = f"{MARKER}0 AttributeError: module 'math' has no attribute 'lcm' | 1 ValueError: lcm " + "x" * 300
+    old = verdict(False, "AttributeError", "module 'math' has no attribute 'lcm'")
+    result = decide(old, verdict(True), verdict(False, "AssertionError", message[:300]), REFERENCE, NAMES)
+    assert (result.kept, result.rule) == (False, "diagnostic_truncated")
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "'type' object is not subscriptable",
+        "name 'x' is not defined",
+        "unsupported operand type(s) for +: 'int' and 'str'",
+        "__init__() got an unexpected keyword argument 'flag'",
+    ],
+)
+def test_generic_code_spans_tie_no_unrelated_error(message):
+    names = change_names(
+        "math.lcm", "Takes ``type``, ``name``, ``int`` and ``__init__``.", module="math", api="math.lcm"
+    )
+    assert names.spans == ()
+    diagnostic = verdict(False, "AssertionError", f"{MARKER}0 TypeError: {message}")
+    result = decide(verdict(False, "TypeError", message), verdict(True), diagnostic, REFERENCE, names)
+    assert result.rule == "old_failure_unrelated"
+
+
+def test_the_diagnostic_keeps_the_decorators_of_a_definition():
+    tests = "import functools\n@functools.lru_cache(maxsize=None)\ndef twice(x):\n    return 2 * x\nassert twice.cache_info().hits == 0\n"
+    assert "@functools.lru_cache" in diagnostic_tests(tests)
+    assert run_diagnostic(tests)["passed"]
 
 
 def test_scope_writes_the_in_scope_changes(tmp_path):

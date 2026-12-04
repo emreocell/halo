@@ -14,6 +14,7 @@ and no failure is an exception that names none of them. The rule that held is re
 """
 
 import ast
+import builtins
 import re
 from dataclasses import asdict, dataclass
 
@@ -35,11 +36,20 @@ MARKER = "dop-failing="
 ASSERTION = "AssertionError"
 SYNTAX_ERRORS = frozenset({"SyntaxError", "IndentationError", "TabError"})
 MIN_NAME_CHARS = 3
-# Code words of changelog prose that name no API of their own.
-COMMON_WORDS = frozenset({"None", "True", "False", "self", "cls", "args", "kwargs", "obj", "value", "object", "str"})
+# Code words of changelog prose that name no API of their own, and the words of Python's own error messages
+# ("name 'x' is not defined", "'type' object is not subscriptable", "__init__() got an unexpected keyword argument"):
+# a code span spelling one of them, or a builtin, ties nothing unless it is the changed API itself.
+COMMON_WORDS = frozenset(
+    {"self", "cls", "args", "kwargs", "obj", "value", "values", "object", "name", "type", "argument", "arguments",
+     "attribute", "module", "init", "keyword", "positional", "item", "items", "index", "key", "keys", "call",
+     "function", "method", "class", "instance", "operand", "data", "result"}
+    | {name for name in dir(builtins) if not name.startswith("_")}
+)  # fmt: skip
+# verify-kit cuts an error message at this length without a marker: a message this long may have lost a failure.
+VERDICT_MESSAGE_LIMIT = 300
 CODE_SPAN = re.compile(r"`([^`]+)`")
 IDENTIFIER = re.compile(r"[A-Za-z_]\w*")
-MAX_FAILURE_CHARS = 60
+MAX_FAILURE_CHARS = 48
 # Run each top-level test statement on its own (setup statements unguarded), then fail once with every failure, equal
 # failures grouped as "<tests> <type>: <message>". `exec` with the tests' own globals keeps definitions visible to later
 # statements. Valid on Python 3.6.
@@ -90,15 +100,26 @@ class GateResult:
 def diagnostic_tests(tests: str) -> str:
     """`tests` rewritten so every top-level assert runs on its own; raises SyntaxError when they do not parse."""
     tree = ast.parse(tests)
+    lines = tests.splitlines()
     steps = [
-        (index, not isinstance(node, ast.Assert), ast.get_source_segment(tests, node))
+        (
+            index,
+            not isinstance(node, ast.Assert),
+            # A decorated definition starts at its first decorator, which its own position leaves out.
+            "\n".join(lines[node.decorator_list[0].lineno - 1 : node.end_lineno])
+            if getattr(node, "decorator_list", None)
+            else ast.get_source_segment(tests, node),
+        )
         for index, node in enumerate(tree.body)
     ]
     return DIAGNOSTIC.format(steps=steps, limit=MAX_FAILURE_CHARS, marker=MARKER)
 
 
 def parse_failures(verdict: dict) -> list[Failure]:
-    """The failures a diagnostic verdict reports; a failure outside the tests is one failure numbered -1."""
+    """The failures a diagnostic verdict reports; a failure outside the tests is one failure numbered -1.
+
+    A report at verify-kit's length limit may have lost failures, so its last one is marked cut (no `error_type`).
+    """
     if verdict["passed"]:
         return []
     message = verdict.get("error_message") or ""
@@ -110,6 +131,8 @@ def parse_failures(verdict: dict) -> list[Failure]:
         error_type, separator, text = rest.partition(": ")
         tests = tuple(int(number) for number in numbers.split(",") if number.isdigit())
         failures.append(Failure(tests, error_type if separator else "", text))
+    if len(message) >= VERDICT_MESSAGE_LIMIT:
+        failures.append(Failure((), "", "the report reached the verdict length limit"))
     return failures
 
 
@@ -137,18 +160,20 @@ def change_names(function: str, text: str, *, module: str = "", api: str = "", e
     """The names an OLD failure may mention to tie it to the change.
 
     Left out: a module name (an unrelated missing attribute of the same module would match it), an exception class
-    (any error of that class would), and the task's own entry point, which a failing test names whatever goes wrong.
+    (any error of that class would), the task's own entry point, which a failing test names whatever goes wrong, and
+    among the entry's code spans the generic words of `COMMON_WORDS`. The changed API's own names always count.
     """
     leaf = _leaves(function)[-1]
-    excluded = {*_leaves(module), entry_point, *COMMON_WORDS} - {leaf}
+    own = [leaf, *([_leaves(api)[-1]] if api else [])]
 
-    def keep(names: list[str]) -> tuple[str, ...]:
-        stripped = (name.strip("_") for name in names if name not in excluded and not _is_exception_name(name))
-        return tuple(dict.fromkeys(name for name in stripped if len(name) >= MIN_NAME_CHARS))
+    def keep(names: list[str], excluded: set[str]) -> tuple[str, ...]:
+        stripped = (name.strip("_") for name in names if not _is_exception_name(name))
+        return tuple(dict.fromkeys(name for name in stripped if len(name) >= MIN_NAME_CHARS and name not in excluded))
 
     spans = [identifier for span in CODE_SPAN.findall(plain_rst(text)) for identifier in IDENTIFIER.findall(span)]
-    api_names = keep([leaf, *([_leaves(api)[-1]] if api else [])])
-    return ChangeNames(api_names, tuple(name for name in keep(spans) if name not in api_names))
+    api_names = keep(own, {*_leaves(module), entry_point} - set(own))
+    excluded = {*_leaves(module), entry_point, *COMMON_WORDS, *api_names}
+    return ChangeNames(api_names, keep(spans, excluded))
 
 
 def _mentions(text: str, names: tuple[str, ...]) -> str | None:

@@ -12,13 +12,18 @@
     python -m docs_over_priors.eval.contamination --train O/teacher_rows_longplan.jsonl --out O/contamination_rows.json
     python -m docs_over_priors.realchange.mass_cli report --work W --out O
 
-`draft` asks DeepSeek-V4.1-Flash on Baseten and sends what fails there (an error or an unparsable reply) to Kimi-K3.1-Pro
-on Nebius. `teach` asks GLM-5.3 on Baseten and mistral-large-4-0; when Mistral answers 402 or reaches its cap, GLM-5.3
-takes its samples. Every request and container verdict is journaled under `W`, and a rerun pays for nothing twice. A
-spend cap holds per provider across all of its journals. Keys come from the environment (start through the key wrapper).
+`draft` asks DeepSeek-V4.1-Flash on Baseten and sends what fails there (no answer, or a reply that is neither a
+triage refusal nor a draft passing the static checks) to Kimi-K3.1-Pro on Nebius. `teach` asks GLM-5.3 on Baseten and
+mistral-large-4-0; when Mistral answers 402 or reaches its cap, GLM-5.3 takes its missing samples. Every request and
+container verdict is journaled under `W`, and a rerun pays for nothing twice (`--retry-truncated` resends replies cut at
+the token limit, with a higher `--max-tokens`). A spend cap holds per provider across all journals of `W`; the API
+stages take a lock on `W`, so two of them never spend against one cap at once. Keys come from the environment (start
+through the key wrapper).
 """
 
 import argparse
+import fcntl
+import hashlib
 import json
 import os
 import sys
@@ -40,6 +45,7 @@ from docs_over_priors.realchange.mass_items import (
     judge_record,
     overlap_hits,
     pick_per_change,
+    record_digest,
     task_messages,
     validate_record,
     verification_runs,
@@ -84,6 +90,21 @@ def _write_json(path: Path, value: object) -> None:
 
 def _print(value: object) -> None:
     sys.stdout.write(json.dumps(value, indent=2, ensure_ascii=False) + "\n")
+
+
+def _locked(run: Callable[[argparse.Namespace], int]) -> Callable[[argparse.Namespace], int]:
+    """`run` holding an exclusive lock on the work directory's request journals; a second API stage fails at once."""
+
+    def locked(args: argparse.Namespace) -> int:
+        (args.work / "requests").mkdir(parents=True, exist_ok=True)
+        with (args.work / "requests" / ".lock").open("w") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise SystemExit(f"another API stage is running on {args.work}; run them one at a time") from None
+            return run(args)
+
+    return locked
 
 
 def _key(variable: str) -> str:
@@ -157,7 +178,7 @@ def _ask(
         if not pending:
             break
         journal = _journal(args.work, f"{provider}-{stage}")
-        if journal.exists():
+        if journal.exists() and args.retry_truncated:
             reopen_truncated(journal)
         found, summary = ask_helper(
             pending,
@@ -165,7 +186,7 @@ def _ask(
             model=model,
             budget=_budget(args.work, journal, provider, caps[provider]),
             key=_key(PROVIDER_KEYS[provider]),
-            max_tokens=HELPER_MAX_TOKENS,
+            max_tokens=args.max_tokens,
             workers=args.workers,
             provider=provider,
         )
@@ -253,12 +274,23 @@ def run_verify(args: argparse.Namespace) -> int:
     run_one = load_runner(args.verify_kit)
     journal = args.work / VERDICT_JOURNAL
     runs = {record["id"]: verification_runs(record) for record in records}
-    first = [run for found in runs.values() for run in (found.old, found.new, found.diagnostic) if run is not None]
-    verdicts = run_all(first, journal, run_one, workers=args.jobs)
-    judged = {record["id"]: judge_record(record, runs[record["id"]], verdicts) for record in records}
-    latest = [runs[key].latest for key, row in judged.items() if row["gate"]["kept"]]
-    verdicts |= run_all(latest, journal, run_one, workers=args.jobs)
-    judged = {record["id"]: judge_record(record, runs[record["id"]], verdicts) for record in records}
+    verdicts = run_all(
+        [run for found in runs.values() for run in (found.old, found.new)], journal, run_one, workers=args.jobs
+    )
+
+    def judge_all() -> dict[str, dict]:
+        return {record["id"]: judge_record(record, runs[record["id"]], verdicts) for record in records}
+
+    # The OLD diagnostic only for what verify-kit keeps, then the newest runtime only for what the gate keeps.
+    for wanted, run_of in (("verifykit_kept", "diagnostic"), ("gate", "latest")):
+        judged = judge_all()
+        chosen = [
+            getattr(runs[key], run_of)
+            for key, row in judged.items()
+            if (row["gate"]["kept"] if wanted == "gate" else row[wanted]) and getattr(runs[key], run_of) is not None
+        ]
+        verdicts |= run_all(chosen, journal, run_one, workers=args.jobs)
+    judged = judge_all()
     write_jsonl(args.work / VERIFICATION, judged.values())
     summary = funnel(records, judged)
     _write_json(args.work / "verification_summary.json", summary)
@@ -268,6 +300,9 @@ def run_verify(args: argparse.Namespace) -> int:
 
 def run_assemble(args: argparse.Namespace) -> int:
     records, judged = load_drafts(args.work), _verified(args.work)
+    changed = [r["id"] for r in records if r["id"] in judged and judged[r["id"]]["record_sha256"] != record_digest(r)]
+    if changed:
+        raise SystemExit(f"{len(changed)} drafts changed after verification (first {changed[0]}); run verify again")
     passed = {key for key, row in judged.items() if row["gate"]["kept"]}
     picked = pick_per_change(records, passed)
     arena, natural = arena_updates(read_jsonl(args.arena)), natural_records()
@@ -322,20 +357,20 @@ def _teacher_answers(args: argparse.Namespace, items: list[dict]) -> list:
         for key, row in (latest_requests(journals["mistral"]).items() if journals["mistral"].exists() else [])
         if row["text"]
     )
-    short = (
-        {item["id"] for item in items if answered[item["id"]] < TEACHER_SAMPLES}
+    missing = (
+        {item["id"]: TEACHER_SAMPLES - answered[item["id"]] for item in items}
         if mistral_out or args.skip_mistral
-        else set()
+        else {}
     )
-    # GLM-5.3 answers every prompt twice; a prompt Mistral could not answer gets two more GLM samples.
-    glm_prompts = [prompt for prompt in prompts if prompt["id"] in short]
-    for chosen, samples in ((prompts, TEACHER_SAMPLES), (glm_prompts, 2 * TEACHER_SAMPLES)):
+    # GLM-5.3 answers every prompt twice, and once more for each sample Mistral could not give it.
+    for extra in range(TEACHER_SAMPLES + 1):
+        chosen = [prompt for prompt in prompts if missing.get(prompt["id"], 0) == extra]
         if chosen:
-            summaries["glm"] = query_teacher(
+            summaries[f"glm_samples_{TEACHER_SAMPLES + extra}"] = query_teacher(
                 BASETEN_TEACHERS[GLM],
                 chosen,
                 journals["glm"],
-                samples=samples,
+                samples=TEACHER_SAMPLES + extra,
                 temperature=TEACHER_TEMPERATURE,
                 max_tokens=TEACHER_MAX_TOKENS,
                 budget=_budget(args.work, journals["glm"], "baseten", args.baseten_cap),
@@ -387,11 +422,22 @@ def run_longplan(args: argparse.Namespace) -> int:
     annotator, extra_body = ANNOTATORS[args.annotator]
     provider = PROVIDER_OF_JOURNAL[args.annotator]
     caps = {"baseten": args.baseten_cap, "mistral": args.mistral_cap}
-    journal = _journal(args.work, f"{args.annotator}-longplan")
+    # The annotator's journal names rows by position, so it belongs to one exact rows file; comments of earlier files
+    # are reused by row content and never asked again.
+    digest = hashlib.sha256((args.out / "teacher_rows.jsonl").read_bytes()).hexdigest()[:12]
+    journal = _journal(args.work, f"{args.annotator}-longplan-{digest}")
+    saved_path = args.work / "longplan_annotations.json"
+    saved = json.loads(saved_path.read_text(encoding="utf-8")) if saved_path.exists() else {}
+    known = {
+        n: saved[rationale.row_key(row["prompt"])]
+        for n, row in enumerate(rows)
+        if rationale.row_key(row["prompt"]) in saved
+    }
     comments, summary = rationale.annotate(
         rows,
         list(range(len(rows))),
         journal,
+        known=known,
         budget=_budget(args.work, journal, provider, caps[provider]),
         key=_key(annotator.key_env),
         workers=args.workers,
@@ -399,6 +445,8 @@ def run_longplan(args: argparse.Namespace) -> int:
         annotator=annotator,
         extra_body=extra_body,
     )
+    saved |= {rationale.row_key(rows[number]["prompt"]): comment for number, comment in comments.items()}
+    _write_json(saved_path, saved)
     annotated = rationale.apply_comments(rows, comments)
     intact = {
         number
@@ -424,7 +472,11 @@ def run_longplan(args: argparse.Namespace) -> int:
         if verdicts[runs[number].key]["passed"]
     ]
     write_jsonl(args.out / "teacher_rows_longplan.jsonl", kept)
-    summary |= {"code_changed": len(comments) - len(intact), "reverified": len(kept), "rows_out": len(kept)}
+    summary |= {
+        "code_changed": len(comments) - len(intact),
+        "failed_reverification": len(runs) - len(kept),
+        "rows_out": len(kept),
+    }
     _write_json(args.work / "longplan_summary.json", summary)
     _print(summary)
     return 0
@@ -450,9 +502,9 @@ def build_parser() -> argparse.ArgumentParser:
     scope.set_defaults(run=run_scope)
     draft = commands.add_parser("draft", help="helper triage and drafts, one task per change")
     draft.add_argument("--limit", type=int, default=0, help="draft only the first N changes (0: all)")
-    draft.set_defaults(run=run_draft)
+    draft.set_defaults(run=_locked(run_draft))
     variant = commands.add_parser("variant", help="a second task for changes with one verified task")
-    variant.set_defaults(run=run_variant)
+    variant.set_defaults(run=_locked(run_variant))
     imported = commands.add_parser("import-drafts", help="copy drafts in the record schema into the work directory")
     imported.add_argument("--drafts", type=Path, required=True)
     imported.add_argument("--source", required=True, help="label of the drafts (the file name under drafts/)")
@@ -464,10 +516,10 @@ def build_parser() -> argparse.ArgumentParser:
     assemble.set_defaults(run=run_assemble)
     teach = commands.add_parser("teach", help="teacher answers, verified on NEW -> teacher_rows.jsonl")
     teach.add_argument("--skip-mistral", action="store_true", help="GLM-5.3 takes every sample")
-    teach.set_defaults(run=run_teach)
+    teach.set_defaults(run=_locked(run_teach))
     longplan = commands.add_parser("longplan", help="# Docs / # Effect / # Plan comments, re-verified")
     longplan.add_argument("--annotator", choices=sorted(ANNOTATORS), default="glm")
-    longplan.set_defaults(run=run_longplan)
+    longplan.set_defaults(run=_locked(run_longplan))
     report = commands.add_parser("report", help="report.md from the stage files")
     report.add_argument("--preface", type=Path, help="markdown placed under the title (the run's status)")
     report.set_defaults(run=run_report)
@@ -478,6 +530,9 @@ def build_parser() -> argparse.ArgumentParser:
     for command in (verify, teach, longplan):
         command.add_argument("--verify-kit", type=Path, required=True, help="the verify-kit directory (verify.py)")
         command.add_argument("--jobs", type=int, default=WORKERS, help="parallel containers")
+    for command in (draft, variant):
+        command.add_argument("--retry-truncated", action="store_true", help="resend replies cut at the token limit")
+        command.add_argument("--max-tokens", type=int, default=HELPER_MAX_TOKENS)
     for command in (draft, variant, teach, longplan):
         default = HELPER_WORKERS if command in (draft, variant) else TEACHER_WORKERS
         command.add_argument("--workers", type=int, default=default, help="concurrent requests")
