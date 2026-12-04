@@ -11,8 +11,10 @@ from docs_over_priors.pool import Param, PoolFunction
 
 UNPATCHED_SHIM = '"""The standard library as released: no update is applied."""\n'
 # Read by the sandbox runner, which cannot import this package: per module, the attributes a shim adds or
-# replaces and the attributes it hides in what candidate code imports.
+# replaces and the attributes it hides in what candidate code imports; per module and class path, the same for
+# methods, which the runner sets on the real class.
 FACADE_PATCHES = "_FACADE_PATCHES"
+CLASS_PATCHES = "_CLASS_PATCHES"
 
 
 @dataclass(frozen=True)
@@ -50,30 +52,61 @@ def render_in_place_shim(entries: list[ShimEntry]) -> str:
     The shim leaves the real modules untouched and declares `FACADE_PATCHES`; the
     sandbox runner applies them to the module views candidate code imports, so
     standard-library internals that call a patched function (`Counter.most_common`
-    calls `heapq.nlargest`) keep their released behaviour. A view under a new name
-    hides the old attribute. Raises ValueError when a new name would shadow an
-    existing attribute of the module or two entries expose the same name.
+    calls `heapq.nlargest`) keep their released behaviour. A method has no module
+    view, so it is declared under `CLASS_PATCHES`; the runner shows it to candidate
+    code alone and leaves the real class, and so the library's own callers of the
+    method, as released. A view under a new name hides the old
+    attribute. Raises ValueError when a new name would shadow an existing attribute
+    of the module or class, or two entries expose the same name.
     """
     names = [entry.view.name for entry in entries]
     if len(set(names)) != len(names):
         raise ValueError(f"two in-place entries expose the same name: {names}")
     parts = ['"""Standard library update: what candidate code sees in place of the released functions."""', ""]
-    added: dict[str, list[str]] = {}
-    removed: dict[str, list[str]] = {}
+    added: dict[tuple[str, str], list[str]] = {}
+    removed: dict[tuple[str, str], list[str]] = {}
     for entry in entries:
         target = IN_PLACE_TARGETS[entry.function.name]
         parts += [_private_original(entry.function), "", _wrapper(entry), ""]
+        key = (target.module, target.receiver)
         if entry.view.name != target.attribute:
-            if hasattr(importlib.import_module(target.module), entry.view.name):
-                raise ValueError(f"{target.module}.{entry.view.name} already exists; a rename must not shadow it")
-            removed.setdefault(target.module, []).append(target.attribute)
-        added.setdefault(target.module, []).append(entry.view.name)
-    patches = [
-        f"    {module!r}: ({{{', '.join(f'{name!r}: {name}' for name in added[module])}}}, "
-        f"{tuple(removed.get(module, ()))!r}),"
-        for module in sorted(added)
+            owner = importlib.import_module(target.module)
+            for part in filter(None, target.receiver.split(".")):
+                owner = getattr(owner, part)
+            if hasattr(owner, entry.view.name):
+                raise ValueError(f"{target.owner}.{entry.view.name} already exists; a rename must not shadow it")
+            removed.setdefault(key, []).append(target.attribute)
+        added.setdefault(key, []).append(entry.view.name)
+    lines = [*parts, f"{FACADE_PATCHES} = {{", *_module_patches(added, removed), "}"]
+    if any(receiver for _, receiver in added):
+        lines += [f"{CLASS_PATCHES} = {{", *_class_patches(added, removed), "}"]
+    return "\n".join(lines) + "\n"
+
+
+def _patch(added: dict, removed: dict, key: tuple[str, str]) -> str:
+    """`({name: function}, (hidden names))` for one module or class."""
+    return f"({{{', '.join(f'{name!r}: {name}' for name in added[key])}}}, {tuple(removed.get(key, ()))!r})"
+
+
+def _module_patches(added: dict, removed: dict) -> list[str]:
+    return [
+        f"    {module!r}: {_patch(added, removed, (module, ''))},"
+        for module, receiver in sorted(added)
+        if not receiver
     ]
-    return "\n".join([*parts, f"{FACADE_PATCHES} = {{", *patches, "}"]) + "\n"
+
+
+def _class_patches(added: dict, removed: dict) -> list[str]:
+    modules = sorted({module for module, receiver in added if receiver})
+    classes = {
+        module: ", ".join(
+            f"{receiver!r}: {_patch(added, removed, (owner, receiver))}"
+            for owner, receiver in sorted(added)
+            if owner == module and receiver
+        )
+        for module in modules
+    }
+    return [f"    {module!r}: {{{classes[module]}}}," for module in modules]
 
 
 def _private_original(function: PoolFunction) -> str:

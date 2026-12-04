@@ -33,7 +33,7 @@ app = modal.App("halo-dop-realchange-verify")
 
 def _image(reference):
     image = modal.Image.from_registry(reference)
-    for name in ("sandbox_runner.py", "wire.py", "numpy_surface.py"):
+    for name in ("sandbox_runner.py", "wire.py", "numpy_surface.py", "pandas_surface.py"):
         image = image.add_local_file(str(HARNESS / name), f"{REMOTE}/{name}")
     return image.add_local_file(str(DRIVER), f"{REMOTE}/container_driver.py")
 

@@ -23,6 +23,7 @@ from docs_over_priors.catalog.in_place import (
     IN_PLACE_TARGETS,
     MODULE,
     PRESENTATIONS,
+    documented_view,
     in_place_pairs,
     is_in_place_function,
     pick_scenario,
@@ -101,7 +102,7 @@ def _step_entry(step: PlannedStep) -> DocEntry:
 
 
 def _in_place_entry(step: PlannedStep) -> DocEntry:
-    return dataclasses.replace(_step_entry(step), view=real_view(step.function, step.mutation.view))
+    return dataclasses.replace(_step_entry(step), view=documented_view(step.function, step.mutation.view))
 
 
 def _meta(plan, family, function, difficulty, band, distractors, differing) -> dict:

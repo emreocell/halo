@@ -10,7 +10,7 @@ from pathlib import Path
 
 from docs_over_priors.bench import dataset
 from docs_over_priors.bench.endpoint import EndpointGenerator
-from docs_over_priors.build.splits import BOTH_POOLS, NUMPY
+from docs_over_priors.build.splits import BOTH_POOLS, STDLIB
 from docs_over_priors.eval import run_eval
 from docs_over_priors.eval.run_eval import Generator, Settings
 from docs_over_priors.harness.numpy_surface import CONTAINER_MARKER
@@ -133,8 +133,8 @@ def run(
     except dataset.BenchmarkError as error:
         parser.error(str(error))
     selected = [row for rows, _ in item_sets.values() for row in rows]
-    if any(row["pool"] == NUMPY for row in selected):
-        # Items that import numpy run only behind the container boundary; the marker rule is the sandbox's own.
+    if any(row["pool"] != STDLIB for row in selected):
+        # Items of an opt-in pool run only behind the container boundary; the marker rule is the sandbox's own.
         require_container()
     out = args.out or Path(f"dop-bench_{slug(model_label(args))}.json")
     completions_path = args.completions_out or out.with_suffix(".completions.jsonl")

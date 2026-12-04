@@ -34,7 +34,11 @@ class InPlaceTarget:
     `role` says what the function does without naming it, for task text that must
     leave the choice of function to the solver. `keyword_only` lists parameters the
     real callable takes by keyword only, where the pool function also accepts them
-    positionally.
+    positionally. `receiver` is set when the callable is a method: the dotted path of
+    its class under `module` (`DataFrame`, `Series.str`), whose first part builds the
+    object from the pool function's first argument. `inputs` names the other
+    parameters a solution builds an object for, with the class it builds
+    (`DataFrame`, or `DataFrames` for a list of them).
     """
 
     module: str
@@ -42,6 +46,13 @@ class InPlaceTarget:
     role: str
     scenarios: tuple[Scenario, ...]
     keyword_only: tuple[str, ...] = ()
+    receiver: str = ""
+    inputs: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def owner(self) -> str:
+        """What the callable is spelled as an attribute of: the module, or its class for a method."""
+        return f"{self.module}.{self.receiver}" if self.receiver else self.module
 
 
 # Pool functions whose source is a bare call of the real callable, with the same parameter names, order and
@@ -465,7 +476,250 @@ NUMPY_IN_PLACE_TARGETS: dict[str, InPlaceTarget] = {
         ),
     ),
 }
-IN_PLACE_TARGETS: dict[str, InPlaceTarget] = {**STDLIB_IN_PLACE_TARGETS, **NUMPY_IN_PLACE_TARGETS}
+
+
+# Methods of DataFrame, Series and the `.str` accessor, and module functions of pandas, exposing real parameters under
+# their real names and defaults; a parameter every item passes is required even where pandas gives it a default
+# (`value` of `fillna`, `id_vars` of `melt`). Items that use them import pandas (see `harness.pandas_surface`). Only
+# candidate code sees an updated method; pandas' own callers keep the released one. The Index methods are left out.
+PANDAS_IN_PLACE_TARGETS: dict[str, InPlaceTarget] = {
+    "sort_values": InPlaceTarget(
+        "pandas",
+        "sort_values",
+        "sorts the rows of a DataFrame by the values of a column",
+        (
+            Scenario("A leaderboard service lists players by one of their statistics.", "order_players"),
+            Scenario("A warehouse report lists parcels by one of their measurements.", "order_parcels"),
+        ),
+        receiver="DataFrame",
+        keyword_only=("ascending", "na_position"),
+    ),
+    "drop_duplicates": InPlaceTarget(
+        "pandas",
+        "drop_duplicates",
+        "removes the repeated rows of a DataFrame",
+        (
+            Scenario("A mailing tool removes repeated sign-ups before sending a newsletter.", "clean_signups"),
+            Scenario("An import job removes repeated records from a batch of orders.", "dedupe_orders"),
+        ),
+        receiver="DataFrame",
+        keyword_only=("keep",),
+    ),
+    "fillna": InPlaceTarget(
+        "pandas",
+        "fillna",
+        "replaces the missing values of a DataFrame",
+        (
+            Scenario("A sensor dashboard fills gaps in a table of readings before plotting.", "patch_readings"),
+            Scenario("A budget sheet fills empty cells with a default amount.", "fill_budget_gaps"),
+        ),
+        receiver="DataFrame",
+        keyword_only=("limit",),
+    ),
+    "dropna": InPlaceTarget(
+        "pandas",
+        "dropna",
+        "removes the rows or columns of a DataFrame that hold missing values",
+        (
+            Scenario("A survey tool discards incomplete responses before scoring.", "complete_responses"),
+            Scenario("A lab notebook discards unusable measurements from a table.", "usable_measurements"),
+        ),
+        receiver="DataFrame",
+        keyword_only=("axis", "how"),
+    ),
+    "idxmax": InPlaceTarget(
+        "pandas",
+        "idxmax",
+        "finds the label of the largest value along an axis of a DataFrame",
+        (
+            Scenario("A sales report finds the best period for each product.", "best_periods"),
+            Scenario("A weather service finds the warmest station for each day.", "warmest_stations"),
+        ),
+        receiver="DataFrame",
+    ),
+    "rank": InPlaceTarget(
+        "pandas",
+        "rank",
+        "ranks the values of a Series",
+        (
+            Scenario("A contest site ranks entries by their scores.", "rank_entries"),
+            Scenario("A grading tool ranks pupils by their marks.", "rank_pupils"),
+        ),
+        receiver="Series",
+        keyword_only=("method", "ascending", "pct"),
+    ),
+    "shift": InPlaceTarget(
+        "pandas",
+        "shift",
+        "moves the values of a Series down by a number of places",
+        (
+            Scenario("A finance tool lines up each day's price with an earlier day's.", "lagged_prices"),
+            Scenario("A shift planner lines up each week's demand with an earlier week's.", "lagged_demand"),
+        ),
+        receiver="Series",
+    ),
+    "value_counts": InPlaceTarget(
+        "pandas",
+        "value_counts",
+        "counts how often each distinct value of a Series occurs",
+        (
+            Scenario("A help desk counts tickets per category.", "tickets_per_category"),
+            Scenario("A shop counts orders per colour of a product.", "orders_per_colour"),
+        ),
+        receiver="Series",
+        keyword_only=("dropna",),
+    ),
+    "cummax": InPlaceTarget(
+        "pandas",
+        "cummax",
+        "computes the running maximum of a Series",
+        (
+            Scenario("A fitness app tracks the personal best reached so far after each session.", "personal_bests"),
+            Scenario("A flood monitor tracks the highest water level so far.", "highest_levels"),
+        ),
+        receiver="Series",
+        keyword_only=("skipna",),
+    ),
+    "between": InPlaceTarget(
+        "pandas",
+        "between",
+        "tells whether each value of a Series lies between two bounds",
+        (
+            Scenario("A quality check flags parts whose size is inside the tolerance band.", "within_tolerance"),
+            Scenario("A thermostat log flags readings inside the comfort range.", "comfortable_readings"),
+        ),
+        receiver="Series",
+    ),
+    "replace": InPlaceTarget(
+        "pandas",
+        "replace",
+        "replaces every occurrence of a value in a Series",
+        (
+            Scenario("A data-cleaning step swaps a placeholder code for a real one.", "swap_placeholder"),
+            Scenario("A catalogue update replaces a retired product code.", "retire_code"),
+        ),
+        receiver="Series",
+    ),
+    "mask": InPlaceTarget(
+        "pandas",
+        "mask",
+        "overwrites the values of a Series where a condition holds",
+        (
+            Scenario("A privacy filter overwrites flagged salaries with a marker.", "hide_flagged"),
+            Scenario("A cleaning step overwrites readings a sensor marked as faulty.", "overwrite_faulty"),
+        ),
+        receiver="Series",
+    ),
+    "merge": InPlaceTarget(
+        "pandas",
+        "merge",
+        "joins two DataFrames on the columns they share",
+        (
+            Scenario("A billing job joins customers with their invoices.", "join_invoices"),
+            Scenario("A school system joins pupils with their grades.", "join_grades"),
+        ),
+        keyword_only=("sort",),
+        inputs=(("left", "DataFrame"), ("right", "DataFrame")),
+    ),
+    "concat": InPlaceTarget(
+        "pandas",
+        "concat",
+        "joins a list of DataFrames into one",
+        (
+            Scenario("A reporting job joins the monthly tables into one.", "join_months"),
+            Scenario("A loader joins batches of records read separately.", "join_batches"),
+        ),
+        keyword_only=("axis", "join", "ignore_index"),
+        inputs=(("objs", "DataFrames"),),
+    ),
+    "pivot_table": InPlaceTarget(
+        "pandas",
+        "pivot_table",
+        "summarizes a column of a DataFrame over the combinations of two others",
+        (
+            Scenario("A sales dashboard summarizes amounts per region and product.", "sales_grid"),
+            Scenario("A logistics report summarizes weights per depot and carrier.", "freight_grid"),
+        ),
+        inputs=(("data", "DataFrame"),),
+    ),
+    "crosstab": InPlaceTarget(
+        "pandas",
+        "crosstab",
+        "counts how often each pair of values of two lists occurs",
+        (
+            Scenario("A marketing survey counts answers per region.", "answers_by_region"),
+            Scenario("A clinic counts appointments per doctor and weekday.", "visits_grid"),
+        ),
+        keyword_only=("margins", "normalize"),
+    ),
+    "melt": InPlaceTarget(
+        "pandas",
+        "melt",
+        "turns columns of a wide DataFrame into rows of a long one",
+        (
+            Scenario("A charting tool reshapes a wide table of measurements into long form.", "long_measurements"),
+            Scenario("A data warehouse loads quarterly columns as rows.", "quarters_as_rows"),
+        ),
+        inputs=(("frame", "DataFrame"),),
+    ),
+    "get_dummies": InPlaceTarget(
+        "pandas",
+        "get_dummies",
+        "turns the categories of a DataFrame into boolean indicator columns",
+        (
+            Scenario("A model-training step encodes product attributes as indicator columns.", "encode_attributes"),
+            Scenario("A survey tool encodes multiple-choice answers as flags.", "answer_flags"),
+        ),
+        keyword_only=("drop_first",),
+        inputs=(("data", "DataFrame"),),
+    ),
+    "factorize": InPlaceTarget(
+        "pandas",
+        "factorize",
+        "encodes values as integer codes",
+        (
+            Scenario("A storage layer encodes repeated city names as small integers.", "encode_cities"),
+            Scenario("A labelling tool encodes class names as integer labels.", "encode_labels"),
+        ),
+    ),
+    "rsplit": InPlaceTarget(
+        "pandas",
+        "rsplit",
+        "splits each text of a Series from the right",
+        (
+            Scenario("A file browser splits paths into their parts.", "path_parts"),
+            Scenario("A log parser splits event strings into fields.", "event_fields"),
+        ),
+        receiver="Series.str",
+        keyword_only=("n", "expand"),
+    ),
+    "get": InPlaceTarget(
+        "pandas",
+        "get",
+        "reads the character at a position of each text of a Series",
+        (
+            Scenario("A code checker reads a check character from each serial number.", "check_characters"),
+            Scenario("A form validator reads one letter from each postcode.", "postcode_letters"),
+        ),
+        receiver="Series.str",
+    ),
+    "contains": InPlaceTarget(
+        "pandas",
+        "contains",
+        "tells whether each text of a Series contains a pattern",
+        (
+            Scenario("A moderation tool flags comments that mention a phrase.", "flag_comments"),
+            Scenario("A search box flags product names that match a query.", "matching_products"),
+        ),
+        receiver="Series.str",
+        keyword_only=("regex",),
+    ),
+}
+IN_PLACE_TARGETS: dict[str, InPlaceTarget] = {
+    **STDLIB_IN_PLACE_TARGETS,
+    **NUMPY_IN_PLACE_TARGETS,
+    **PANDAS_IN_PLACE_TARGETS,
+}
 
 
 def pick_scenario(function: PoolFunction, rng: random.Random) -> Scenario:
@@ -481,6 +735,42 @@ def in_place_pairs(pairs: Collection[tuple[str, str]] | None, families: Collecti
     if pairs is None:
         pairs = {(family, name) for family in families for name in IN_PLACE_TARGETS}
     return frozenset((family, name) for family, name in pairs if name in IN_PLACE_TARGETS)
+
+
+# How a solution builds the object a parameter of an in-place target takes, from the plain value it is given.
+BUILDERS = {
+    "DataFrame": "{module}.DataFrame({value})",
+    "DataFrames": "[{module}.DataFrame(table) for table in {value}]",
+    "Series": "{module}.Series({value})",
+}
+BUILT_DESCRIPTIONS = {"DataFrame": "a DataFrame", "DataFrames": "list of DataFrames"}
+
+
+def built_inputs(function: PoolFunction) -> tuple[tuple[str, str], ...]:
+    """(parameter, class) for every parameter a solution of an in-place item over `function` builds an object for:
+    a method's first parameter, built by the first part of its receiver path, and the target's `inputs`."""
+    target = IN_PLACE_TARGETS[function.name]
+    own = ((function.params[0].name, target.receiver.partition(".")[0]),) if target.receiver else ()
+    return (*own, *target.inputs)
+
+
+def is_method(function: PoolFunction) -> bool:
+    """Whether the function stands in for a method, its first parameter being the object the method is called on."""
+    target = IN_PLACE_TARGETS.get(function.name)
+    return target is not None and bool(target.receiver)
+
+
+def documented_view(function: PoolFunction, view: ApiView) -> ApiView:
+    """`real_view` as documentation spells it: a method's signature leaves out the object it is called on, and a
+    parameter in `inputs` is described as the object real pandas takes there (the pool function also takes the plain
+    value its tests pass)."""
+    real = real_view(function, view)
+    built = dict(IN_PLACE_TARGETS[function.name].inputs)
+    params = tuple(
+        dataclasses.replace(param, description=BUILT_DESCRIPTIONS[built[param.name]]) if param.name in built else param
+        for param in real.params
+    )
+    return ApiView(real.name, params[1:] if is_method(function) else params)
 
 
 def real_view(function: PoolFunction, view: ApiView) -> ApiView:

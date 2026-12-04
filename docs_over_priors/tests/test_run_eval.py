@@ -564,7 +564,7 @@ def test_the_pool_defaults_to_the_standard_library_and_is_validated():
     assert run_eval.parse_args(["--model", "m"]).pools == "stdlib"
     assert run_eval.parse_args(["--model", "m", "--pools", "all"]).pools == "all"
     with pytest.raises(SystemExit):
-        run_eval.parse_args(["--model", "m", "--pools", "pandas"])
+        run_eval.parse_args(["--model", "m", "--pools", "torch"])
 
 
 def test_a_standard_library_run_adds_no_pool_slice():

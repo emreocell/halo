@@ -17,6 +17,7 @@ from docs_over_priors.catalog.in_place import (
     IN_PLACE_TARGETS,
     MODULE,
     NUMPY_IN_PLACE_TARGETS,
+    PANDAS_IN_PLACE_TARGETS,
     STDLIB_IN_PLACE_TARGETS,
 )
 from docs_over_priors.data_pipeline.jsonl import read_jsonl
@@ -128,7 +129,7 @@ def test_source_calls_only_allow_listed_numpy_names(function):
 def test_targets_register_every_numpy_function_and_nothing_of_the_standard_library_moved():
     assert set(NUMPY_IN_PLACE_TARGETS) == {function.name for function in NUMPY_POOL}
     assert not set(NUMPY_IN_PLACE_TARGETS) & set(STDLIB_IN_PLACE_TARGETS)
-    assert IN_PLACE_TARGETS == {**STDLIB_IN_PLACE_TARGETS, **NUMPY_IN_PLACE_TARGETS}
+    assert IN_PLACE_TARGETS == {**STDLIB_IN_PLACE_TARGETS, **NUMPY_IN_PLACE_TARGETS, **PANDAS_IN_PLACE_TARGETS}
     for name, target in NUMPY_IN_PLACE_TARGETS.items():
         assert (target.module, target.attribute) == ("numpy", name)
         assert name in ALLOWED_NAMES and len(target.scenarios) >= 2

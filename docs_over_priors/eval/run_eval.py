@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Protocol
 
 from docs_over_priors.build.generation import MIXED, PRESENTATION_CHOICES, FamilyStats, generate_dataset
-from docs_over_priors.build.splits import BOTH_POOLS, FAMILY_ORDER, NUMPY, POOL_CHOICES, STDLIB
+from docs_over_priors.build.splits import BOTH_POOLS, FAMILY_ORDER, NUMPY, STDLIB, pool_argument, pool_label
 from docs_over_priors.catalog import LEVELS
 from docs_over_priors.catalog.in_place import MODULE, PRESENTATIONS
 from docs_over_priors.catalog.prompts import SYSTEM_MESSAGE
@@ -119,7 +119,7 @@ def pool_slices(pools: str, presentation: str) -> dict[str, Callable[[dict], boo
     """
     if pools == STDLIB:
         return {}
-    selected = (STDLIB, NUMPY) if pools == BOTH_POOLS else (pools,)
+    selected = (STDLIB, NUMPY) if pools == BOTH_POOLS else tuple(pools.split(","))
     splits = (None, *PRESENTATIONS) if presentation == MIXED else (None,)
     return {
         "_".join(filter(None, (kind, pool, split))): _pool_slice(pool, control, split)
@@ -215,10 +215,10 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--pools",
-        choices=POOL_CHOICES,
+        type=pool_argument,
         default=STDLIB,
-        help="base functions of the eval items: the standard library, the opt-in numpy pool (needs the locked "
-        "sandbox container) or both",
+        help="base functions of the eval items: the standard library, an opt-in pool (numpy, pandas; they need the "
+        "locked sandbox container), `all` (the standard library and numpy) or a comma list such as stdlib,pandas",
     )
     parser.add_argument(
         "--answer-instruction",
@@ -347,7 +347,7 @@ def score_row(row: dict, seed: int, completion: Completion) -> dict:
         "family_seen": meta["family_seen"],
         "primary_family_seen": meta["primary_family_seen"],
         "presentation": meta.get("presentation", MODULE),
-        "pool": NUMPY if NUMPY in row["tests"].get("imports", ()) else STDLIB,
+        "pool": pool_label(row["tests"].get("imports", ())),
         "outcomes": [passed],
         "status": status,
         "detail": detail,

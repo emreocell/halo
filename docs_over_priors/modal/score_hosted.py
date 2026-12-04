@@ -21,6 +21,8 @@ from docs_over_priors.eval import run_eval
 from docs_over_priors.eval.hf_generation import Completion
 from docs_over_priors.eval.paired import CUA_BENCHMARK, CUA_CONDITIONS
 from docs_over_priors.harness.numpy_surface import CONTAINER_MARKER
+from docs_over_priors.harness.pandas_surface import NUMPY_VERSION
+from docs_over_priors.harness.pandas_surface import VERSION as PANDAS_VERSION
 from docs_over_priors.harness.sandbox import require_container
 from docs_over_priors.hf_jobs.stages import HALO_IMAGE
 
@@ -32,6 +34,8 @@ app = modal.App("halo-dop-score-hosted")
 image = (
     modal.Image.from_registry(HALO_IMAGE)
     .entrypoint([])
+    # The scoring pair of numpy and pandas items, the same as `score_batch` installs; Halo's lock pins an older numpy.
+    .pip_install(f"numpy=={NUMPY_VERSION}", f"pandas=={PANDAS_VERSION}")
     .env({"PYTHONPATH": WORKSPACE, CONTAINER_MARKER: "1"})
     .add_local_dir(
         str(REPO_PACKAGE),

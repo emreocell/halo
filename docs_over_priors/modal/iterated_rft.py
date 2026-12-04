@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from docs_over_priors.build.generation import MIXED, PRESENTATION_CHOICES
-from docs_over_priors.build.splits import BOTH_POOLS, POOL_CHOICES
+from docs_over_priors.build.splits import BOTH_POOLS, pool_argument
 from docs_over_priors.catalog import LEVELS
 from docs_over_priors.data_pipeline.cli import REJECTION_SFT_FILE
 from docs_over_priors.data_pipeline.jsonl import read_jsonl, write_jsonl
@@ -704,8 +704,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--train-presentation", choices=PRESENTATION_CHOICES, default=MIXED)
     parser.add_argument("--eval-presentation", choices=PRESENTATION_CHOICES, default=MIXED)
-    parser.add_argument("--train-pools", choices=POOL_CHOICES, default=BOTH_POOLS)
-    parser.add_argument("--eval-pools", choices=POOL_CHOICES, default=BOTH_POOLS)
+    parser.add_argument("--train-pools", type=pool_argument, default=BOTH_POOLS)
+    parser.add_argument("--eval-pools", type=pool_argument, default=BOTH_POOLS)
     parser.add_argument("--max-per-prompt", type=int, default=2, help="passing completions kept per hard prompt")
     parser.add_argument("--easy-max-per-prompt", type=int, default=1, help="the cap for prompts every sample solved")
     parser.add_argument("--eval-seeds", type=int, nargs="+", default=list(DEFAULT_SEEDS))

@@ -7,7 +7,7 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
-from docs_over_priors.build.splits import NUMPY, STDLIB
+from docs_over_priors.build.splits import pool_label
 from docs_over_priors.catalog.in_place import MODULE
 from docs_over_priors.catalog.prompts import SYSTEM_MESSAGE
 from docs_over_priors.data_pipeline.jsonl import read_jsonl
@@ -75,7 +75,7 @@ def describe_file(root: Path, name: str) -> dict:
 
 
 def own_pool(row: dict) -> str:
-    return NUMPY if NUMPY in row["tests"].get("imports", ()) else STDLIB
+    return pool_label(row["tests"].get("imports", ()))
 
 
 def public_own_row(row: dict, eval_seed: int) -> dict:

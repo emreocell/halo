@@ -59,6 +59,7 @@ def run_job(job):
         "cpu_seconds": int(timeout) + 2,
         "allowed_imports": job["allowed_imports"],
         "numpy": None,
+        "pandas": None,
     }
     environment = {"PYTHONHASHSEED": "0", "PYTHONUTF8": "1"}
     with tempfile.TemporaryDirectory(prefix="realchange-") as workdir:

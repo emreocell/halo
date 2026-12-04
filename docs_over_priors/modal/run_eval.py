@@ -33,7 +33,7 @@ from pathlib import Path
 
 import modal
 
-from docs_over_priors.build.splits import POOL_CHOICES, STDLIB
+from docs_over_priors.build.splits import STDLIB, resolve_pools
 from docs_over_priors.eval import faithqa, gsm8k, libevol
 from docs_over_priors.eval.code_update_arena import DEFAULT_ITEMS as DEFAULT_CUA_ITEMS
 from docs_over_priors.eval.run_eval import EXTERNAL_EVALS
@@ -47,6 +47,8 @@ from docs_over_priors.eval.settings import (
     NO_INSTRUCTION,
 )
 from docs_over_priors.harness.numpy_surface import CONTAINER_MARKER
+from docs_over_priors.harness.pandas_surface import NUMPY_VERSION
+from docs_over_priors.harness.pandas_surface import VERSION as PANDAS_VERSION
 from docs_over_priors.hf_jobs.stages import ARTIFACT_URI, validate_artifact
 from docs_over_priors.modal.gpu_memory import measure_gpu_memory
 
@@ -71,6 +73,8 @@ app = modal.App("halo-dop-run-eval")
 image = (
     modal.Image.from_registry(HALO_IMAGE)
     .entrypoint([])
+    # The scoring pair of numpy and pandas items, the same as `score_batch` installs; Halo's lock pins an older numpy.
+    .pip_install(f"numpy=={NUMPY_VERSION}", f"pandas=={PANDAS_VERSION}")
     .pip_install(*libevol.PARSER_REQUIREMENTS)
     .env(
         {
@@ -302,8 +306,10 @@ def main(
         raise SystemExit("--adapter, --external-only and --bounded require --stage eval")
     if presentation not in PRESENTATIONS:
         raise SystemExit(f"--presentation must be one of {', '.join(PRESENTATIONS)}")
-    if pools not in POOL_CHOICES:
-        raise SystemExit(f"--pools must be one of {', '.join(POOL_CHOICES)}")
+    try:
+        pools = resolve_pools(pools)
+    except ValueError as error:
+        raise SystemExit(f"--pools: {error}") from error
     if answer_instruction not in ANSWER_INSTRUCTIONS:
         raise SystemExit(f"--answer-instruction must be one of {', '.join(ANSWER_INSTRUCTIONS)}")
     if stage == "probe":

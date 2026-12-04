@@ -19,7 +19,7 @@ carries an attribute or variable name as a plain string: keyword class patterns
 import ast
 import string
 
-from docs_over_priors.harness import numpy_surface
+from docs_over_priors.harness import numpy_surface, pandas_surface
 
 MAX_SOURCE_CHARS = 20_000
 
@@ -59,7 +59,7 @@ ALLOWED_IMPORTS = frozenset(
 )
 
 # Modules an item can add to `ALLOWED_IMPORTS` through its suite's `imports`; nothing else is accepted from data.
-OPT_IN_IMPORTS = frozenset({numpy_surface.PACKAGE})
+OPT_IN_IMPORTS = frozenset({numpy_surface.PACKAGE, pandas_surface.PACKAGE})
 
 BANNED_NAMES = frozenset(
     {
@@ -143,6 +143,8 @@ def find_violations(source: str, allowed_imports: frozenset[str] = ALLOWED_IMPOR
         violations.extend(_check_node(node, allowed_imports))
         if numpy_surface.PACKAGE in allowed_imports:
             violations.extend(_check_numpy(node))
+        if pandas_surface.PACKAGE in allowed_imports:
+            violations.extend(_check_pandas(node))
         if formats and isinstance(node, ast.Constant) and isinstance(node.value, str):
             violations.extend(_check_format_string(node.value, node))
     return violations
@@ -296,4 +298,34 @@ def _check_numpy(node: ast.AST) -> list[str]:
                 for alias in node.names
                 if node.module != numpy_surface.PACKAGE or alias.name not in numpy_surface.ALLOWED_NAMES
             ]
+    return []
+
+
+def _is_blocked_pandas_name(name: str) -> bool:
+    return name in pandas_surface.BLOCKED_ATTRIBUTES or name.startswith(pandas_surface.BLOCKED_PREFIX)
+
+
+def _check_pandas(node: ast.AST) -> list[str]:
+    """The profile of an item that imports pandas, on top of the numpy one (pandas items import both).
+
+    Only the top-level module and its allow-listed names; none of the names of the removed I/O, evaluation and
+    plotting methods, of the modules the facade leaves out, or of the methods that run a supplied function, whether
+    as an attribute or as a string a dispatching method would resolve (`agg("query")`).
+    """
+    if isinstance(node, ast.Attribute) and _is_blocked_pandas_name(node.attr):
+        return [f"line {node.lineno}: attribute '{node.attr}' is not allowed"]
+    if isinstance(node, ast.Constant) and isinstance(node.value, str) and _is_blocked_pandas_name(node.value):
+        return [f"line {node.lineno}: the string '{node.value}' is not allowed"]
+    if isinstance(node, ast.Import):
+        return [
+            f"line {node.lineno}: import of '{alias.name}' is not allowed"
+            for alias in node.names
+            if alias.name.startswith(f"{pandas_surface.PACKAGE}.")
+        ]
+    if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == pandas_surface.PACKAGE:
+        return [
+            f"line {node.lineno}: import of '{node.module}.{alias.name}' is not allowed"
+            for alias in node.names
+            if node.module != pandas_surface.PACKAGE or alias.name not in pandas_surface.ALLOWED_NAMES
+        ]
     return []

@@ -4,8 +4,18 @@ The AST screen is bypassed on purpose: these attacks reach the real numpy throug
 (`collections.namedtuple.__globals__`), to show that every route to files, processes, the network and native code is
 stopped by the facade or the hook even for code the screen would have refused. Every target is a path under
 `tmp_path`, and the native-code probes only touch the candidate's own array.
+
+The payloads run only where the environment already marks the locked container (`DOP_SANDBOX_CONTAINER=1`), never on a
+workstation, so this module skips everywhere else. From the repository root, in an image with numpy==2.5.5,
+pandas==2.3.3, pytest and pyyaml:
+
+    docker run --rm --network none --read-only --tmpfs /tmp:rw,exec,size=1g --memory 6g --memory-swap 6g \
+        --pids-limit 1024 --cap-drop ALL --security-opt no-new-privileges -e DOP_SANDBOX_CONTAINER=1 \
+        -v "$PWD/docs_over_priors:/work/docs_over_priors:ro" -w /work <image> \
+        python3 -m pytest docs_over_priors/tests/test_numpy_sandbox.py -q -p no:cacheprovider
 """
 
+import os
 import textwrap
 
 import pytest
@@ -16,12 +26,10 @@ from docs_over_priors.harness.numpy_surface import ALLOWED_NAMES, BLOCKED_ATTRIB
 from docs_over_priors.harness.sandbox import RAN, SandboxLimits, run_in_sandbox
 
 np = pytest.importorskip("numpy")
-
-
-@pytest.fixture(autouse=True)
-def locked_container(monkeypatch):
-    """The payloads here are benign and run in tmp directories; the marker stands in for the container."""
-    monkeypatch.setenv(CONTAINER_MARKER, "1")
+pytestmark = pytest.mark.skipif(
+    os.environ.get(CONTAINER_MARKER) != "1",
+    reason=f"escape payloads run only in the locked container ({CONTAINER_MARKER}=1)",
+)
 
 
 FAST = SandboxLimits(timeout_seconds=15.0)

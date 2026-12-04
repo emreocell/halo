@@ -27,7 +27,7 @@ from types import MappingProxyType
 
 from docs_over_priors.build.cli import write_jsonl
 from docs_over_priors.build.generation import PRESENTATION_CHOICES
-from docs_over_priors.build.splits import POOL_CHOICES, SEED_RANGES, SEEDS_PER_RUN, STDLIB
+from docs_over_priors.build.splits import POOL_CHOICES, SEED_RANGES, SEEDS_PER_RUN, STDLIB, pool_argument
 from docs_over_priors.catalog import LEVELS
 from docs_over_priors.catalog.in_place import MODULE
 from docs_over_priors.data_pipeline.cli import OFFLINE_GRPO_FILE, REFERENCE_SFT_FILE, REJECTION_SFT_FILE, REPORT_FILE
@@ -924,15 +924,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--train-pools",
-        choices=POOL_CHOICES,
+        type=pool_argument,
         default=STDLIB,
-        help="base functions of the training items: the standard library, the opt-in numpy pool or both",
+        help=f"base functions of the training items: one of {', '.join(POOL_CHOICES)} (`all` is the standard "
+        "library and numpy) or a comma list such as stdlib,numpy,pandas",
     )
     parser.add_argument(
         "--eval-pools",
-        choices=POOL_CHOICES,
+        type=pool_argument,
         default=STDLIB,
-        help="base functions of the own eval items; numpy items are scored only in the Modal containers",
+        help="base functions of the own eval items, as --train-pools; numpy and pandas items are scored only in the "
+        "Modal containers",
     )
     parser.add_argument("--max-per-prompt", type=int, default=2, help="passing completions kept per hard prompt")
     parser.add_argument(

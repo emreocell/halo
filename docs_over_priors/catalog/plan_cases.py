@@ -6,8 +6,8 @@ import sys
 from collections.abc import Callable
 
 from docs_over_priors.catalog.plan import LIBRARY, PARALLEL, Plan, PlannedStep, control_plan
-from docs_over_priors.harness.wire import plainify
-from docs_over_priors.pool import NUMPY_LIBRARY
+from docs_over_priors.harness.wire import plainify, result_types
+from docs_over_priors.pool import NUMPY_LIBRARY, PANDAS_LIBRARY
 
 
 def build_oracles(plan: Plan) -> tuple[list[Callable], list[Callable]]:
@@ -38,10 +38,10 @@ def project_arguments(plan: Plan, drawn: list[tuple]) -> tuple:
 
 
 def evaluate_plan(plan: Plan, functions: list[Callable], drawn: list[tuple]) -> object:
-    """The plan's result as plain values: a NumPy array or scalar becomes lists and Python numbers, as it does at
-    the sandbox boundary."""
-    numpy = sys.modules.get(NUMPY_LIBRARY)
-    return plainify(_evaluate(plan, functions, drawn), () if numpy is None else (numpy.ndarray, numpy.generic))
+    """The plan's result as plain values: a NumPy array or scalar becomes lists and Python numbers, a pandas table its
+    plain form, as at the sandbox boundary."""
+    array_types, table_types = result_types(sys.modules.get(NUMPY_LIBRARY), sys.modules.get(PANDAS_LIBRARY))
+    return plainify(_evaluate(plan, functions, drawn), array_types, table_types)
 
 
 def _evaluate(plan: Plan, functions: list[Callable], drawn: list[tuple]) -> object:

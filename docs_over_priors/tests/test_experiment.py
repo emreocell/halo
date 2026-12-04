@@ -22,8 +22,11 @@ from docs_over_priors.data_pipeline.leakage import LeakageError, check_train_ite
 from docs_over_priors.data_pipeline.records import read_jsonl
 from docs_over_priors.data_pipeline.reference_sft import reference_answer
 from docs_over_priors.data_pipeline.stage_inputs import scoring_rows
+from docs_over_priors.eval import libevol
 from docs_over_priors.eval.run_eval import EXTERNAL_EVALS
 from docs_over_priors.harness.numpy_surface import CONTAINER_MARKER
+from docs_over_priors.harness.pandas_surface import NUMPY_VERSION
+from docs_over_priors.harness.pandas_surface import VERSION as PANDAS_VERSION
 from docs_over_priors.harness.scoring import score_response
 from docs_over_priors.modal import experiment as exp
 from docs_over_priors.modal import experiment_report as report
@@ -218,6 +221,8 @@ def modal_eval(monkeypatch, tmp_path):
     # What the script asks of its image, for the tests of what the container sets.
     image.environment = {}
     image.env = lambda values: image.environment.update(values) or image
+    image.packages = []
+    image.pip_install = lambda *packages: image.packages.extend(packages) or image
 
     def local_function(**kwargs):
         def decorate(function):
@@ -704,7 +709,7 @@ class TestPools:
 
     def test_an_unknown_pool_is_refused(self, tmp_path):
         with pytest.raises(SystemExit):
-            parse(tmp_path, "--train-pools", "pandas")
+            parse(tmp_path, "--train-pools", "torch")
 
     def test_the_pools_change_no_gpu_time_in_the_estimate(self, tmp_path):
         def estimate(*extra: str) -> list[exp.CostLine]:
@@ -762,15 +767,21 @@ class TestPools:
         modal_eval["main"](stage="eval", pools="all")
         assert [option(arguments, "--pools") for arguments in seen] == ["stdlib", "all"]
         with pytest.raises(SystemExit, match="--pools"):
-            modal_eval["main"](stage="eval", pools="pandas")
+            modal_eval["main"](stage="eval", pools="torch")
 
     def test_the_evaluation_image_sets_the_marker(self, modal_eval):
         assert modal_eval["image"].environment[CONTAINER_MARKER] == "1"
+        assert modal_eval["image"].packages == [
+            f"numpy=={NUMPY_VERSION}",
+            f"pandas=={PANDAS_VERSION}",
+            *libevol.PARSER_REQUIREMENTS,
+        ]
 
     def test_the_scoring_image_sets_the_marker(self, monkeypatch):
-        environment = {}
+        environment, packages = {}, []
         image = SimpleNamespace(imports=nullcontext)
-        image.pip_install = image.add_local_dir = lambda *args, **kwargs: image
+        image.add_local_dir = lambda *args, **kwargs: image
+        image.pip_install = lambda *names: packages.extend(names) or image
         image.env = lambda values: environment.update(values) or image
         modal = ModuleType("modal")
         modal.App = lambda name: SimpleNamespace(function=identity_decorator, local_entrypoint=identity_decorator)
@@ -778,6 +789,7 @@ class TestPools:
         monkeypatch.setitem(sys.modules, "modal", modal)
         runpy.run_path(str(REPO_ROOT / "docs_over_priors/modal/score_batch.py"))
         assert environment == {CONTAINER_MARKER: "1"}
+        assert packages == [f"numpy=={NUMPY_VERSION}", f"pandas=={PANDAS_VERSION}"]
 
 
 class TestStageSelection:

@@ -2,13 +2,13 @@
 
 Always checked against the split definitions: each row is a train row, its seed lies in the
 train seed range, and every (family, function) pair it mutates, chained steps included,
-belongs to the train pairs (both pools) and not to the eval pairs. With eval item files, the two sets
+belongs to the train pairs (of every pool) and not to the eval pairs. With eval item files, the two sets
 must also share no id, no seed, no pair and no identical user prompt.
 """
 
 import hashlib
 
-from docs_over_priors.build.splits import BOTH_POOLS, SEED_RANGES, split_pairs
+from docs_over_priors.build.splits import EVERY_POOL, SEED_RANGES, split_pairs
 
 
 class LeakageError(ValueError):
@@ -36,7 +36,7 @@ def check_train_items(items: list[dict], eval_items: list[dict] | None = None) -
 
 
 def _split_problems(items: list[dict]) -> list[str]:
-    train_pairs, eval_pairs = split_pairs("train", BOTH_POOLS), split_pairs("eval", BOTH_POOLS)
+    train_pairs, eval_pairs = split_pairs("train", EVERY_POOL), split_pairs("eval", EVERY_POOL)
     wrong_split = [item["id"] for item in items if item["split"] != "train"]
     bad_seed = [item["id"] for item in items if item["seed"] not in SEED_RANGES["train"]]
     bad_pair = [

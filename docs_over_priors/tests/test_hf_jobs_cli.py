@@ -74,7 +74,7 @@ def test_forwards_the_pools_to_the_eval_worker(tmp_path: Path, pool_args: list[s
 
 def test_an_unknown_pool_is_refused_before_a_job_is_built():
     with pytest.raises(SystemExit):
-        build_parser().parse_args(["eval", "--pools", "pandas"])
+        build_parser().parse_args(["eval", "--pools", "torch"])
 
 
 def test_external_takes_a_comma_list_and_repeated_flags_and_forwards_each_name(tmp_path: Path):
