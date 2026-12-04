@@ -115,12 +115,12 @@ LADDER_LIBRARIES = {
     library.name: library
     for library in (
         LadderLibrary("scipy", "SciPy", "sp", ("scipy",), ("numpy",),
-                      ("1.3.3", "1.5.4", "1.7.3", "1.9.3", "1.11.4", "1.13.1", "1.15.3", "1.17.1")),
+                      ("1.2.3", "1.3.3", "1.5.4", "1.7.3", "1.9.3", "1.11.4", "1.13.1", "1.15.3", "1.17.1", "1.18.1")),
         LadderLibrary("scikit-learn", "scikit-learn", "sk", ("sklearn",), ("numpy", "scipy"),
                       ("0.20.4", "0.22.2.post1", "0.24.2", "1.0.2", "1.2.2", "1.4.2", "1.5.2", "1.6.1", "1.7.2",
                        "1.9.1")),
         LadderLibrary("networkx", "NetworkX", "nx", ("networkx",), ("numpy", "scipy"),
-                      ("2.4", "2.6.3", "2.8.8", "3.1", "3.3", "3.4.2", "3.6.1")),
+                      ("2.3", "2.4", "2.6.3", "2.8.8", "3.1", "3.3", "3.4.2", "3.6.1", "3.7")),
         LadderLibrary("more-itertools", "more-itertools", "mi", ("more_itertools",), (),
                       ("4.3.0", "6.0.0", "7.2.0", "8.6.0", "8.14.0", "10.5.0")),
         LadderLibrary("attrs", "attrs", "at", ("attr", "attrs"), (),
