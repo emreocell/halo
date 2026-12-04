@@ -12,6 +12,7 @@ import importlib
 import importlib.util
 import json
 import os
+import signal
 import socket
 import stat
 import subprocess
@@ -615,6 +616,7 @@ def fake_status(proc: Path, pid: int, uid: int, state: str = "S") -> None:
     )
 
 
+@pytest.mark.skipif(not hasattr(signal, "SIGKILL"), reason="SIGKILL and per-uid kills exist only on POSIX hosts")
 def test_every_live_process_of_a_sandbox_user_is_killed(tmp_path, monkeypatch):
     proc = tmp_path / "proc"
     fake_status(proc, 10, 0)
