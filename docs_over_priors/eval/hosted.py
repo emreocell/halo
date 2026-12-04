@@ -285,6 +285,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--prices", nargs=3, type=float, metavar=("INPUT", "CACHED", "OUTPUT"), required=True)
     parser.add_argument("--budget", type=float, required=True)
     parser.add_argument("--no-store", action="store_true", help="send store=false when supported by the endpoint")
+    parser.add_argument(
+        "--allow-over-estimate",
+        action="store_true",
+        help="skip the worst-case preflight check; the journal still refuses any attempt that would exceed --budget",
+    )
     args = parser.parse_args(argv)
     if args.requests_per_minute is not None and args.requests_per_minute <= 0:
         parser.error("--requests-per-minute must be positive")
@@ -318,7 +323,7 @@ def main(argv: list[str] | None = None) -> int:
         json.dumps({"model": args.model, "requests": len(prompts), "cap_estimate_usd": round(estimate, 8)}) + "\n"
     )
     sys.stdout.flush()
-    if not prompts or estimate > args.budget:
+    if not prompts or (estimate > args.budget and not args.allow_over_estimate):
         parser.error("empty workload or preflight estimate exceeds --budget")
     if args.action == "estimate":
         return 0

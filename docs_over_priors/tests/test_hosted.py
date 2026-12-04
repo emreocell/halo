@@ -204,3 +204,28 @@ def test_request_pacing_spaces_attempts(tmp_path, own_item, monkeypatch):
         pause=pause,
     )
     assert sent == [0, 4, 8]
+
+
+def test_preflight_estimate_over_budget_needs_explicit_opt_in(tmp_path, own_item, capsys):
+    items = tmp_path / "items.jsonl"
+    write_jsonl(
+        items,
+        [
+            {
+                "id": "control",
+                "family": "rename",
+                "function": "example",
+                "control": True,
+                "prompt": own_item.messages,
+                "meta": {"difficulty": 3, "family_seen": True, "primary_family_seen": True},
+                "tests": {"imports": ["numpy"]},
+            }
+        ],
+    )
+    base = ["estimate", "--endpoint", "https://example.invalid/v1", "--model", "m", "--own-items", str(items)]
+    base += ["--prices", "1", "1", "1", "--budget", "0.0001"]
+    with pytest.raises(SystemExit):
+        hosted.main(base)
+    # The journal still enforces the budget per HTTP attempt, so the opt-in only skips the worst-case preflight.
+    assert hosted.main([*base, "--allow-over-estimate"]) == 0
+    assert '"requests": 1' in capsys.readouterr().out
