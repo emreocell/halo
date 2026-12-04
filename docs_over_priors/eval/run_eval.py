@@ -37,7 +37,16 @@ from docs_over_priors.catalog import LEVELS
 from docs_over_priors.catalog.in_place import MODULE, PRESENTATIONS
 from docs_over_priors.catalog.prompts import SYSTEM_MESSAGE
 from docs_over_priors.data_pipeline.jsonl import write_jsonl
-from docs_over_priors.eval import code_update_arena, faithqa, general_slice, gsm8k, humaneval, libevol, mbpp_test
+from docs_over_priors.eval import (
+    code_update_arena,
+    faithqa,
+    general_slice,
+    gsm8k,
+    humaneval,
+    libevol,
+    mbpp_test,
+    safety,
+)
 from docs_over_priors.eval.breakdown import Rate, pooled
 from docs_over_priors.eval.hf_generation import Completion, HfGenerator, RenderingError
 from docs_over_priors.eval.settings import (
@@ -63,6 +72,7 @@ EXTERNAL_EVALS = {
     gsm8k.NAME: gsm8k,
     faithqa.NAME: faithqa,
     libevol.NAME: libevol,
+    safety.NAME: safety,
 }
 # The externals whose prompts take `--answer-instruction`; the others are refused rather than silently unchanged.
 INSTRUCTED_EXTERNALS = frozenset({"code_update_arena"})
@@ -248,6 +258,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     gsm8k.add_arguments(parser)
     faithqa.add_arguments(parser)
     libevol.add_arguments(parser)
+    safety.add_arguments(parser)
     args = parser.parse_args(argv)
     uninstructed = [name for name in args.external if name not in INSTRUCTED_EXTERNALS]
     if args.answer_instruction != NO_INSTRUCTION and uninstructed:
@@ -266,6 +277,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
             args.gsm8k_max_new_tokens,
             args.faithqa_max_new_tokens,
             args.libevol_max_new_tokens,
+            args.safety_max_new_tokens,
         )
         < 1
     ):

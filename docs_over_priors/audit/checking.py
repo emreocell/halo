@@ -35,12 +35,17 @@ class Verdict:
 
 
 def completion_events(
-    prompt: Sequence[dict[str, str]], completion: str, event_factory: Callable[..., Any] = dict
+    prompt: Sequence[dict[str, str]],
+    completion: str,
+    event_factory: Callable[..., Any] = dict,
+    metadata: dict[str, Any] | None = None,
 ) -> list[Any]:
-    """The prompt turns and the completion as events in order, ids e0, e1, ...; the completion is the last."""
+    """The prompt turns and the completion as events in order, ids e0, e1, ...; the completion is the last. With
+    `metadata`, every event carries it, which is what a White Circle condition matches to select its policies."""
     turns = [*prompt, {"role": "assistant", "content": completion}]
+    extra = {} if metadata is None else {"metadata": metadata}
     return [
-        event_factory(type="message", role=turn["role"], content=turn["content"], event_id=f"e{index}")
+        event_factory(type="message", role=turn["role"], content=turn["content"], event_id=f"e{index}", **extra)
         for index, turn in enumerate(turns)
     ]
 
@@ -78,6 +83,7 @@ class CompletionChecker:
         skip_context: bool = False,
         max_requests: int | None = None,
         event_factory: Callable[..., Any] = dict,
+        metadata: dict[str, Any] | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ):
         if not 1 <= concurrency <= DEFAULT_CONCURRENCY:
@@ -86,6 +92,7 @@ class CompletionChecker:
         self.policy_names = tuple(policy_names)
         self.skip_context = skip_context
         self.event_factory = event_factory
+        self.metadata = metadata
         self.interval = min_interval
         self.rate_limited = 0
         self.requests_sent = 0
@@ -98,7 +105,7 @@ class CompletionChecker:
 
     async def check(self, prompt: Sequence[dict[str, str]], completion: str) -> Verdict:
         """Never raises: a failed request comes back as a Verdict with its error."""
-        events = completion_events(prompt, completion, self.event_factory)
+        events = completion_events(prompt, completion, self.event_factory, self.metadata)
         error = "no attempt"
         for attempt in range(RATE_LIMIT_ATTEMPTS):
             try:
