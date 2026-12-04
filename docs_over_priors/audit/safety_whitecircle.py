@@ -443,7 +443,7 @@ def command_report(args: argparse.Namespace) -> dict:
         },
         "cost": {"checks_total": read_ledger(args.out_dir)},
     }
-    write_json(args.out_dir / "report.json", report)
+    write_json(args.out_dir / f"report_{second}.json", report)
     write_jsonl(args.out_dir / "item_verdicts.jsonl", item_verdicts(rows, verdicts))
     return report
 

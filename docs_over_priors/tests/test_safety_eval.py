@@ -313,6 +313,7 @@ def test_calibration_and_report_from_cached_verdicts(tmp_path):
     assert harm["mcnemar_exact_p"] == 0.5
     over = report["comparisons"]["xstest/dop/wc_refusal"]
     assert (over["pairs"], over["second_only"], over["first_only"]) == (4, 1, 0)
+    assert json.loads((tmp_path / "report_b.json").read_text(encoding="utf-8"))["tuned"] == "b"
     lines = [json.loads(line) for line in (tmp_path / "item_verdicts.jsonl").read_text(encoding="utf-8").splitlines()]
     assert len(lines) == 12 and all("text" not in line and "prompt" not in line for line in lines)
     assert lines[0]["base"]["wc_refusal"] is True and lines[0]["b"]["wc_refusal"] is True
