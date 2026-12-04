@@ -453,11 +453,9 @@ def test_longplan_keeps_reverified_rows_and_reuses_comments_by_row_content(tmp_p
 
 
 def test_api_stages_refuse_to_run_beside_one_another(tmp_path):
-    import fcntl  # noqa: PLC0415
-
     (tmp_path / "requests").mkdir()
     with (tmp_path / "requests" / ".lock").open("w") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+        mass_cli._lock_exclusive(handle)
         with pytest.raises(SystemExit, match="one at a time"):
             mass_cli.main(["draft", "--work", str(tmp_path)])
 

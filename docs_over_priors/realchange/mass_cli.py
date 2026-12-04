@@ -22,7 +22,6 @@ through the key wrapper).
 """
 
 import argparse
-import fcntl
 import hashlib
 import json
 import os
@@ -30,6 +29,11 @@ import sys
 from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 from docs_over_priors.data_pipeline.jsonl import read_jsonl, write_jsonl
 from docs_over_priors.distill import rationale
@@ -99,12 +103,23 @@ def _locked(run: Callable[[argparse.Namespace], int]) -> Callable[[argparse.Name
         (args.work / "requests").mkdir(parents=True, exist_ok=True)
         with (args.work / "requests" / ".lock").open("w") as handle:
             try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _lock_exclusive(handle)
             except BlockingIOError:
                 raise SystemExit(f"another API stage is running on {args.work}; run them one at a time") from None
             return run(args)
 
     return locked
+
+
+def _lock_exclusive(handle) -> None:
+    """A non-blocking exclusive lock on an open file: flock on POSIX, msvcrt.locking on Windows."""
+    if os.name == "nt":
+        try:
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as error:
+            raise BlockingIOError(str(error)) from None
+    else:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def _key(variable: str) -> str:
