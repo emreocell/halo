@@ -10,6 +10,7 @@ Input rows: {"id": str, "prompt": [{"role", "content"}, ...]}. Output rows: {"id
     modal run docs_over_priors/modal/sample_vllm.py --stage download    # CPU: model files into the Volume
     modal run docs_over_priors/modal/sample_vllm.py --stage render      # CPU: show how the system message renders
     modal run docs_over_priors/modal/sample_vllm.py --stage sample --input-path prompts.jsonl --output-name out.jsonl
+    # Add --adapter-run RUN to use the latest complete checkpoint in halo-dop-smoke/checkpoints/RUN.
     modal volume get halo-dop-sampling outputs/out.jsonl ./out.jsonl     # fetch the samples
 """
 
@@ -18,14 +19,18 @@ import sys
 import time
 from collections import Counter
 from pathlib import Path
+from typing import get_args
 
 import modal
 
+from docs_over_priors.modal.checkpoints import require_latest_adapter, validate_output_name
 from docs_over_priors.modal.gpu_memory import measure_gpu_memory
+from docs_over_priors.sampling_adapter import load_sampling_adapter, verify_model_revision
 
 VLLM_IMAGE = "public.ecr.aws/whitecircle/halo:vllm-0.32.0"
 MODEL_ID = "mistralai/Ministral-3-8B-Instruct-2512-BF16"
 VOLUME_MOUNT = "/mnt/halo"  # a plain str: the client may run on Windows, where Path would mangle it
+CHECKPOINT_MOUNT = "/mnt/halo-training"
 VOLUME_ROOT = Path(VOLUME_MOUNT)
 MODEL_DIR = VOLUME_ROOT / "models" / "ministral3-8b-bf16"
 INPUT_DIR = VOLUME_ROOT / "inputs"
@@ -55,7 +60,11 @@ image = (
         "python3 -c 'import grpclib, synchronicity, cbor2, aiohttp'",
     )
     .env({"HF_HOME": "/mnt/halo/hf", "VLLM_CACHE_ROOT": "/mnt/halo/vllm_cache"})
-    .add_local_python_source("docs_over_priors.modal.gpu_memory")
+    .add_local_python_source(
+        "docs_over_priors.modal.checkpoints",
+        "docs_over_priors.modal.gpu_memory",
+        "docs_over_priors.sampling_adapter",
+    )
 )
 
 with image.imports():
@@ -64,9 +73,12 @@ with image.imports():
     from mistral_common.protocol.instruct.request import ChatCompletionRequest
     from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
     from vllm import LLM, SamplingParams
+    from vllm.config.lora import MaxLoRARanks
     from vllm.engine.arg_utils import EngineArgs
+    from vllm.lora.request import LoRARequest
 
 volume = modal.Volume.from_name("halo-dop-sampling", create_if_missing=True, version=2)
+checkpoint_volume = modal.Volume.from_name("halo-dop-smoke", version=2).with_mount_options(read_only=True)
 
 
 def engine_kwargs(max_model_len: int, seed: int) -> dict:
@@ -86,6 +98,8 @@ def engine_kwargs(max_model_len: int, seed: int) -> dict:
 def read_prompts(path: Path, limit: int) -> list[dict]:
     rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
     rows = rows[:limit] if limit > 0 else rows
+    if not rows:
+        raise ValueError(f"{path.name}: no sampling prompts")
     for row in rows:
         messages = row["prompt"]
         if not isinstance(row["id"], str) or not messages or messages[0]["role"] != "system":
@@ -155,6 +169,7 @@ def sample(
     max_model_len: int = 4096,
     chunk_size: int = 512,
     seed: int = 0,
+    adapter_run: str = "",
 ) -> dict:
     entered = time.monotonic()
     # Container boot plus Volume mount; the client's and the container's wall clocks differ a little.
@@ -163,9 +178,22 @@ def sample(
     rows = read_prompts(INPUT_DIR / input_name, num_prompts)
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
+    adapter_dir = None
+    options = {}
+    chat_options = {}
+    if adapter_run:
+        validate_output_name(adapter_run)
+        adapter_dir = require_latest_adapter(Path(CHECKPOINT_MOUNT) / "checkpoints" / adapter_run)
+        rank, revision = load_sampling_adapter(adapter_dir, MODEL_ID, get_args(MaxLoRARanks))
+        # A download here would run on the GPU clock; the Volume copy must already be the pinned revision.
+        if revision:
+            verify_model_revision(MODEL_DIR, MODEL_FILES, revision)
+        options.update(enable_lora=True, max_lora_rank=rank)
+        chat_options["lora_request"] = LoRARequest("sampling-adapter", 1, str(adapter_dir))
+
     with measure_gpu_memory(GPU_POLL_SECONDS) as (peaks, errors):
         started = time.monotonic()
-        llm = LLM(**engine_kwargs(max_model_len, seed))
+        llm = LLM(**engine_kwargs(max_model_len, seed), **options)
         init_seconds = time.monotonic() - started
 
         params = SamplingParams(n=num_samples, temperature=temperature, top_p=1.0, max_tokens=max_tokens, seed=seed)
@@ -176,7 +204,7 @@ def sample(
         with (OUTPUT_DIR / output_name).open("w", encoding="utf-8") as sink:
             for start in range(0, len(rows), chunk_size):
                 chunk = rows[start : start + chunk_size]
-                outputs = llm.chat([row["prompt"] for row in chunk], params, use_tqdm=False)
+                outputs = llm.chat([row["prompt"] for row in chunk], params, use_tqdm=False, **chat_options)
                 if not first_prompt_check:
                     head = chunk[0]["prompt"]
                     expected = encode_prompt(head)
@@ -187,6 +215,10 @@ def sample(
                         "engine_matches_mistral_common": list(outputs[0].prompt_token_ids) == list(expected.tokens),
                     }
                 for row, output in zip(chunk, outputs, strict=True):
+                    if len(output.outputs) != num_samples:
+                        raise RuntimeError(
+                            f"vLLM returned {len(output.outputs)} of {num_samples} samples for {row['id']}"
+                        )
                     prompt_tokens += len(output.prompt_token_ids)
                     for completion in output.outputs:
                         completion_tokens += len(completion.token_ids)
@@ -212,6 +244,8 @@ def sample(
         "first_prompt_check": first_prompt_check,
         "output": str(OUTPUT_DIR / output_name),
     }
+    if adapter_dir is not None:
+        report["adapter_checkpoint"] = f"{adapter_run}/{adapter_dir.name}"
     (OUTPUT_DIR / f"{output_name}.report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     volume.commit()
     return report
@@ -236,16 +270,22 @@ def main(
     max_model_len: int = 4096,
     chunk_size: int = 512,
     seed: int = 0,
+    adapter_run: str = "",
 ) -> None:
     if stage in STAGES:
         result = STAGES[stage]({})
     elif stage == "sample":
+        if adapter_run:
+            validate_output_name(adapter_run)
         local_input = Path(input_path)
         if not local_input.is_file():
             raise SystemExit("--input-path must point at a JSONL prompt file")
         with volume.batch_upload(force=True) as batch:
             batch.put_file(str(local_input), f"inputs/{local_input.name}")
-        result = sample.remote(
+        sampler = sample
+        if adapter_run:
+            sampler = sample.with_options(volumes={VOLUME_MOUNT: volume, CHECKPOINT_MOUNT: checkpoint_volume})
+        result = sampler.remote(
             input_name=local_input.name,
             output_name=output_name,
             submitted_at=time.time(),
@@ -256,6 +296,7 @@ def main(
             max_model_len=max_model_len,
             chunk_size=chunk_size,
             seed=seed,
+            adapter_run=adapter_run,
         )
     else:
         raise SystemExit(f"stage must be one of {sorted([*STAGES, 'sample'])}")

@@ -2,7 +2,7 @@
 
 queue --manifest M --backend docker|hf|modal [--only NAME ...] [--dry-run] [--max-usd N] [--results-dir D]
 queue verify --manifest M
-queue report --manifest M [--results-dir D]
+queue report --manifest M [--results-dir D] [--reference NAME]
 """
 
 import argparse
@@ -57,6 +57,11 @@ def add_queue_parser(stages, add_host_arguments: Callable[[argparse.ArgumentPars
     queue.add_argument(
         "--resamples", type=int, default=DEFAULT_RESAMPLES, help="permutation draws of the paired tests"
     )
+    queue.add_argument(
+        "--reference",
+        metavar="NAME",
+        help="report only: compare with this candidate's queue results instead of the manifest's reference",
+    )
     add_host_arguments(queue)
     queue.set_defaults(run_name=QUEUE_RUN_NAME)
 
@@ -108,10 +113,8 @@ def verify(manifest: Manifest, say: Callable[[str], None]) -> int:
     say(f"{'name':<11}{'role':<11}{'rows':>6}{'teacher':>9}  {'seed':<5}sha256")
     for candidate in manifest.candidates:
         seed = "-" if candidate.seed is None else str(candidate.seed)
-        say(
-            f"{candidate.name:<11}{candidate.role:<11}{candidate.rows:>6}{candidate.teacher_share:>8.1%}  "
-            f"{seed:<5}{candidate.sha256[:16]}"
-        )
+        rows = "adapter" if candidate.adapter else f"{candidate.rows:>6}{candidate.teacher_share:>8.1%}"
+        say(f"{candidate.name:<11}{candidate.role:<11}{rows:>14}  {seed:<5}{candidate.sha256[:16]}")
     say(f"manifest verified: {len(manifest.candidates)} training files, {len(result_files(manifest))} results files")
     return 0
 
@@ -133,8 +136,8 @@ def run_queue(
     if args.action == "verify":
         return verify(manifest, say)
     if args.action == "report":
-        selection = select(manifest, results_dir, resamples=args.resamples)
-        say(format_selection(selection, manifest.reference()))
+        selection = select(manifest, results_dir, resamples=args.resamples, reference_name=args.reference)
+        say(format_selection(selection, manifest.reference(args.reference)))
         write_selection(selection, results_dir / "selection.json")
         return 0
     if args.backend is None:

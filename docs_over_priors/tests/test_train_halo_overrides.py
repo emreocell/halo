@@ -81,6 +81,37 @@ def test_the_entry_point_forwards_sorted_overrides_to_check_then_train(monkeypat
     assert calls == [("check", expected), ("train", expected)]
 
 
+def test_merge_adapter_merges_a_volume_folder_and_never_trains(monkeypatch):
+    calls = []
+    merge = SimpleNamespace(
+        with_options=lambda **kwargs: SimpleNamespace(remote=lambda *args: calls.append(("merge-adapter", args)) or {})
+    )
+    monkeypatch.setattr(train_halo, "merge_adapter", merge)
+    monkeypatch.setattr(train_halo, "check_configs", pytest.fail)
+    monkeypatch.setattr(train_halo, "train", pytest.fail)
+    monkeypatch.setattr(train_halo, "merge", pytest.fail)
+    train_halo.main.info.raw_f(stage="merge-adapter", adapter_path="adapters/queue-soup", output_name="queue-soup")
+    assert calls == [("merge-adapter", ("adapters/queue-soup", "queue-soup"))]
+
+
+@pytest.mark.parametrize(
+    ("stage", "adapter_path", "message"),
+    [
+        ("merge-adapter", "", "--adapter-path goes with --stage merge-adapter"),
+        ("merge", "adapters/x", "--adapter-path goes with --stage merge-adapter"),
+        ("merge-adapter", "../escape", "must be a POSIX path inside halo-dop-smoke"),
+        ("merge-adapter", "/etc/x", "must point inside /mnt/halo"),
+    ],
+)
+def test_merge_adapter_refuses_a_missing_or_escaping_path_before_any_remote_call(
+    monkeypatch, stage, adapter_path, message
+):
+    for name in ("merge_adapter", "merge", "check_configs", "train"):
+        monkeypatch.setattr(train_halo, name, pytest.fail)
+    with pytest.raises(ValueError, match=message):
+        train_halo.main.info.raw_f(stage=stage, adapter_path=adapter_path, output_name="queue-soup")
+
+
 @pytest.mark.skipif(not HAS_WHITEHALO, reason="requires the WhiteHalo SDK")
 def test_launch_request_carries_the_registered_method_and_overrides_as_halo_flags():
     wh = train_halo.wh

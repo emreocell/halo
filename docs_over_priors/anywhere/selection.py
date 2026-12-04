@@ -2,7 +2,8 @@
 
 A candidate replaces the reference only if (a) none of HumanEval, the general slice and MBPP test regressed against
 the base model (a negative paired difference with p < 0.05) and (b) its CodeUpdateArena documented UPass count on the
-DEV half (items whose id's sha256 ends in an even hex digit) is above the reference's on the same items. Among the
+DEV half (items whose id's sha256 ends in an even hex digit) is above the reference's on the same items (the submitted
+model, or the queued candidate a later round names as its reference). Among the
 qualifiers the highest DEV count wins; ties go to HumanEval, then to the own-eval in_place slice. Controls are shown
 but never selected. The TEST half is computed for the winner alone and never ranks anything.
 """
@@ -154,17 +155,26 @@ def select(
     *,
     resamples: int = DEFAULT_RESAMPLES,
     test_hook: Callable[[str], None] | None = None,
+    reference_name: str | None = None,
 ) -> Selection:
     """Evaluate every candidate whose results are in `results_dir`, pick the winner and compute its TEST half only.
 
     `test_hook(name)` is called with the name of the candidate whose TEST half is about to be computed.
+    `reference_name` makes a queued candidate the reference instead of the submitted model; it is not ranked.
     """
     base = load_metrics(manifest.base)
-    reference_entry = manifest.reference()
-    reference = load_metrics(reference_entry.results)
+    reference_entry = manifest.reference(reference_name)
+    if reference_entry.role == REFERENCE:
+        reference_files = reference_entry.results
+    else:
+        reference_files = queue_completions(results_dir, reference_entry.name)
+        files = (*reference_files.final, *reference_files.side_effects)
+        if missing := [str(path) for path in files if not path.is_file()]:
+            raise FileNotFoundError(f"the reference {reference_entry.name} has no queue results: {missing}")
+    reference = load_metrics(reference_files)
     results, pending, metrics_by_name = [], [], {}
     for candidate in manifest.candidates:
-        if candidate.role == REFERENCE:
+        if candidate.role == REFERENCE or candidate is reference_entry:
             continue
         files = queue_completions(results_dir, candidate.name)
         if not all(path.is_file() for path in (*files.final, *files.side_effects)):

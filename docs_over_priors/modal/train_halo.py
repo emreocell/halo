@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 
 import modal
 
+from docs_over_priors.modal.checkpoints import require_latest_adapter, validate_output_name
 from docs_over_priors.modal.gpu_memory import measure_gpu_memory
 from docs_over_priors.recipes import require_recipe
 from docs_over_priors.training_overrides import (
@@ -52,6 +53,7 @@ image = (
     )
     .add_local_dir(str(Path(__file__).resolve().parents[1] / "configs"), remote_path=CONFIG_ROOT)
     .add_local_python_source(
+        "docs_over_priors.modal.checkpoints",
         "docs_over_priors.modal.inline_config",
         "docs_over_priors.modal.gpu_memory",
         "docs_over_priors.recipes",
@@ -83,18 +85,11 @@ def resolve_volume_path(value: str) -> Path:
     """Accept a Volume-relative or mounted POSIX path, refusing traversal outside the Volume."""
     path = PurePosixPath(value)
     if not value or "\\" in value or ".." in path.parts:
-        raise ValueError("dataset_path must be a POSIX path inside halo-dop-smoke")
+        raise ValueError(f"{value!r} must be a POSIX path inside halo-dop-smoke")
     mounted = path if path.is_absolute() else PurePosixPath(VOLUME_MOUNT) / path
     if not mounted.is_relative_to(VOLUME_MOUNT) or mounted == PurePosixPath(VOLUME_MOUNT):
-        raise ValueError("dataset_path must point inside /mnt/halo")
+        raise ValueError(f"{value!r} must point inside /mnt/halo")
     return Path(str(mounted))
-
-
-def validate_output_name(output_name: str) -> None:
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", output_name):
-        raise ValueError(
-            "output_name must be 1-96 letters, digits, dots, underscores or hyphens; start with a letter/digit"
-        )
 
 
 def load_config(config_name: str, dataset_path: str, output_name: str, max_steps: int) -> dict:
@@ -334,30 +329,8 @@ def build_launch_request(config_name: str, cfg: "wh.InlineConfig", overrides: tu
     )
 
 
-def require_latest_adapter(output_dir: Path) -> Path:
-    candidates = []
-    for path in output_dir.glob("checkpoint-*"):
-        match = re.fullmatch(r"checkpoint-(\d+)", path.name)
-        if match and all(
-            (path / name).is_file()
-            for name in ("trainer_state.json", "adapter_config.json", "adapter_model.safetensors")
-        ):
-            candidates.append((int(match[1]), path))
-    if not candidates:
-        raise FileNotFoundError(f"no complete LoRA checkpoint under {output_dir}")
-    return max(candidates)[1]
-
-
-@app.function(image=image, volumes={VOLUME_MOUNT: volume}, cpu=8, memory=65536, timeout=1800)
-def merge(output_name: str) -> dict:
-    validate_output_name(output_name)
-    volume.reload()
-    output_dir = VOLUME_ROOT / "checkpoints" / output_name
-    summary_path = output_dir / "training_summary.json"
-    if not summary_path.is_file() or json.loads(summary_path.read_text(encoding="utf-8"))["returncode"] != 0:
-        raise RuntimeError("merge requires a completed successful train stage; inspect training_summary.json")
-    adapter_dir = require_latest_adapter(output_dir)
-    step = json.loads((adapter_dir / "trainer_state.json").read_text(encoding="utf-8"))["global_step"]
+def merge_into(adapter_dir: Path, output_name: str) -> dict:
+    """Merge `adapter_dir` into its base model at merged/<output_name>; refuses a populated output."""
     merged_dir = VOLUME_ROOT / "merged" / output_name
     if merged_dir.exists() and any(merged_dir.iterdir()):
         raise FileExistsError("merged output is already populated; choose a fresh output_name for training")
@@ -381,10 +354,36 @@ def merge(output_name: str) -> dict:
     return {
         "adapter_dir": str(adapter_dir),
         "merged_dir": str(merged_dir),
-        "global_step": step,
         "merge_seconds": round(time.monotonic() - started, 1),
         "merged_files": sorted(path.name for path in merged_dir.iterdir()),
     }
+
+
+@app.function(image=image, volumes={VOLUME_MOUNT: volume}, cpu=8, memory=65536, timeout=1800)
+def merge(output_name: str) -> dict:
+    validate_output_name(output_name)
+    volume.reload()
+    output_dir = VOLUME_ROOT / "checkpoints" / output_name
+    summary_path = output_dir / "training_summary.json"
+    if not summary_path.is_file() or json.loads(summary_path.read_text(encoding="utf-8"))["returncode"] != 0:
+        raise RuntimeError("merge requires a completed successful train stage; inspect training_summary.json")
+    adapter_dir = require_latest_adapter(output_dir)
+    step = json.loads((adapter_dir / "trainer_state.json").read_text(encoding="utf-8"))["global_step"]
+    return {**merge_into(adapter_dir, output_name), "global_step": step}
+
+
+@app.function(image=image, volumes={VOLUME_MOUNT: volume}, cpu=8, memory=65536, timeout=1800)
+def merge_adapter(adapter_path: str, output_name: str) -> dict:
+    """Merge an adapter that was not trained here (one uploaded to the Volume, e.g. a weight average)."""
+    validate_output_name(output_name)
+    volume.reload()
+    adapter_dir = resolve_volume_path(adapter_path)
+    missing = [
+        name for name in ("adapter_config.json", "adapter_model.safetensors") if not (adapter_dir / name).is_file()
+    ]
+    if missing:
+        raise FileNotFoundError(f"{adapter_path} on halo-dop-smoke lacks {missing}")
+    return merge_into(adapter_dir, output_name)
 
 
 @app.local_entrypoint()
@@ -396,10 +395,16 @@ def main(
     max_steps: int = 0,
     timeout: int = 3600,
     overrides: str = "",
+    adapter_path: str = "",
 ) -> None:
-    """`overrides` is comma-separated KEY=VALUE scalars for Halo, e.g. `kl_beta=0.05,learning_rate=3e-6`."""
-    if stage not in ("check", "train", "merge"):
-        raise ValueError("stage must be check, train or merge")
+    """`overrides` is comma-separated KEY=VALUE scalars for Halo, e.g. `kl_beta=0.05,learning_rate=3e-6`.
+
+    `--stage merge-adapter --adapter-path DIR` merges an adapter folder already on the Volume (no training).
+    """
+    if stage not in ("check", "train", "merge", "merge-adapter"):
+        raise ValueError("stage must be check, train, merge or merge-adapter")
+    if bool(adapter_path) != (stage == "merge-adapter"):
+        raise ValueError("--adapter-path goes with --stage merge-adapter, and only with it")
     require_recipe(config_name)
     override_values = split_override_list(overrides)
     output_name = output_name or config_name
@@ -408,6 +413,9 @@ def main(
         raise ValueError("timeout must be 60-86400 seconds")
     if stage == "merge":
         result = merge.with_options(timeout=timeout).remote(output_name)
+    elif stage == "merge-adapter":
+        resolve_volume_path(adapter_path)
+        result = merge_adapter.with_options(timeout=timeout).remote(adapter_path, output_name)
     else:
         if stage == "train" and not dataset_path:
             raise ValueError("train requires --dataset-path on halo-dop-smoke")

@@ -12,9 +12,9 @@ from vllm.lora.request import LoRARequest
 
 from docs_over_priors.data_pipeline.records import read_jsonl, require_record_id
 from docs_over_priors.hf_jobs.stages import BASE_MODEL
+from docs_over_priors.sampling_adapter import load_sampling_adapter
 
 MODEL_FILES = ("params.json", "consolidated.safetensors", "tekken.json", "SYSTEM_PROMPT.txt")
-MIN_LORA_RANK_CAPACITY = 32
 
 
 def load_prompts(path: Path, limit: int) -> list[dict]:
@@ -66,18 +66,9 @@ def main() -> None:
     download_options = {}
     chat_options = {}
     if args.adapter is not None:
-        config = json.loads((args.adapter / "adapter_config.json").read_text(encoding="utf-8"))
-        if config.get("base_model_name_or_path") != BASE_MODEL:
-            raise ValueError(f"The LoRA adapter must be trained on {BASE_MODEL}")
-        ranks = [config["r"], *(config.get("rank_pattern") or {}).values()]
-        if any(type(rank) is not int or rank < 1 for rank in ranks):
-            raise ValueError("LoRA ranks must be positive integers")
-        required_rank = max(MIN_LORA_RANK_CAPACITY, *ranks)
-        max_rank = next((rank for rank in get_args(MaxLoRARanks) if rank >= required_rank), None)
-        if max_rank is None:
-            raise ValueError(f"vLLM does not support LoRA rank {required_rank}")
+        max_rank, revision = load_sampling_adapter(args.adapter, BASE_MODEL, get_args(MaxLoRARanks))
         engine_options.update(enable_lora=True, max_lora_rank=max_rank)
-        if revision := config.get("revision"):
+        if revision:
             download_options["revision"] = revision
         chat_options["lora_request"] = LoRARequest("sampling-adapter", 1, str(args.adapter))
     if args.model is None:

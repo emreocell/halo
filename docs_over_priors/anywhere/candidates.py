@@ -2,6 +2,7 @@
 
 A candidate is a training file with a name, an optional training seed and a role: `candidate` (selectable), `control`
 (trained and evaluated, never selected) or `reference` (already trained; its completions are listed in `results`).
+An adapter candidate names a LoRA adapter folder (`adapter`) instead: it is evaluated as it is, never trained.
 `verify_manifest` refuses a file that is missing, changed, not JSON Lines of prompt rows, or of another length.
 """
 
@@ -15,6 +16,8 @@ MANIFEST_VERSION = 1
 CANDIDATE, CONTROL, REFERENCE = "candidate", "control", "reference"
 ROLES = (CANDIDATE, CONTROL, REFERENCE)
 BASE_NAME = "base"
+ADAPTER_CONFIG, ADAPTER_WEIGHTS = "adapter_config.json", "adapter_model.safetensors"
+TRAINING_FIELDS = ("path", "rows", "teacher_share")
 
 
 class ManifestError(ValueError):
@@ -34,13 +37,14 @@ class Candidate:
     name: str
     label: str
     role: str
-    path: Path
+    path: Path | None
     sha256: str
-    rows: int
-    teacher_share: float
+    rows: int | None
+    teacher_share: float | None
     description: str
     seed: int | None
     results: Completions | None
+    adapter: Path | None = None
 
     @property
     def overrides(self) -> tuple[str, ...]:
@@ -71,9 +75,14 @@ class Manifest:
             raise ManifestError(f"--only names only already-trained references: {sorted(wanted)}")
         return chosen
 
-    def reference(self) -> Candidate:
-        references = [candidate for candidate in self.candidates if candidate.role == REFERENCE]
-        return references[0]
+    def reference(self, name: str | None = None) -> Candidate:
+        """The submitted model (role `reference`), or the candidate named by slug or label that a round compares to."""
+        if name is None:
+            return next(candidate for candidate in self.candidates if candidate.role == REFERENCE)
+        for candidate in self.candidates:
+            if name.casefold() in (candidate.name.casefold(), candidate.label.casefold()):
+                return candidate
+        raise ManifestError(f"--reference names no candidate: {name!r}")
 
 
 def _paths(value: object, where: str) -> tuple[Path, ...]:
@@ -91,10 +100,17 @@ def _completions(value: object, where: str) -> Completions:
 def _candidate(entry: object) -> Candidate:
     if not isinstance(entry, dict):
         raise ManifestError("every candidate must be an object")
-    required = ("name", "label", "role", "path", "sha256", "rows", "teacher_share", "description")
+    adapter = "adapter" in entry
+    required = ("name", "label", "role", "sha256", "description", *(("adapter",) if adapter else TRAINING_FIELDS))
     if missing := [key for key in required if key not in entry]:
         raise ManifestError(f"candidate {entry.get('name', '?')!r} lacks {missing}")
     name = entry["name"]
+    if adapter and (
+        extra := [key for key in TRAINING_FIELDS if key in entry] + ["seed"] * (entry.get("seed") is not None)
+    ):
+        raise ManifestError(f"{name}: an adapter candidate is evaluated, not trained; drop {extra}")
+    if adapter and entry["role"] == REFERENCE:
+        raise ManifestError(f"{name}: a reference lists its stored results, not an adapter")
     if len(name) > MAX_NAME_LENGTH or not NAME_PATTERN.fullmatch(name) or name == BASE_NAME:
         raise ManifestError(f"candidate name {name!r} must be a lowercase slug (not {BASE_NAME!r})")
     if entry["role"] not in ROLES:
@@ -105,20 +121,23 @@ def _candidate(entry: object) -> Candidate:
     reference = entry["role"] == REFERENCE
     if reference != ("results" in entry):
         raise ManifestError(f"{name}: only a reference lists `results`, and a reference must")
-    share = entry["teacher_share"]
-    if not isinstance(share, int | float) or not 0 <= share <= 1 or not isinstance(entry["rows"], int):
+    share = entry.get("teacher_share")
+    if not adapter and (
+        not isinstance(share, int | float) or not 0 <= share <= 1 or not isinstance(entry["rows"], int)
+    ):
         raise ManifestError(f"{name}: rows must be an integer and teacher_share a fraction")
     return Candidate(
         name=name,
         label=entry["label"],
         role=entry["role"],
-        path=Path(entry["path"]),
+        path=None if adapter else Path(entry["path"]),
         sha256=entry["sha256"],
-        rows=entry["rows"],
-        teacher_share=float(share),
+        rows=entry.get("rows"),
+        teacher_share=None if adapter else float(share),
         description=entry["description"],
         seed=seed,
         results=_completions(entry["results"], f"{name}.results") if reference else None,
+        adapter=Path(entry["adapter"]) if adapter else None,
     )
 
 
@@ -162,8 +181,12 @@ def parse_training_file(path: Path) -> int:
 
 
 def verify_manifest(manifest: Manifest, candidates: list[Candidate] | None = None) -> None:
-    """Check each training file (all trainable candidates by default) against the hash and row count it was listed with."""
+    """Check each training file (all trainable candidates by default) against the hash and row count it was listed with,
+    and each adapter folder's weights against their hash."""
     for candidate in manifest.candidates if candidates is None else candidates:
+        if candidate.adapter is not None:
+            _verify_adapter(candidate)
+            continue
         if not candidate.path.is_file():
             raise ManifestError(f"{candidate.name}: training file {candidate.path} does not exist")
         if (actual := file_digest(candidate.path)) != candidate.sha256:
@@ -174,6 +197,16 @@ def verify_manifest(manifest: Manifest, candidates: list[Candidate] | None = Non
             raise ManifestError(
                 f"{candidate.name}: {candidate.path.name} has {rows} rows, the manifest says {candidate.rows}"
             )
+
+
+def _verify_adapter(candidate: Candidate) -> None:
+    missing = [name for name in (ADAPTER_CONFIG, ADAPTER_WEIGHTS) if not (candidate.adapter / name).is_file()]
+    if missing:
+        raise ManifestError(f"{candidate.name}: adapter folder {candidate.adapter} lacks {missing}")
+    if (actual := file_digest(candidate.adapter / ADAPTER_WEIGHTS)) != candidate.sha256:
+        raise ManifestError(
+            f"{candidate.name}: {ADAPTER_WEIGHTS} has sha256 {actual}, the manifest says {candidate.sha256}"
+        )
 
 
 def result_files(manifest: Manifest) -> list[Path]:
