@@ -16,6 +16,8 @@ result. The model comes from the public Hub, or from the merged SFT smoke model 
     modal run docs_over_priors/modal/run_eval.py --stage eval --external code_update_arena --cua-samples 5
     modal run docs_over_priors/modal/run_eval.py --stage eval --external code_update_arena,natural,general,humaneval
     modal run docs_over_priors/modal/run_eval.py --stage eval --external-only --external libevol --temperature 0
+    modal run docs_over_priors/modal/run_eval.py --stage eval --external-only --external safety --safety-variants dop_guard
+    modal run docs_over_priors/modal/run_eval.py --stage eval --external-only --external planted --planted-prompts p.jsonl
     modal volume get halo-dop-smoke eval_out/base.jsonl ./base.jsonl
 
 `--model` takes `base`, `smoke-sft` or any Hub id or Volume path.
@@ -36,7 +38,7 @@ import modal
 from docs_over_priors.build.splits import STDLIB, resolve_pools
 from docs_over_priors.eval import faithqa, gsm8k, libevol
 from docs_over_priors.eval.code_update_arena import DEFAULT_ITEMS as DEFAULT_CUA_ITEMS
-from docs_over_priors.eval.run_eval import EXTERNAL_EVALS
+from docs_over_priors.eval.run_eval import DIAGNOSTIC_EXTERNALS, EXTERNAL_EVALS
 from docs_over_priors.eval.settings import (
     ANSWER_INSTRUCTIONS,
     DEFAULT_BATCH_SIZE,
@@ -112,9 +114,10 @@ def resolve_model(name: str) -> str:
 def external_arguments(external: str) -> list[str]:
     """One `--external` flag per benchmark of a comma- or space-separated list; an unknown name is refused."""
     names = list(dict.fromkeys(name for name in re.split(r"[,\s]+", external) if name))
-    unknown = [name for name in names if name not in EXTERNAL_EVALS]
+    known = EXTERNAL_EVALS | DIAGNOSTIC_EXTERNALS
+    unknown = [name for name in names if name not in known]
     if unknown:
-        raise SystemExit(f"--external must name {', '.join(EXTERNAL_EVALS)}, not {', '.join(unknown)}")
+        raise SystemExit(f"--external must name {', '.join(known)}, not {', '.join(unknown)}")
     return [argument for name in names for argument in ("--external", name)]
 
 
@@ -320,6 +323,12 @@ def main(
     cua_half: str = "",
     libevol_slice: str = "",
     libevol_extraction: str = "",
+    cua_system_guard: str = "",
+    cua_conditions: str = "",
+    safety_variants: str = "",
+    safety_sets: str = "",
+    planted_prompts: str = "",
+    planted_arms: str = "",
 ) -> None:
     """`out` is a local path (outside the repository) that receives the full result JSON of an eval stage.
 
@@ -372,6 +381,20 @@ def main(
             arguments += ["--cua-prompt-style", cua_prompt_style]
         if cua_half:
             arguments += ["--cua-half", cua_half]
+        if cua_system_guard:
+            arguments += ["--cua-system-guard", cua_system_guard]
+        if cua_conditions:
+            arguments += ["--cua-conditions", cua_conditions]
+        if safety_variants:
+            arguments += ["--safety-variants", *safety_variants.split()]
+        if safety_sets:
+            arguments += ["--safety-sets", *safety_sets.split()]
+        if planted_prompts:
+            if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*", planted_prompts):
+                raise ValueError("--planted-prompts requires a filename under inputs on the Volume")
+            arguments += ["--planted-prompts", f"{VOLUME_MOUNT}/inputs/{planted_prompts}"]
+        if planted_arms:
+            arguments += ["--planted-arms", *planted_arms.split()]
         if faithqa_n != faithqa.DEFAULT_ROWS:
             arguments += ["--faithqa-n", str(faithqa_n)]
         if libevol.NAME in external_flags[1::2]:
