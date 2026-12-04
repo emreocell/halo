@@ -677,7 +677,7 @@ def main(argv: list[str] | None = None, *, load_generator=load_hf_generator, bui
             raise
         stages[name] = COMPLETED if external[name]["status"] == "ok" else external[name]["status"]
         write_checkpoint(result, stages, None, rows, path, args.completions_out)
-        sys.stdout.write(f"{EXTERNAL_EVALS[name].format_summary(external[name])}\n")
+        sys.stdout.write(f"{(EXTERNAL_EVALS | DIAGNOSTIC_EXTERNALS)[name].format_summary(external[name])}\n")
     if external:
         result["generation_incl_external"] = generator.describe()
         write_outputs(result, rows, path, args.completions_out)

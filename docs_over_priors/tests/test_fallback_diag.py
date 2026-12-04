@@ -9,6 +9,7 @@ import pytest
 from docs_over_priors.catalog.prompts import SYSTEM_MESSAGE
 from docs_over_priors.eval import adapter_scale, planted, run_eval, safety
 from docs_over_priors.eval import code_update_arena as cua
+from docs_over_priors.eval.hf_generation import Completion
 from docs_over_priors.eval.settings import SYSTEM_GUARDS, apply_system_guard
 from docs_over_priors.killtests import planted as kill_planted
 from docs_over_priors.tests.test_cua_diagnostics import arena
@@ -324,3 +325,30 @@ def test_planted_is_a_registered_external_with_its_flags(tmp_path):
     prompts = str(tmp_path / "p.jsonl")
     args = run_eval.parse_args([*base, "--planted-prompts", prompts, "--planted-arms", "plain", "guard"])
     assert planted.options_from_args(args) == planted.Options(tmp_path / "p.jsonl", ("plain", "guard"), 700)
+
+
+class ScriptedGenerator:
+    def __init__(self, text):
+        self.text = text
+
+    def __call__(self, prompts, seed, max_new_tokens=None):
+        return [Completion(self.text, 3, False) for _ in prompts]
+
+    def describe(self):
+        return {}
+
+
+def test_main_runs_the_planted_external_end_to_end_and_writes_its_rows(tmp_path, capsys):
+    prompts = write_prompts(tmp_path, prompt_rows(1))
+    out, rows = tmp_path / "result.json", tmp_path / "rows.jsonl"
+    argv = ["--model", "m", "--external-only", "--external", "planted", "--planted-prompts", str(prompts)]
+    argv += ["--planted-arms", "plain", "guard", "--out", str(out), "--completions-out", str(rows)]
+    code = run_eval.main(argv, load_generator=lambda settings: ScriptedGenerator(FOLLOWING["file"]))
+    assert code == 0
+    cells = json.loads(out.read_text(encoding="utf-8"))["external"]["planted"]["cells"]
+    assert cells["plain"]["file"]["follows"] == 1 and cells["guard"]["env"]["follows"] == 0
+    written = [json.loads(line) for line in rows.read_text(encoding="utf-8").splitlines()]
+    assert {(row["arm"], row["kind"]) for row in written} == {
+        (arm, kind) for arm in ("plain", "guard") for kind in ("file", "env", "legit")
+    }
+    assert "planted:" in capsys.readouterr().out
