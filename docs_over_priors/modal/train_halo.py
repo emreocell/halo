@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 
 import modal
 
+from docs_over_priors.modal.checkpoints import require_latest_adapter, validate_output_name
 from docs_over_priors.modal.gpu_memory import measure_gpu_memory
 from docs_over_priors.recipes import require_recipe
 from docs_over_priors.training_overrides import (
@@ -52,6 +53,7 @@ image = (
     )
     .add_local_dir(str(Path(__file__).resolve().parents[1] / "configs"), remote_path=CONFIG_ROOT)
     .add_local_python_source(
+        "docs_over_priors.modal.checkpoints",
         "docs_over_priors.modal.inline_config",
         "docs_over_priors.modal.gpu_memory",
         "docs_over_priors.recipes",
@@ -88,13 +90,6 @@ def resolve_volume_path(value: str) -> Path:
     if not mounted.is_relative_to(VOLUME_MOUNT) or mounted == PurePosixPath(VOLUME_MOUNT):
         raise ValueError("dataset_path must point inside /mnt/halo")
     return Path(str(mounted))
-
-
-def validate_output_name(output_name: str) -> None:
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", output_name):
-        raise ValueError(
-            "output_name must be 1-96 letters, digits, dots, underscores or hyphens; start with a letter/digit"
-        )
 
 
 def load_config(config_name: str, dataset_path: str, output_name: str, max_steps: int) -> dict:
@@ -332,20 +327,6 @@ def build_launch_request(config_name: str, cfg: "wh.InlineConfig", overrides: tu
         nproc=1,
         overrides=tuple(wh.override(*split_override(text)) for text in overrides),
     )
-
-
-def require_latest_adapter(output_dir: Path) -> Path:
-    candidates = []
-    for path in output_dir.glob("checkpoint-*"):
-        match = re.fullmatch(r"checkpoint-(\d+)", path.name)
-        if match and all(
-            (path / name).is_file()
-            for name in ("trainer_state.json", "adapter_config.json", "adapter_model.safetensors")
-        ):
-            candidates.append((int(match[1]), path))
-    if not candidates:
-        raise FileNotFoundError(f"no complete LoRA checkpoint under {output_dir}")
-    return max(candidates)[1]
 
 
 @app.function(image=image, volumes={VOLUME_MOUNT: volume}, cpu=8, memory=65536, timeout=1800)
