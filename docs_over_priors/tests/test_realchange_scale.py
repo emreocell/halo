@@ -16,7 +16,7 @@ from docs_over_priors.realchange import container_driver
 from docs_over_priors.realchange.assemble import assemble, pick_variants, pick_verified
 from docs_over_priors.realchange.candidates import KINDS, Candidate, extraction_prompt, find_refs, gate_entry
 from docs_over_priors.realchange.drafts import task_number
-from docs_over_priors.realchange.helper import ask_helper
+from docs_over_priors.realchange.helper import ask_helper, reopen_truncated
 from docs_over_priors.realchange.items import CHANGE_TYPES, build_row, render_doc
 from docs_over_priors.realchange.pages import (
     PREVIOUS,
@@ -429,3 +429,17 @@ def test_fix_bullets_become_their_own_spans_without_repeating_behaviour_bullets_
     assert [span.id for span in fixes] == ["3.8-changelog3-000"]
     assert "fromtimestamp" in fixes[0].text and "deque" not in fixes[0].text and "prod" not in fixes[0].text
     assert "prod" in changelog_spans(page)[0].text
+
+
+def test_reopen_truncated_marks_only_cut_off_replies_as_failed_and_keeps_their_cost(tmp_path):
+    journal = tmp_path / "j.jsonl"
+    rows = [
+        {"id": "a", "sample": 0, "text": "", "error": "", "cost": 0.5, "finish_reason": "length"},
+        {"id": "b", "sample": 0, "text": "ok", "error": "", "cost": 0.25, "finish_reason": "stop"},
+        {"id": "c", "sample": 0, "text": "", "error": "HTTP 500", "cost": 0.0},
+    ]
+    journal.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    assert reopen_truncated(journal) == 1
+    after = {row["id"]: row for row in map(json.loads, journal.read_text(encoding="utf-8").splitlines())}
+    assert after["a"]["error"].startswith("truncated") and after["a"]["cost"] == 0.5
+    assert after["b"]["error"] == "" and after["c"]["error"] == "HTTP 500"

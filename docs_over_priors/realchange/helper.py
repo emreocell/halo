@@ -4,6 +4,7 @@ import json
 import re
 from pathlib import Path
 
+from docs_over_priors.data_pipeline.jsonl import read_jsonl, write_jsonl
 from docs_over_priors.distill.teachers import (
     BASETEN_ENDPOINT,
     NEBIUS_ENDPOINT,
@@ -51,6 +52,21 @@ def parse_json_reply(text: str) -> object:
         except ValueError:
             continue
     raise ValueError("the reply holds no JSON value")
+
+
+def reopen_truncated(journal: Path) -> int:
+    """Mark every journaled reply cut off at the token limit as failed, so the next run sends it again.
+
+    The cost stays counted. Returns the number of requests reopened.
+    """
+    rows = read_jsonl(journal)
+    reopened = 0
+    for row in rows:
+        if not row["error"] and row.get("finish_reason") == "length":
+            row["error"] = "truncated: sent again with a higher token limit"
+            reopened += 1
+    write_jsonl(journal, rows)
+    return reopened
 
 
 def ask_helper(

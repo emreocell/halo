@@ -36,7 +36,15 @@ from docs_over_priors.realchange.drafts import (
     Draft,
     draft_candidates,
 )
-from docs_over_priors.realchange.helper import DEFAULT_HELPER, HELPERS, PROVIDER_KEYS, PROVIDERS, WORKERS, ask_helper
+from docs_over_priors.realchange.helper import (
+    DEFAULT_HELPER,
+    HELPERS,
+    PROVIDER_KEYS,
+    PROVIDERS,
+    WORKERS,
+    ask_helper,
+    reopen_truncated,
+)
 from docs_over_priors.realchange.mine import extract_candidates
 from docs_over_priors.realchange.overlap import arena_updates, load_natural_records, natural_paths
 from docs_over_priors.realchange.pages import (
@@ -79,13 +87,16 @@ def _print(value: object) -> None:
 
 def _asker(args: argparse.Namespace, journal: str, summaries: list[dict]) -> Callable[[list[dict]], dict[str, str]]:
     def ask(prompts: list[dict]) -> dict[str, str]:
+        path = args.work / f"{journal}-{args.model.rsplit('/', 1)[-1]}.journal.jsonl"
+        if args.retry_truncated and path.exists():
+            sys.stdout.write(f"reopened {reopen_truncated(path)} truncated requests\n")
         replies, summary = ask_helper(
             prompts,
-            args.work / f"{journal}-{args.model.rsplit('/', 1)[-1]}.journal.jsonl",
+            path,
             model=args.model,
             budget=args.budget,
             key=_helper_key(args.provider),
-            max_tokens=MAX_TOKENS,
+            max_tokens=args.max_tokens,
             workers=args.workers,
             provider=args.provider,
         )
@@ -321,6 +332,8 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("--model", choices=sorted(HELPERS), default=DEFAULT_HELPER)
         command.add_argument("--provider", choices=sorted(PROVIDERS), default="baseten")
         command.add_argument("--workers", type=int, default=WORKERS, help="concurrent helper requests")
+        command.add_argument("--retry-truncated", action="store_true", help="send replies cut off at the limit again")
+        command.add_argument("--max-tokens", type=int, default=MAX_TOKENS, help="completion limit, reasoning included")
         command.add_argument("--budget", type=float, default=DEFAULT_BUDGET[name], help="USD cap for this stage")
         if name == "variant":
             command.add_argument(
