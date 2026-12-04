@@ -39,6 +39,7 @@ from docs_over_priors.data_pipeline.jsonl import read_jsonl, write_jsonl
 from docs_over_priors.distill import rationale
 from docs_over_priors.distill.teachers import BASETEN_TEACHERS, TEACHERS, latest_requests, query_teacher
 from docs_over_priors.realchange.helper import DEFAULT_HELPER, PROVIDER_KEYS, ask_helper, reopen_truncated
+from docs_over_priors.realchange.holdout import Holdout, drop_held_out, load_holdout
 from docs_over_priors.realchange.mass_drafts import (
     EXPECTED_DRAFT_TOKENS,
     FIRST_TASK,
@@ -344,11 +345,16 @@ def run_verify(args: argparse.Namespace) -> int:
     return 0
 
 
+def _holdout(args: argparse.Namespace) -> Holdout | None:
+    return load_holdout(args.exclude) if args.exclude else None
+
+
 def run_assemble(args: argparse.Namespace) -> int:
     records, judged = load_drafts(args.work), _verified(args.work)
     changed = [r["id"] for r in records if r["id"] in judged and judged[r["id"]]["record_sha256"] != record_digest(r)]
     if changed:
         raise SystemExit(f"{len(changed)} drafts changed after verification (first {changed[0]}); run verify again")
+    records, held_out = drop_held_out(records, _holdout(args))
     passed = {key for key, row in judged.items() if row["gate"]["kept"]}
     picked = pick_per_change(records, passed)
     arena, natural = arena_updates(read_jsonl(args.arena)), natural_records()
@@ -373,6 +379,8 @@ def run_assemble(args: argparse.Namespace) -> int:
         "items_by_library": dict(sorted(Counter(item["library"] for item in items).items())),
         "items_by_gate_rule": dict(sorted(Counter(item["verification"]["gate"]["rule"] for item in items).items())),
     }
+    if args.exclude:
+        stages["dropped_screening_holdout"] = held_out
     _write_json(args.work / "assembly.json", {"stages": stages, "dropped": dropped})
     _print(stages)
     return 0
@@ -433,7 +441,10 @@ def _teacher_answers(args: argparse.Namespace, items: list[dict]) -> list:
 
 
 def run_teach(args: argparse.Namespace) -> int:
-    items = {item["id"]: item for item in read_jsonl(args.out / "items.jsonl")}
+    kept, held_out = drop_held_out(read_jsonl(args.out / "items.jsonl"), _holdout(args))
+    if held_out:
+        _print({"dropped_screening_holdout": held_out})
+    items = {item["id"]: item for item in kept}
     answers = [answer for answer in _teacher_answers(args, list(items.values())) if answer.item in items]
     runs = {(a.teacher, a.sample, a.item): answer_run(a, items[a.item]) for a in answers}
     run_one = load_runner(args.verify_kit)
@@ -632,6 +643,10 @@ def build_parser() -> argparse.ArgumentParser:
     for command in (verify, teach, longplan):
         command.add_argument("--verify-kit", type=Path, required=True, help="the verify-kit directory (verify.py)")
         command.add_argument("--jobs", type=int, default=WORKERS, help="parallel containers")
+    for command in (assemble, teach):
+        command.add_argument(
+            "--exclude", type=Path, help="screening holdout ids.json: drop its libraries, changes and items"
+        )
     for command in (draft, variant):
         command.add_argument("--retry-truncated", action="store_true", help="resend replies cut at the token limit")
         command.add_argument("--max-tokens", type=int, default=HELPER_MAX_TOKENS)
