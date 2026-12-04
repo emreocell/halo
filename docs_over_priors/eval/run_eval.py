@@ -162,6 +162,7 @@ class Settings:
     adapter: Path | None = None
     adapter_name: str | None = None
     answer_instruction: str = NO_INSTRUCTION
+    template_default_system: bool = False
 
 
 def _log(message: str) -> None:
@@ -265,6 +266,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         parser.error(f"--answer-instruction does not apply to --external {', '.join(uninstructed)}")
     if args.external_only and not args.external:
         parser.error("--external-only needs --external")
+    cua_diagnostic = args.cua_prompt_style != code_update_arena.STANDARD_PROMPT or args.cua_half is not None
+    if cua_diagnostic and "code_update_arena" not in args.external:
+        parser.error("--cua-prompt-style and --cua-half need --external code_update_arena")
     if not 1 <= args.gsm8k_n <= gsm8k.DATASET.size:
         parser.error(f"--gsm8k-n must be between 1 and {gsm8k.DATASET.size}")
     if not 1 <= args.faithqa_n <= faithqa.POOL_SIZE:
@@ -312,7 +316,12 @@ def check_system_message(row: dict) -> None:
 
 def load_hf_generator(settings: Settings) -> Generator:
     return HfGenerator(
-        settings.model, settings.temperature, settings.max_new_tokens, settings.batch_size, settings.adapter
+        settings.model,
+        settings.temperature,
+        settings.max_new_tokens,
+        settings.batch_size,
+        settings.adapter,
+        settings.template_default_system,
     )
 
 
@@ -614,6 +623,7 @@ def main(argv: list[str] | None = None, *, load_generator=load_hf_generator, bui
         adapter=args.adapter,
         adapter_name=args.adapter_label or (None if args.adapter is None else str(args.adapter)),
         answer_instruction=args.answer_instruction,
+        template_default_system=args.cua_prompt_style == code_update_arena.NO_SYSTEM_PROMPT,
     )
     if mbpp_test.NAME in args.external:
         require_container("MBPP test items")

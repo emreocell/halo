@@ -34,10 +34,20 @@ def check_rendering(rendered: str, system_text: str) -> None:
         raise RenderingError(f"the rendered prompt carries the template's default system prompt ({found})")
 
 
-def render_prompts(tokenizer, prompts: list[list[dict]]) -> list[str]:
-    """Apply the chat template to every conversation and verify each rendering."""
+def render_prompts(tokenizer, prompts: list[list[dict]], *, template_default_system: bool = False) -> list[str]:
+    """Apply the chat template to every conversation and verify each rendering.
+
+    With `template_default_system` (a diagnostic), a conversation without a system message is rendered with the
+    template's dated default prompt, which must then be present; one with a system message is checked as always.
+    """
     rendered = []
     for messages in prompts:
+        if template_default_system and messages and messages[0]["role"] == "user":
+            text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+            if not all(marker in text for marker in DEFAULT_PROMPT_MARKERS):
+                raise RenderingError("a prompt without a system message lacks the template's default system prompt")
+            rendered.append(text)
+            continue
         if not messages or messages[0]["role"] != "system":
             raise RenderingError("every prompt needs an explicit system message as its first message")
         text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
@@ -102,7 +112,13 @@ class HfGenerator:
     """
 
     def __init__(
-        self, model: str, temperature: float, max_new_tokens: int, batch_size: int, adapter: Path | None = None
+        self,
+        model: str,
+        temperature: float,
+        max_new_tokens: int,
+        batch_size: int,
+        adapter: Path | None = None,
+        template_default_system: bool = False,
     ):
         # Require the inference stack only when loading a model.
         torch = import_module("torch")
@@ -111,6 +127,7 @@ class HfGenerator:
         self._torch, self._transformers = torch, transformers
         self._device = "cuda" if torch.cuda.is_available() else "cpu"
         self._temperature, self._max_new_tokens, self._batch_size = temperature, max_new_tokens, batch_size
+        self._template_default_system = template_default_system
         self._tokenizer = transformers.AutoTokenizer.from_pretrained(model)
         self._tokenizer.padding_side = "left"
         if self._tokenizer.pad_token is None:
@@ -131,7 +148,7 @@ class HfGenerator:
     def __call__(self, prompts: list[list[dict]], seed: int, max_new_tokens: int | None = None) -> list[Completion]:
         torch = self._torch
         limit = max_new_tokens or self._max_new_tokens
-        texts = render_prompts(self._tokenizer, prompts)
+        texts = render_prompts(self._tokenizer, prompts, template_default_system=self._template_default_system)
         completions: list[Completion | None] = [None] * len(texts)
         self._transformers.set_seed(seed)
         started = time.monotonic()

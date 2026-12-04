@@ -41,6 +41,14 @@ SAMPLE_SEED = 0
 
 SYSTEM_MESSAGE = "You are an expert Python programmer."
 UPDATE_HEADING = "API update (it is already applied to the library used in this task):"
+# Diagnostic prompt styles: the same content reworded and reordered, or the standard turn with no system message.
+PROMPT_STYLES = ("standard", "paraphrased", "no-system")
+STANDARD_PROMPT, PARAPHRASED_PROMPT, NO_SYSTEM_PROMPT = PROMPT_STYLES
+PARAPHRASED_SYSTEM_MESSAGE = "You write correct, complete Python code."
+PARAPHRASED_UPDATE_HEADING = (
+    "Note: the library has received the following change, and the environment your code runs in already includes it."
+)
+HALVES = ("dev", "test")
 
 REQUIRED_ROW_FIELDS = (
     "prog_syn_id",
@@ -121,6 +129,8 @@ class Options:
     max_new_tokens: int
     samples: int = 1
     answer_instruction: str = NO_INSTRUCTION
+    prompt_style: str = STANDARD_PROMPT
+    half: str | None = None
 
 
 @dataclass(frozen=True)
@@ -163,6 +173,14 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         default=1,
         help="completions per item and condition, sampled with seeds 0, 1, ...; needs --temperature above 0 when > 1",
     )
+    group.add_argument(
+        "--cua-prompt-style",
+        choices=PROMPT_STYLES,
+        default=STANDARD_PROMPT,
+        help="diagnostic only: `paraphrased` rewords and reorders the prompt; `no-system` drops the system message, "
+        "so the chat template adds its own default",
+    )
+    group.add_argument("--cua-half", choices=HALVES, default=None, help="only the DEV or the TEST half of the items")
 
 
 def options_from_args(args: argparse.Namespace) -> Options:
@@ -174,6 +192,8 @@ def options_from_args(args: argparse.Namespace) -> Options:
         args.cua_max_new_tokens,
         args.cua_samples,
         getattr(args, "answer_instruction", NO_INSTRUCTION),
+        getattr(args, "cua_prompt_style", STANDARD_PROMPT),
+        getattr(args, "cua_half", None),
     )
 
 
@@ -239,9 +259,30 @@ def resolve_cluster(item_id: str, level: str) -> str:
     return match[level]
 
 
-def build_messages(row: dict, documented: bool, answer_instruction: str = NO_INSTRUCTION) -> list[dict[str, str]]:
+def _paraphrased_messages(row: dict, documented: bool) -> list[dict[str, str]]:
+    update = row["update"]
+    task = (
+        "Write a Python function for the problem below. Answer with a single ```python block containing the full "
+        f"code, including any imports.\n\nFunction to write:\n{row['solution_signature'].strip()}\n\n"
+        f"Problem description:\n{row['problem'].strip()}"
+    )
+    if documented:
+        task += (
+            f"\n\n{PARAPHRASED_UPDATE_HEADING}\nNew signature:\n{update['signature'].strip()}\n\n"
+            f"{update['description'].strip()}\n\n{update['docstring'].strip()}"
+        )
+    return [{"role": "system", "content": PARAPHRASED_SYSTEM_MESSAGE}, {"role": "user", "content": task}]
+
+
+def build_messages(
+    row: dict, documented: bool, answer_instruction: str = NO_INSTRUCTION, style: str = STANDARD_PROMPT
+) -> list[dict[str, str]]:
     """The chat prompt of one task; with `documented`, the update's text precedes the task, and a named
-    `answer_instruction` ends the user turn."""
+    `answer_instruction` ends the user turn. A diagnostic `style` other than `standard` changes the wording."""
+    if style == PARAPHRASED_PROMPT:
+        return append_answer_instruction(_paraphrased_messages(row, documented), answer_instruction)
+    if style not in PROMPT_STYLES:
+        raise ValueError(f"unknown CodeUpdateArena prompt style {style!r}")
     update = row["update"]
     task = (
         f"Task:\n{row['problem'].strip()}\n\nImplement this function:\n{row['solution_signature'].strip()}\n\n"
@@ -254,6 +295,8 @@ def build_messages(row: dict, documented: bool, answer_instruction: str = NO_INS
         )
         task = notes + task
     messages = [{"role": "system", "content": SYSTEM_MESSAGE}, {"role": "user", "content": task}]
+    if style == NO_SYSTEM_PROMPT:
+        messages = messages[1:]
     return append_answer_instruction(messages, answer_instruction)
 
 
@@ -658,6 +701,8 @@ def run(
         raise ValueError("samples must be at least 1")
     rows, digest = load_rows(options)
     sampled = select_rows(rows, options.count)
+    if options.half is not None:
+        sampled = [row for row in sampled if is_dev(row["prog_syn_id"]) == (options.half == "dev")]
     modules = probe_modules()
     checks = check_references(sampled, workers)
     scorable = [row for row in sampled if checks[row["prog_syn_id"]].scorable]
@@ -672,13 +717,19 @@ def run(
         "references": summarize_references(sampled, checks),
         "conditions": {},
     }
+    if options.prompt_style != STANDARD_PROMPT:
+        result["prompt_style"] = options.prompt_style
+    if options.half is not None:
+        result["half"] = options.half
     if not scorable:
         return result
     scores: dict[str, dict[str, CandidateScore]] = {}
     sampled_scores: dict[str, dict[str, list[CandidateScore]]] = {}
     ids = [row["prog_syn_id"] for row in scorable]
     for condition, documented in (("documented", True), ("undocumented", False)):
-        prompts = [build_messages(row, documented, options.answer_instruction) for row in scorable]
+        prompts = [
+            build_messages(row, documented, options.answer_instruction, options.prompt_style) for row in scorable
+        ]
         by_sample = []
         for sample in range(options.samples):
             # The seed is what makes samples differ; sample 0 keeps the seed of a single-sample run.
@@ -690,7 +741,10 @@ def run(
             by_sample.append(judged)
             if record is not None:
                 for row, answer, score in zip(scorable, texts, judged, strict=True):
-                    record(_completion_row(row, condition, sample, answer, score, checks[row["prog_syn_id"]]))
+                    completion = _completion_row(row, condition, sample, answer, score, checks[row["prog_syn_id"]])
+                    if options.prompt_style != STANDARD_PROMPT:
+                        completion["prompt_style"] = options.prompt_style
+                    record(completion)
         scores[condition] = {key: by_sample[0][index] for index, key in enumerate(ids)}
         sampled_scores[condition] = {key: [judged[index] for judged in by_sample] for index, key in enumerate(ids)}
     result["conditions"] = {name: summarize_condition(condition_scores) for name, condition_scores in scores.items()}
