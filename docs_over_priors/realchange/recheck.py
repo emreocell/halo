@@ -10,7 +10,7 @@ import re
 from dataclasses import dataclass
 
 from docs_over_priors.realchange.candidates import Candidate
-from docs_over_priors.realchange.overlap import OverlapHit, find_hits, function_paths
+from docs_over_priors.realchange.overlap import OverlapHit, function_paths, path_hits
 
 WORD = re.compile(r"\w+")
 RUN_WORDS = 6
@@ -56,12 +56,27 @@ def named_in(name: str, text: str) -> bool:
 
 def classify(candidate: Candidate, arena: dict[str, list[str]], natural: list[dict]) -> Verdict:
     """The path, name and text hits of one change, plus near hits (same class as a natural method)."""
+    paths = function_paths(candidate)
+    return classify_change(
+        candidate.id, candidate.api, candidate.module, paths, candidate_text(candidate), arena, natural
+    )
+
+
+def classify_change(
+    change: str,
+    shown: str,
+    module: str,
+    paths: tuple[str, ...],
+    text: str,
+    arena: dict[str, list[str]],
+    natural: list[dict],
+) -> Verdict:
+    """`classify` for a change given by its id, shown name, module, function paths and text."""
     by_path = {path: record["key"] for record in natural for path in record["paths"]}
-    hits = [f"{hit.against}: {hit.path} ({hit.detail[:60]})" for hit in find_hits(candidate, arena, by_path)]
-    text = candidate_text(candidate)
+    hits = [f"{hit.against}: {hit.path} ({hit.detail[:60]})" for hit in path_hits(paths, arena, by_path)]
     near = []
     for record in natural:
-        if record["module"] == candidate.module:
+        if record["module"] == module:
             for name in sorted(function_names(record)):
                 if named_in(name, text):
                     hits.append(f"natural_slice: text names {name!r} of {record['key']}")
@@ -69,14 +84,14 @@ def classify(candidate: Candidate, arena: dict[str, list[str]], natural: list[di
             if fraction >= SHARED_RUN_FRACTION:
                 hits.append(f"natural_slice: {fraction:.2f} of word runs shared with {record['key']}")
         classes = {path.rpartition(".")[0] for path in record["paths"]}
-        if set(function_paths(candidate)) & classes:
-            near.append(f"natural_slice: {candidate.api} is the class of {record['key']}")
+        if set(paths) & classes:
+            near.append(f"natural_slice: {shown} is the class of {record['key']}")
     for path, descriptions in arena.items():
-        if path.split(".")[0] == candidate.module and any(
+        if path.split(".")[0] == module and any(
             shared_runs(text, description) >= SHARED_RUN_FRACTION for description in descriptions
         ):
             hits.append(f"code_update_arena: text shares word runs with an update of {path}")
-    return Verdict(candidate.id, tuple(dict.fromkeys(hits)), tuple(dict.fromkeys(near)))
+    return Verdict(change, tuple(dict.fromkeys(hits)), tuple(dict.fromkeys(near)))
 
 
 def split_rows(rows: list[dict], verdicts: dict[str, Verdict]) -> tuple[list[dict], list[dict]]:

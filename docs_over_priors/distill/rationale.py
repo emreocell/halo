@@ -9,9 +9,10 @@ from collections.abc import Callable
 from pathlib import Path
 
 from docs_over_priors.data_pipeline.groups import load_scores
-from docs_over_priors.distill.teachers import TEACHERS, latest_requests, query_teacher
+from docs_over_priors.distill.teachers import TEACHERS, Teacher, latest_requests, query_teacher
 
 ANNOTATOR = "mistral-large-4-0"
+ANNOTATOR_OPTIONS = {"reasoning_effort": "low"}
 MAX_COMMENT_LINES = 2
 MAX_COMMENT_CHARS = 120
 MAX_TOKENS = 2500
@@ -110,13 +111,16 @@ def annotate(
     workers: int,
     plan: bool = False,
     known: dict[int, str] | None = None,
+    annotator: Teacher | None = None,
+    extra_body: dict | None = None,
     send: Callable | None = None,
     pause: Callable[[float], None] | None = None,
 ) -> tuple[dict[int, str], dict]:
     """Comments by row number and a summary; a row whose reply is not a valid comment is asked once more.
 
     Rows in `known` keep their comment and are never sent. Rows still without a valid comment are absent from the
-    result, and the caller keeps them unannotated.
+    result, and the caller keeps them unannotated. The default annotator is mistral-large-4-0 at low reasoning effort;
+    another `annotator` gets only the `extra_body` given.
     """
     transport = {name: value for name, value in (("send", send), ("pause", pause)) if value is not None}
     prompts = {
@@ -131,7 +135,7 @@ def annotate(
         if not pending:
             break
         summary = query_teacher(
-            TEACHERS[ANNOTATOR],
+            annotator or TEACHERS[ANNOTATOR],
             [prompts[number] for number in pending],
             journal,
             samples=attempt + 1,
@@ -140,7 +144,7 @@ def annotate(
             budget=budget,
             key=key,
             workers=workers,
-            extra_body={"reasoning_effort": "low"},
+            extra_body=extra_body if extra_body is not None else ANNOTATOR_OPTIONS if annotator is None else None,
             **transport,
         )
         budget_stop = budget_stop or summary["budget_stop"]

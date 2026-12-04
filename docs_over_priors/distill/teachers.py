@@ -51,6 +51,12 @@ TEACHERS = {
         Teacher("mistral-large-4-0", MISTRAL_ENDPOINT, "MISTRAL_API_KEY", 0.7, 2.1),
     )
 }
+# Baseten shows its Model APIs prices only to keyed clients (GET /v1/models); until read there, the meter charges
+# GLM-5.3 at 2.0 / 8.0 USD per million tokens, above every listed GLM-5.3 price, so a spend cap stops early, not late.
+BASETEN_TEACHERS = {
+    teacher.model: teacher
+    for teacher in (Teacher("zai-org/GLM-5.3", BASETEN_ENDPOINT, "BASETEN_API_KEY", 2.0, 8.0, "Api-Key"),)
+}
 
 
 class BudgetExhausted(RuntimeError):
