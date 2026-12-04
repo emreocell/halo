@@ -63,6 +63,7 @@ STDOUT_TAIL_CHARS = 6000
 SKIPPED_MODEL_FILES = ["consolidated*.safetensors"]
 PRESENTATIONS = ("module", "in_place", "mixed")
 ADAPTER_FILES = ("adapter_config.json", "adapter_model.safetensors")
+VOLUME_ADAPTER_PREFIX = "vol://"
 BOUNDED_TIMEOUT_SECONDS = 1200
 OUTPUT_GRACE_SECONDS = 20
 
@@ -139,7 +140,25 @@ def parse_adapter_uri(uri: str) -> tuple[str, str]:
     return repo_id, validate_artifact(uri, repo_id, "adapter")
 
 
+def volume_adapter_path(uri: str) -> str | None:
+    """The Volume-relative checkpoint directory of a `vol://<path>` adapter, None for any other URI."""
+    if not uri.startswith(VOLUME_ADAPTER_PREFIX):
+        return None
+    path = uri.removeprefix(VOLUME_ADAPTER_PREFIX)
+    if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*", path):
+        raise ValueError("--adapter vol://<path> wants a plain relative path under the Volume")
+    return path
+
+
 def fetch_adapter(uri: str, directory: Path) -> list[str]:
+    volume_path = volume_adapter_path(uri)
+    if volume_path is not None:
+        adapter = Path(VOLUME_MOUNT) / volume_path
+        if not all((adapter / filename).is_file() for filename in ADAPTER_FILES):
+            raise FileNotFoundError(
+                "The Volume checkpoint must contain adapter_config.json and adapter_model.safetensors"
+            )
+        return ["--adapter", str(adapter), "--adapter-label", uri]
     repo_id, path = parse_adapter_uri(uri)
     token = os.environ.get("HF_TOKEN")
     if not token:
@@ -372,7 +391,9 @@ def main(
             filename = completions_out.removesuffix(".jsonl") + ".jsonl"
             arguments += ["--completions-out", f"{VOLUME_MOUNT}/eval_out/{filename}"]
         runner = evaluate_bounded if bounded else evaluate
-        if adapter:
+        if adapter and volume_adapter_path(adapter) is not None:
+            result = runner.remote(target, arguments, time.time(), adapter)
+        elif adapter:
             parse_adapter_uri(adapter)
             token = os.environ.get("HF_TOKEN")
             if not token:

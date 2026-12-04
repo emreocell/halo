@@ -1231,6 +1231,36 @@ class TestEvalVerification:
             },
         )
 
+    def test_modal_volume_adapter_is_read_from_the_mount_without_a_hub_token(self, modal_eval, tmp_path, monkeypatch):
+        uri = "vol://checkpoints/queue-rc-strict/checkpoint-227"
+        seen = {}
+
+        def remote(model, flags, submitted_at, adapter):
+            seen["remote"] = (model, adapter)
+            return {"returncode": 0, "result": None}
+
+        monkeypatch.delenv("HF_TOKEN", raising=False)
+        monkeypatch.setattr(modal_eval["evaluate"], "remote", remote)
+        modal_eval["main"](stage="eval", external="safety", external_only=True, adapter=uri)
+        assert seen["remote"] == (modal_eval["MODEL_ID"], uri)
+
+        checkpoint = tmp_path / "checkpoints/queue-rc-strict/checkpoint-227"
+        checkpoint.mkdir(parents=True)
+        monkeypatch.setitem(modal_eval, "VOLUME_MOUNT", tmp_path.as_posix())
+        with pytest.raises(FileNotFoundError, match="adapter_model.safetensors"):
+            modal_eval["fetch_adapter"](uri, tmp_path)
+        (checkpoint / "adapter_config.json").touch()
+        (checkpoint / "adapter_model.safetensors").touch()
+        assert modal_eval["fetch_adapter"](uri, tmp_path) == [
+            "--adapter",
+            str(checkpoint),
+            "--adapter-label",
+            uri,
+        ]
+        for bad in ("vol://../x", "vol:///abs", "vol://a/../b", "vol://"):
+            with pytest.raises(ValueError, match="plain relative path"):
+                modal_eval["volume_adapter_path"](bad)
+
     def test_modal_eval_subprocess_runs_without_hub_credentials(self, modal_eval, monkeypatch):
         monkeypatch.setenv("HF_TOKEN", "fixture")
 
