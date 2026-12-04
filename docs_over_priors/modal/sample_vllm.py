@@ -25,7 +25,7 @@ import modal
 
 from docs_over_priors.modal.checkpoints import require_latest_adapter, validate_output_name
 from docs_over_priors.modal.gpu_memory import measure_gpu_memory
-from docs_over_priors.sampling_adapter import load_sampling_adapter
+from docs_over_priors.sampling_adapter import load_sampling_adapter, verify_model_revision
 
 VLLM_IMAGE = "public.ecr.aws/whitecircle/halo:vllm-0.32.0"
 MODEL_ID = "mistralai/Ministral-3-8B-Instruct-2512-BF16"
@@ -81,9 +81,9 @@ volume = modal.Volume.from_name("halo-dop-sampling", create_if_missing=True, ver
 checkpoint_volume = modal.Volume.from_name("halo-dop-smoke", version=2).with_mount_options(read_only=True)
 
 
-def engine_kwargs(max_model_len: int, seed: int, model_dir: Path = MODEL_DIR) -> dict:
+def engine_kwargs(max_model_len: int, seed: int) -> dict:
     return {
-        "model": str(model_dir),
+        "model": str(MODEL_DIR),
         "tokenizer_mode": "mistral",
         "config_format": "mistral",
         "load_format": "mistral",
@@ -107,8 +107,8 @@ def read_prompts(path: Path, limit: int) -> list[dict]:
     return rows
 
 
-def encode_prompt(messages: list[dict], model_dir: Path = MODEL_DIR):
-    tokenizer = MistralTokenizer.from_file(str(model_dir / "tekken.json"))
+def encode_prompt(messages: list[dict]):
+    tokenizer = MistralTokenizer.from_file(str(MODEL_DIR / "tekken.json"))
     return tokenizer.encode_chat_completion(ChatCompletionRequest.from_openai(messages))
 
 
@@ -179,23 +179,21 @@ def sample(
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
     adapter_dir = None
-    model_dir = MODEL_DIR
     options = {}
     chat_options = {}
     if adapter_run:
         validate_output_name(adapter_run)
         adapter_dir = require_latest_adapter(Path(CHECKPOINT_MOUNT) / "checkpoints" / adapter_run)
         rank, revision = load_sampling_adapter(adapter_dir, MODEL_ID, get_args(MaxLoRARanks))
+        # A download here would run on the GPU clock; the Volume copy must already be the pinned revision.
         if revision:
-            model_dir = Path(
-                snapshot_download(MODEL_ID, revision=revision, allow_patterns=list(MODEL_FILES), token=False)
-            )
+            verify_model_revision(MODEL_DIR, MODEL_FILES, revision)
         options.update(enable_lora=True, max_lora_rank=rank)
         chat_options["lora_request"] = LoRARequest("sampling-adapter", 1, str(adapter_dir))
 
     with measure_gpu_memory(GPU_POLL_SECONDS) as (peaks, errors):
         started = time.monotonic()
-        llm = LLM(**engine_kwargs(max_model_len, seed, model_dir), **options)
+        llm = LLM(**engine_kwargs(max_model_len, seed), **options)
         init_seconds = time.monotonic() - started
 
         params = SamplingParams(n=num_samples, temperature=temperature, top_p=1.0, max_tokens=max_tokens, seed=seed)
@@ -209,7 +207,7 @@ def sample(
                 outputs = llm.chat([row["prompt"] for row in chunk], params, use_tqdm=False, **chat_options)
                 if not first_prompt_check:
                     head = chunk[0]["prompt"]
-                    expected = encode_prompt(head, model_dir)
+                    expected = encode_prompt(head)
                     first_prompt_check = {
                         **check_system_rendering(expected.text, head[0]["content"]),
                         "engine_prompt_tokens": len(outputs[0].prompt_token_ids),

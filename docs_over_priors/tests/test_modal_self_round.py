@@ -15,19 +15,28 @@ from docs_over_priors.data_pipeline.sft_rows import build_sft_row
 from docs_over_priors.modal.checkpoints import require_latest_adapter
 from docs_over_priors.modal.self_round import build_rows, match_items, partition_reference
 from docs_over_priors.natural.training_overlap import build_report
+from docs_over_priors.sampling_adapter import verify_model_revision
 
 
-def checkpoint(root: Path, step: int, *, complete: bool = True) -> Path:
+def checkpoint(root: Path, step: int, *, complete: bool = True, revision: str | None = None) -> Path:
     path = root / f"checkpoint-{step}"
     path.mkdir(parents=True)
-    (path / "adapter_config.json").write_text(
-        json.dumps({"base_model_name_or_path": "mistralai/Ministral-3-8B-Instruct-2512-BF16", "r": 32}),
-        encoding="utf-8",
-    )
+    config = {"base_model_name_or_path": "mistralai/Ministral-3-8B-Instruct-2512-BF16", "r": 32}
+    if revision:
+        config["revision"] = revision
+    (path / "adapter_config.json").write_text(json.dumps(config), encoding="utf-8")
     (path / "adapter_model.safetensors").touch()
     if complete:
         (path / "trainer_state.json").touch()
     return path
+
+
+def downloaded(model_dir: Path, files: tuple[str, ...], commit: str) -> None:
+    """Write the metadata `huggingface_hub` leaves for a `local_dir` download."""
+    metadata = model_dir / ".cache" / "huggingface" / "download"
+    metadata.mkdir(parents=True, exist_ok=True)
+    for name in files:
+        (metadata / f"{name}.metadata").write_text(f"{commit}\netag\n1.0\n", encoding="utf-8")
 
 
 def item(item_id: str) -> dict:
@@ -48,6 +57,17 @@ def test_latest_checkpoint_skips_incomplete_steps(tmp_path: Path):
         require_latest_adapter(tmp_path / "missing")
 
 
+def test_model_revision_must_match_every_downloaded_file(tmp_path: Path):
+    files = ("params.json", "consolidated.safetensors")
+    downloaded(tmp_path, files, "abc")
+    verify_model_revision(tmp_path, files, "abc")
+    with pytest.raises(ValueError, match="revision def"):
+        verify_model_revision(tmp_path, files, "def")
+    (tmp_path / ".cache" / "huggingface" / "download" / "params.json.metadata").unlink()
+    with pytest.raises(ValueError, match="'params.json': None"):
+        verify_model_revision(tmp_path, files, "abc")
+
+
 @pytest.mark.parametrize("adapted", [False, True])
 def test_modal_sample_uses_adapter_in_engine_and_each_chat(tmp_path: Path, monkeypatch, adapted: bool):
     pytest.importorskip("modal")
@@ -55,7 +75,9 @@ def test_modal_sample_uses_adapter_in_engine_and_each_chat(tmp_path: Path, monke
 
     source = item("one")
     write_jsonl(tmp_path / "input.jsonl", [source])
-    adapter = checkpoint(tmp_path / "checkpoints" / "run", 12)
+    adapter = checkpoint(tmp_path / "checkpoints" / "run", 12, revision="pinned")
+    downloaded(tmp_path / "model", sample_vllm.MODEL_FILES, "pinned")
+    monkeypatch.setattr(sample_vllm, "MODEL_DIR", tmp_path / "model")
     output = SimpleNamespace(
         prompt_token_ids=[5], outputs=[SimpleNamespace(text="sample", token_ids=[1], finish_reason="stop")]
     )
@@ -92,6 +114,30 @@ def test_modal_sample_uses_adapter_in_engine_and_each_chat(tmp_path: Path, monke
         assert "enable_lora" not in llm.call_args.kwargs
         assert "adapter_checkpoint" not in report
     assert read_jsonl(tmp_path / "out.jsonl") == [{"id": "one", "completions": ["sample"]}]
+
+
+def test_modal_sample_refuses_an_adapter_on_another_base_revision(tmp_path: Path, monkeypatch):
+    pytest.importorskip("modal")
+    from docs_over_priors.modal import sample_vllm  # noqa: PLC0415
+
+    write_jsonl(tmp_path / "input.jsonl", [item("one")])
+    checkpoint(tmp_path / "checkpoints" / "run", 12, revision="pinned")
+    downloaded(tmp_path / "model", sample_vllm.MODEL_FILES, "newer")
+    llm = Mock()
+    for name, value in {
+        "INPUT_DIR": tmp_path,
+        "OUTPUT_DIR": tmp_path,
+        "MODEL_DIR": tmp_path / "model",
+        "CHECKPOINT_MOUNT": str(tmp_path),
+        "volume": Mock(),
+        "MaxLoRARanks": Literal[16, 32, 64],
+        "LLM": llm,
+    }.items():
+        monkeypatch.setattr(sample_vllm, name, value, raising=False)
+
+    with pytest.raises(ValueError, match="base revision pinned"):
+        sample_vllm.sample.local("input.jsonl", "out.jsonl", 0, num_samples=1, adapter_run="run")
+    llm.assert_not_called()
 
 
 def test_sources_keep_the_annotated_reference_rows():

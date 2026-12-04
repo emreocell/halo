@@ -18,3 +18,20 @@ def load_sampling_adapter(adapter: Path, base_model: str, supported_ranks: Seque
     if capacity is None:
         raise ValueError(f"vLLM does not support LoRA rank {required}")
     return capacity, config.get("revision")
+
+
+def verify_model_revision(model_dir: Path, files: Sequence[str], revision: str) -> None:
+    """Raise unless every model file in `model_dir` was downloaded from `revision`.
+
+    Reads the commit hash `huggingface_hub` records for each file of a `local_dir` download.
+    """
+    metadata = model_dir / ".cache" / "huggingface" / "download"
+    found = {}
+    for name in files:
+        path = metadata / f"{name}.metadata"
+        found[name] = path.read_text(encoding="utf-8").split("\n", 1)[0].strip() if path.is_file() else None
+    if any(commit != revision for commit in found.values()):
+        raise ValueError(
+            f"the adapter was trained on base revision {revision}, but {model_dir} holds {found}; "
+            "download that revision into the volume on a CPU stage before sampling"
+        )
