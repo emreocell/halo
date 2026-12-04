@@ -12,8 +12,8 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 
 from docs_over_priors.catalog.prompts import SYSTEM_MESSAGE
-from docs_over_priors.catalog.update_notice import NUMPY, PANDAS, STANDARD_LIBRARY
-from docs_over_priors.realchange.mined import CPYTHON, CPYTHON_RUNTIMES, LATEST_RUNTIMES, plain_rst
+from docs_over_priors.catalog.update_notice import NUMPY, PANDAS, STANDARD_LIBRARY, package_wording
+from docs_over_priors.realchange.mined import CPYTHON, CPYTHON_RUNTIMES, LADDER_LIBRARIES, LATEST_RUNTIMES, plain_rst
 from docs_over_priors.realchange.mined import NUMPY as NUMPY_LIBRARY
 from docs_over_priors.realchange.recheck import classify_change
 from docs_over_priors.realchange.strict_gate import ChangeNames, change_names, decide, diagnostic_tests
@@ -42,8 +42,18 @@ REQUIRED_FIELDS = (
     "helper",
     "helper_provider",
 )
-WORDINGS = {CPYTHON: STANDARD_LIBRARY, NUMPY_LIBRARY: NUMPY, PANDAS_LIBRARY: PANDAS}
-RELEASE_NAMES = {CPYTHON: "Python", NUMPY_LIBRARY: "NumPy", PANDAS_LIBRARY: "pandas"}
+WORDINGS = {
+    CPYTHON: STANDARD_LIBRARY,
+    NUMPY_LIBRARY: NUMPY,
+    PANDAS_LIBRARY: PANDAS,
+    **{name: package_wording(library.title, library.modules[0]) for name, library in LADDER_LIBRARIES.items()},
+}
+RELEASE_NAMES = {
+    CPYTHON: "Python",
+    NUMPY_LIBRARY: "NumPy",
+    PANDAS_LIBRARY: "pandas",
+    **{name: library.title for name, library in LADDER_LIBRARIES.items()},
+}
 LATEST = {**LATEST_RUNTIMES, PANDAS_LIBRARY: "pandas-2.2.3"}
 MAX_TASKS_PER_CHANGE = 2
 ANSWER_FORMAT = "```python\n{code}```"

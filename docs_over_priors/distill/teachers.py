@@ -59,6 +59,12 @@ BASETEN_TEACHERS = {
 }
 
 
+def request_cost(teacher: Teacher, messages: list[dict], completion_tokens: int) -> float:
+    """USD of one request: its prompt at the upper tokens-per-byte estimate plus `completion_tokens` of reply."""
+    prompt_bytes = sum(len(message["content"].encode("utf-8")) for message in messages)
+    return teacher.cost(int(prompt_bytes * TOKENS_PER_BYTE), completion_tokens)
+
+
 class BudgetExhausted(RuntimeError):
     pass
 
@@ -161,8 +167,7 @@ def query_teacher(
             "max_tokens": max_tokens,
             **(extra_body or {}),
         }
-        prompt_bytes = sum(len(message["content"].encode("utf-8")) for message in prompt["prompt"])
-        reservation = teacher.cost(int(prompt_bytes * TOKENS_PER_BYTE), max_tokens)
+        reservation = request_cost(teacher, prompt["prompt"], max_tokens)
         try:
             spend.reserve(reservation)
         except BudgetExhausted:

@@ -10,8 +10,16 @@ import json
 import re
 import sys
 
-from docs_over_priors.realchange.helper import parse_json_reply
-from docs_over_priors.realchange.mined import CPYTHON, NUMPY, UNREACHABLE_MODULES, MinedChange, runtime_pair
+from docs_over_priors.distill.teachers import request_cost
+from docs_over_priors.realchange.helper import DEFAULT_HELPER, HELPERS, parse_json_reply
+from docs_over_priors.realchange.mined import (
+    CPYTHON,
+    LADDER_LIBRARIES,
+    NUMPY,
+    UNREACHABLE_MODULES,
+    MinedChange,
+    runtime_pair,
+)
 
 MIN_TESTS = 4
 MAX_TESTS = 8
@@ -22,7 +30,20 @@ SYSTEM_MESSAGE = (
     "You turn documented API changes into small, executable Python training tasks. Reply with one JSON object and "
     "nothing else."
 )
-LIBRARY_NAMES = {CPYTHON: "the Python standard library", NUMPY: "NumPy"}
+# An assumed reply length for the expected drafting cost (about 1,000 tokens of JSON after reasoning), not a measurement;
+# the worst case is what the spend meter reserves, the full token limit.
+EXPECTED_DRAFT_TOKENS = 3000
+LIBRARY_NAMES = {
+    CPYTHON: "the Python standard library",
+    NUMPY: "NumPy",
+    **{name: library.title for name, library in LADDER_LIBRARIES.items()},
+}
+# The top-level modules besides the standard library a task's code may import.
+ALLOWED_IMPORTS = {
+    CPYTHON: (),
+    NUMPY: ("numpy",),
+    **{name: library.imports for name, library in LADDER_LIBRARIES.items()},
+}
 # Built-ins a task's code may not call: they reach files, the interpreter or other code.
 BANNED_CALLS = frozenset({"open", "eval", "exec", "compile", "__import__", "input", "breakpoint", "globals", "vars"})
 STDLIB_MODULES = frozenset(sys.stdlib_module_names)
@@ -55,7 +76,7 @@ def _squash(text: str) -> str:
 
 def _instructions(change: MinedChange, old: str, new: str) -> str:
     library = LIBRARY_NAMES[change.library]
-    imports = "the standard library" if change.library == CPYTHON else "numpy and the standard library"
+    imports = " and ".join(filter(None, (", ".join(ALLOWED_IMPORTS[change.library]), "the standard library")))
     return f"""A change of {library} is described below. Decide whether a deterministic task over plain data can expose it, and if so write one training task for it.
 
 Change: `{change.function}` (module `{change.module}`), {change.change_type.replace("_", " ")}, released in {change.version_new}; the release before it is {change.version_old}.
@@ -100,12 +121,18 @@ def variant_prompt(change: MinedChange, existing: list[dict]) -> list[dict[str, 
     ]
 
 
+def drafting_cost(changes: list[MinedChange], completion_tokens: int) -> float:
+    """USD to draft every change once on the default helper, each reply `completion_tokens` long."""
+    helper = HELPERS[DEFAULT_HELPER]
+    return sum(request_cost(helper, draft_prompt(change), completion_tokens) for change in changes)
+
+
 def _defines(tree: ast.Module, name: str) -> bool:
     return any(isinstance(node, ast.FunctionDef) and node.name == name for node in tree.body)
 
 
 def _code_problem(tree: ast.Module, library: str) -> str | None:
-    allowed = {"numpy"} if library == NUMPY else set()
+    allowed = set(ALLOWED_IMPORTS[library])
     for node in ast.walk(tree):
         modules = (
             [alias.name for alias in node.names]
