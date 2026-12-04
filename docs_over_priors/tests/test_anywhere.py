@@ -190,8 +190,12 @@ def test_dry_run_scores_each_evaluation_in_a_sandbox_container_without_network(d
         assert start < evaluation < logs < stop  # the service's log is saved before its container goes
         sandbox, scorer = commands[start], commands[evaluation]
         assert value(sandbox, "--name") == f"{name}-sandbox" and "--rm" not in sandbox
-        assert value(sandbox, "--network") == "none" and value(sandbox, "--user") == "65534:65534"
+        # Root with exactly the capabilities that start each child as a pool user of its own, and no other.
+        assert value(sandbox, "--network") == "none" and value(sandbox, "--user") == "0:0"
         assert value(sandbox, "--cap-drop") == "ALL" and value(sandbox, "--security-opt") == "no-new-privileges"
+        added = [sandbox[i + 1] for i, part in enumerate(sandbox) if part == "--cap-add"]
+        assert added == ["CHOWN", "DAC_OVERRIDE", "FOWNER", "KILL", "SETGID", "SETUID"]
+        assert sandbox.index("--cap-drop") < sandbox.index("--cap-add") and "--init" in sandbox
         assert value(sandbox, "--ulimit") == "stack=67108864" and "stack=67108864" in scorer
         assert "--shm-size=128g" in sandbox and value(sandbox, "--pids-limit") == "4096"
         for flag in ("--gpus", "--cap-add=SYS_PTRACE", "--ipc=host", "HF_TOKEN"):
@@ -433,6 +437,19 @@ def test_a_second_run_skips_finished_steps(dataset, scratch):
     assert code == 0 and runner.labels == []
     assert sum(line.startswith("skip") for line in lines) == 7
     assert "PAIRED REPORT" in "\n".join(lines)  # the saved comparison is printed again
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes")
+def test_no_sandbox_user_can_write_the_folder_of_a_sandbox_socket(dataset, scratch):
+    """A sandbox user that could create an entry there would bind its own listener at the service's path."""
+    umask = os.umask(0)  # a folder created here would be world-writable unless the pipeline sets its mode
+    try:
+        assert invoke(all_args(dataset, scratch))[0] == 0
+    finally:
+        os.umask(umask)
+    folders = sorted((run_dir_of(scratch) / "sandbox").iterdir())
+    assert [folder.name for folder in folders] == ["base", "r1"]
+    assert {folder.stat().st_mode & 0o777 for folder in folders} == {0o755}
 
 
 def test_a_missing_output_reruns_only_its_step(dataset, scratch):

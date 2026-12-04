@@ -71,9 +71,7 @@ def prepare_eval(root: Path, options: dict, repo_id: str, revision: str) -> dict
         model = str(fetch_directory(repo_id, revision, model, root / "input"))
     elif model != BASE_MODEL and HfApi().repo_info(model, repo_type="model").private:
         # Into the job folder, whose `hf/` the sandbox users cannot enter (`seal_job_folder`), not the home cache.
-        model = snapshot_download(
-            model, cache_dir=root / "hf" / "hub", ignore_patterns=["consolidated*.safetensors"]
-        )
+        model = snapshot_download(model, cache_dir=root / "hf" / "hub", ignore_patterns=["consolidated*.safetensors"])
     adapter = fetch_adapter(repo_id, revision, options["adapter"], root / "input") if options["adapter"] else None
     return {
         "model": model,

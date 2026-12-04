@@ -350,7 +350,7 @@ def run_eval_stage(tmp_path: Path, monkeypatch, options: dict, adapter_files=wor
     monkeypatch.setattr(
         worker.subprocess, "run", lambda command, **kwargs: commands.append(command) or Mock(returncode=0)
     )
-    monkeypatch.setattr(worker, "verify_credentials_unreachable", lambda: None)
+    monkeypatch.setattr(worker, "verify_credentials_unreachable", lambda **kwargs: None)
     monkeypatch.setattr(worker.os, "geteuid", lambda: 0, raising=False)
     (tmp_path / "outputs").mkdir()
     plan = json.loads(json.dumps(worker.prepare_eval(tmp_path, options, "owner/work", "revision")))

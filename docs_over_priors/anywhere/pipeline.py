@@ -317,8 +317,9 @@ class Pipeline:
         folder = self.run_dir / "sandbox" / label
         if not self.settings.dry_run:
             folder.mkdir(parents=True, exist_ok=True)
-            # The service runs as `nobody` and must create its socket in a folder the operator owns.
-            folder.chmod(0o777)
+            # Only the service, root in its container, creates entries here; a sandbox user that could would bind its
+            # own listener at the service's path (`verify_socket_folder`).
+            folder.chmod(0o755)
         return Mount(str(folder), str(SANDBOX_SOCKET_ROOT), read_only=False)
 
     def start_sandbox(self, label: str, socket_mount: Mount) -> None:

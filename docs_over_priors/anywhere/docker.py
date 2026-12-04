@@ -11,6 +11,7 @@ from typing import TextIO
 
 from docs_over_priors.anywhere.credentials import mask_secrets
 from docs_over_priors.harness.numpy_surface import CONTAINER_MARKER
+from docs_over_priors.harness.sandbox_service import SERVICE_CAPABILITIES
 from docs_over_priors.hf_jobs.stages import HALO_WORKSPACE
 from docs_over_priors.training_overrides import KEY_PATTERN
 
@@ -19,7 +20,6 @@ INPUT_ROOT = PurePosixPath("/opt/dop-input")
 # Where both containers of an evaluation see its sandbox socket: short, since a unix socket path holds 107 bytes.
 SANDBOX_SOCKET_ROOT = PurePosixPath("/run/dop-sandbox")
 SANDBOX_SERVICE_MODULE = "docs_over_priors.harness.sandbox_service"
-SANDBOX_USER = "65534:65534"
 # Processes and threads of a sandbox container: room for every parallel child, a cap on a fork bomb.
 SANDBOX_PIDS = 4096
 TIMEOUT_EXIT_CODE = 124
@@ -113,12 +113,16 @@ def build_run_command(
 
 def build_sandbox_command(config: DockerConfig, *, name: str, mounts: Sequence[Mount], socket: str) -> list[str]:
     """`docker run -d` for the sandbox service of one evaluation: the container that runs every piece of model-written
-    code. No network, no secret, no GPU, no capability, the unprivileged `nobody` user and a private /tmp; the
-    service checks all but the capabilities itself before it listens on `socket`. The stack and shared-memory sizes
-    are the eval container's, so programs see the limits they were scored under before; no `--rm`, so the
-    service's log outlives it (`build_logs_command`, then `build_remove_command`)."""
-    command = ["docker", "run", "-d", "--name", name, "--network", "none", "--user", SANDBOX_USER]
-    command += ["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--tmpfs", "/tmp"]
+    code. No network, no secret, no GPU, a private /tmp, and root with only `SERVICE_CAPABILITIES` under
+    no-new-privileges, which runs each child as a pool user of its own; the service checks all of it before it
+    listens on `socket`. `--init` reaps a process the service kills after its parent is gone. The stack and shared-memory sizes are the eval container's, so programs see the limits they
+    were scored under before; no `--rm`, so the service's log outlives it (`build_logs_command`, then
+    `build_remove_command`)."""
+    command = ["docker", "run", "-d", "--init", "--name", name, "--network", "none", "--user", "0:0"]
+    command += ["--cap-drop", "ALL"]
+    for capability in SERVICE_CAPABILITIES:
+        command += ["--cap-add", capability]
+    command += ["--security-opt", "no-new-privileges", "--tmpfs", "/tmp"]
     command += ["--ulimit", "stack=67108864", f"--shm-size={config.shm_size}", "--pids-limit", str(SANDBOX_PIDS)]
     command += _environment_flags({CONTAINER_MARKER: "1"})
     for mount in mounts:

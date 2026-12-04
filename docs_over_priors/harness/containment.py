@@ -78,7 +78,7 @@ class ContainedProcess:
         self._uid = uid
         if uid is not None:
             if IS_WINDOWS:
-                raise RuntimeError(f"{SANDBOX_UID_ENV} needs a POSIX host")
+                raise RuntimeError(f"running a child as another user ({UID_BASE_ENV}) needs a POSIX host")
             os.chown(cwd, uid, uid)
             identity = {"user": uid, "group": uid, "extra_groups": []}
         self.process = subprocess.Popen(
