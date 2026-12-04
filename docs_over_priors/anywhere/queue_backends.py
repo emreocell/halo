@@ -16,7 +16,7 @@ from pathlib import Path
 from docs_over_priors.anywhere.candidates import Candidate
 from docs_over_priors.anywhere.docker import format_command
 from docs_over_priors.anywhere.evals import QUEUE_SIDE_EFFECT_EXTERNALS
-from docs_over_priors.anywhere.pipeline import SIDE_SUFFIX, Pipeline, Settings
+from docs_over_priors.anywhere.pipeline import ADAPTER_FILES, SIDE_SUFFIX, Pipeline, Settings
 from docs_over_priors.hf_jobs.stages import ARTIFACT_URI, HALO_IMAGE
 from docs_over_priors.modal.experiment import (
     H100_USD_PER_HOUR,
@@ -35,6 +35,7 @@ HF_USD_PER_HOUR = {"train": 5.0, "eval": 1.8}
 HF_TRAIN_TIMEOUT, HF_FINAL_EVAL_TIMEOUT, HF_SIDE_EVAL_TIMEOUT = 3600, 7200, 3600
 MODAL_TRAIN_TIMEOUT = 3600
 MODAL_DATA_DIR = "data/queue"
+MODAL_ADAPTER_DIR = "adapters"
 ADAPTER_URI = re.compile(rf"^{re.escape(ARTIFACT_URI)}\S+/outputs/adapter$", re.MULTILINE)
 DRY_RUN_ADAPTER = "<adapter URI printed by the train step>"
 Say = Callable[[str], None]
@@ -70,6 +71,10 @@ class Backend(ABC):
         """Train `candidate` with the sft_rft recipe; returns the JSON-able state the evaluations need."""
 
     @abstractmethod
+    def prepare_adapter(self, candidate: Candidate, context: StepContext) -> dict:
+        """Ready an adapter candidate's existing LoRA folder for the evaluator; returns the state `train` would."""
+
+    @abstractmethod
     def evaluate(
         self, candidate: Candidate, kind: str, arguments: list[str], state: dict, staging: Path, context: StepContext
     ) -> None:
@@ -102,6 +107,15 @@ class DockerBackend(Backend):
         pipeline = self.make_pipeline(settings, context.say)
         pipeline.run()
         return {"adapter": str(pipeline.adapter_dir)}
+
+    def prepare_adapter(self, candidate: Candidate, context: StepContext) -> dict:
+        """The folder itself; the run-anywhere evaluator takes only a trained checkpoint's complete file set."""
+        if missing := [name for name in ADAPTER_FILES if not (candidate.adapter / name).is_file()]:
+            raise StepFailed(
+                f"{candidate.name}: the docker evaluator needs a trained checkpoint folder; {candidate.adapter} lacks "
+                f"{missing}. Evaluate this adapter with --backend modal"
+            )
+        return {"adapter": str(candidate.adapter)}
 
     def evaluate(
         self, candidate: Candidate, kind: str, arguments: list[str], state: dict, staging: Path, context: StepContext
@@ -178,6 +192,12 @@ class HfBackend(KeyedBackend):
         if not uris:
             raise StepFailed(f"train-{candidate.name} printed no adapter URI; see {log}")
         return {"adapter": uris[-1]}
+
+    def prepare_adapter(self, candidate: Candidate, context: StepContext) -> dict:
+        raise StepFailed(
+            f"{candidate.name}: the hf backend evaluates the adapters it trained (an hf:// URI), not a local folder; "
+            "run adapter candidates with --backend modal or docker"
+        )
 
     def evaluate(
         self, candidate: Candidate, kind: str, arguments: list[str], state: dict, staging: Path, context: StepContext
@@ -259,6 +279,24 @@ class ModalBackend(KeyedBackend):
         )  # fmt: skip
         self.execute(
             f"merge-{name}", self._modal_script("train_halo.py", "--stage", "merge", "--output-name", output), context
+        )
+        return {"model": f"{VOLUME_MOUNT}/merged/{output}"}
+
+    def prepare_adapter(self, candidate: Candidate, context: StepContext) -> dict:
+        """Upload the adapter folder to the Volume and merge it into the base, as `train` merges a trained one."""
+        name, output = candidate.name, self.output_name(candidate)
+        remote = f"{MODAL_ADAPTER_DIR}/{output}"
+        self.execute(
+            f"upload-{name}",
+            self.keyed("modal", "volume", "put", TRAINING_VOLUME, str(candidate.adapter), remote, "--force"),
+            context,
+        )
+        self.execute(
+            f"merge-{name}",
+            self._modal_script(
+                "train_halo.py", "--stage", "merge-adapter", "--adapter-path", remote, "--output-name", output
+            ),
+            context,
         )
         return {"model": f"{VOLUME_MOUNT}/merged/{output}"}
 

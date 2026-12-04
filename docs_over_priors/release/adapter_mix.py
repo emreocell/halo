@@ -147,12 +147,13 @@ def scale(source: Path, output: Path, factor: float) -> None:
     _save_adapter(output, adapter.config_bytes, tensors, adapter.metadata)
 
 
-def _combine_config(first: dict, second: dict) -> dict:
-    for config in (first, second):
+def _combine_config(configs: list[dict]) -> dict:
+    for config in configs:
         for field in ("rank_pattern", "alpha_pattern", "use_rslora"):
             if config.get(field):
                 raise ValueError(f"Combining adapters with {field} is unsupported")
     compatible_defaults = {"bias": "none", "fan_in_fan_out": False, "ensure_weight_tying": False}
+    first, *others = configs
     for field in (
         "base_model_name_or_path",
         "revision",
@@ -165,57 +166,62 @@ def _combine_config(first: dict, second: dict) -> dict:
         *SAVED_MODULE_LISTS,
     ):
         first_value = first.get(field, compatible_defaults.get(field))
-        second_value = second.get(field, compatible_defaults.get(field))
-        if field in SAVED_MODULE_LISTS and isinstance(first_value, list) and isinstance(second_value, list):
-            first_value, second_value = set(first_value), set(second_value)
-        if first_value != second_value:
-            raise ValueError(f"Adapter configs differ in {field}")
-    rank = first["r"] + second["r"]
+        for other in others:
+            other_value = other.get(field, compatible_defaults.get(field))
+            if field in SAVED_MODULE_LISTS and isinstance(first_value, list) and isinstance(other_value, list):
+                differs = set(first_value) != set(other_value)
+            else:
+                differs = first_value != other_value
+            if differs:
+                raise ValueError(f"Adapter configs differ in {field}")
+    rank = sum(config["r"] for config in configs)
     return {**first, "r": rank, "lora_alpha": rank}
 
 
-def combine(first: Path, second: Path, output: Path, weight1: float, weight2: float) -> None:
-    """Concatenate two compatible adapters to represent their weighted delta sum."""
-    if not math.isfinite(weight1) or not math.isfinite(weight2):
+def _is_same_tensor(first: Tensor, other: Tensor) -> bool:
+    return (
+        first.dtype == other.dtype
+        and first.values.shape == other.values.shape
+        and np.array_equal(first.values.ravel().view("uint8"), other.values.ravel().view("uint8"))
+    )
+
+
+def combine(sources: list[Path], output: Path, weights: list[float]) -> None:
+    """Concatenate two or more compatible adapters along the rank to represent their weighted delta sum exactly."""
+    if len(sources) < 2 or len(sources) != len(weights):
+        raise ValueError("Combining needs two or more adapters and one weight per adapter")
+    if not all(math.isfinite(weight) for weight in weights):
         raise ValueError("Combination weights must be finite")
-    left, right = _load_adapter(first), _load_adapter(second)
-    config = _combine_config(left.config, right.config)
-    if left.modules != right.modules or left.tensors.keys() != right.tensors.keys():
+    adapters = [_load_adapter(source) for source in sources]
+    config = _combine_config([adapter.config for adapter in adapters])
+    first = adapters[0]
+    if any(a.modules != first.modules or a.tensors.keys() != first.tensors.keys() for a in adapters[1:]):
         raise ValueError("Adapters must have the same LoRA targets and saved tensor keys")
 
-    # The output has alpha == rank, so its scaling is one.
-    first_factor = weight1 * (left.config["lora_alpha"] / left.config["r"])
-    second_factor = weight2 * (right.config["lora_alpha"] / right.config["r"])
+    # The output has alpha == rank, so its scaling is one and each B carries its adapter's weight and scaling.
+    factors = [weight * (a.config["lora_alpha"] / a.config["r"]) for weight, a in zip(weights, adapters, strict=True)]
     tensors = {}
-    for name, first_tensor in left.tensors.items():
-        second_tensor = right.tensors[name]
+    for name, first_tensor in first.tensors.items():
+        parts = [adapter.tensors[name] for adapter in adapters]
         if name.endswith(LORA_A):
-            if first_tensor.values.shape[1] != second_tensor.values.shape[1]:
+            if len({part.values.shape[1] for part in parts}) != 1:
                 raise ValueError(f"LoRA input dimensions differ for {name}")
-            if first_tensor.dtype == second_tensor.dtype:
-                values = np.concatenate((first_tensor.values, second_tensor.values), axis=0)
-                tensors[name] = Tensor(first_tensor.dtype, values)
+            if len({part.dtype for part in parts}) == 1:
+                tensors[name] = Tensor(first_tensor.dtype, np.concatenate([part.values for part in parts], axis=0))
             else:
-                values = np.concatenate((first_tensor.as_float(), second_tensor.as_float()), axis=0)
+                values = np.concatenate([part.as_float() for part in parts], axis=0)
                 tensors[name] = Tensor(values.dtype.name, values)
         elif name.endswith(LORA_B):
-            if first_tensor.values.shape[0] != second_tensor.values.shape[0]:
+            if len({part.values.shape[0] for part in parts}) != 1:
                 raise ValueError(f"LoRA output dimensions differ for {name}")
-            values = np.concatenate(
-                (_scale_matrix(first_tensor, first_factor), _scale_matrix(second_tensor, second_factor)), axis=1
-            )
+            scaled = [_scale_matrix(part, factor) for part, factor in zip(parts, factors, strict=True)]
+            values = np.concatenate(scaled, axis=1)
             tensors[name] = Tensor(values.dtype.name, values)
-        elif (
-            first_tensor.dtype != second_tensor.dtype
-            or first_tensor.values.shape != second_tensor.values.shape
-            or not np.array_equal(
-                first_tensor.values.ravel().view("uint8"), second_tensor.values.ravel().view("uint8")
-            )
-        ):
+        elif not all(_is_same_tensor(first_tensor, part) for part in parts[1:]):
             raise ValueError(f"Non-LoRA saved tensor differs: {name}")
         else:
             tensors[name] = first_tensor
-    _save_adapter(output, (json.dumps(config, indent=2) + "\n").encode("utf-8"), tensors, left.metadata)
+    _save_adapter(output, (json.dumps(config, indent=2) + "\n").encode("utf-8"), tensors, first.metadata)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -225,17 +231,18 @@ def main(argv: list[str] | None = None) -> None:
     scale_parser.add_argument("source", type=Path)
     scale_parser.add_argument("output", type=Path)
     scale_parser.add_argument("--factor", type=float, required=True)
-    combine_parser = commands.add_parser("combine", help="sum two weighted adapter deltas")
-    combine_parser.add_argument("first", type=Path)
-    combine_parser.add_argument("second", type=Path)
-    combine_parser.add_argument("output", type=Path)
-    combine_parser.add_argument("--weights", type=float, nargs=2, required=True, metavar=("W1", "W2"))
+    combine_parser = commands.add_parser("combine", help="sum two or more weighted adapter deltas")
+    combine_parser.add_argument(
+        "paths", type=Path, nargs="+", metavar="PATH", help="SOURCE SOURCE [SOURCE ...] OUTPUT"
+    )
+    combine_parser.add_argument("--weights", type=float, nargs="+", required=True, metavar="W")
     args = parser.parse_args(argv)
     try:
         if args.command == "scale":
             scale(args.source, args.output, args.factor)
         else:
-            combine(args.first, args.second, args.output, *args.weights)
+            *sources, output = args.paths
+            combine(sources, output, args.weights)
     except (ValueError, OSError, SafetensorError) as error:
         parser.error(str(error))
 
