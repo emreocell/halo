@@ -2,8 +2,8 @@
 
 `prepare` downloads the request and every input with HF_TOKEN; `run` executes the stage from an environment that
 holds no credential and touches no Hub API; `publish` uploads the outputs with HF_TOKEN. HF Jobs runs one container
-with network access, so model-written code cannot be cut off from the network here; instead the eval stage scores it
-as `nobody` and refuses to start while a process environment it can read holds a credential.
+with network access, so model-written code cannot be cut off from the network here; instead the eval stage scores
+each candidate as a pool user of its own and refuses to start while a credential is readable.
 """
 
 import argparse
@@ -18,9 +18,9 @@ from time import monotonic
 
 from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 
-from docs_over_priors.harness.containment import SANDBOX_UID_ENV, UNPRIVILEGED_UID
 from docs_over_priors.harness.environment import drop_credentials, verify_credentials_unreachable
-from docs_over_priors.hf_jobs.bootstrap import PR_SET_DUMPABLE, STATUS_FILE
+from docs_over_priors.harness.sandbox_users import DEFAULT_UID_BASE, UID_BASE_ENV
+from docs_over_priors.hf_jobs.bootstrap import PR_SET_DUMPABLE, SOURCE_FOLDER, STATUS_FILE
 from docs_over_priors.hf_jobs.local_stages import (
     ADAPTER_FILES,
     build_eval_command,
@@ -70,7 +70,10 @@ def prepare_eval(root: Path, options: dict, repo_id: str, revision: str) -> dict
     if options["workspace_model"]:
         model = str(fetch_directory(repo_id, revision, model, root / "input"))
     elif model != BASE_MODEL and HfApi().repo_info(model, repo_type="model").private:
-        model = snapshot_download(model, ignore_patterns=["consolidated*.safetensors"])
+        # Into the job folder, whose `hf/` the sandbox users cannot enter (`seal_job_folder`), not the home cache.
+        model = snapshot_download(
+            model, cache_dir=root / "hf" / "hub", ignore_patterns=["consolidated*.safetensors"]
+        )
     adapter = fetch_adapter(repo_id, revision, options["adapter"], root / "input") if options["adapter"] else None
     return {
         "model": model,
@@ -81,20 +84,35 @@ def prepare_eval(root: Path, options: dict, repo_id: str, revision: str) -> dict
     }
 
 
+def seal_job_folder(root: Path) -> None:
+    """Open the job folder to the sandbox users only as far as they must go: they pass through it and `tmp/` (their
+    working directories live there, under random names) and read `source/` (sealed by the bootstrap); every other
+    entry (`input/` with the private model and adapter, `hf/`, `outputs/`, the plan) is root's alone."""
+    root.chmod(0o711)
+    for entry in root.iterdir():
+        if entry.name == SOURCE_FOLDER:
+            continue
+        if entry.name == "tmp":
+            entry.chmod(0o711)
+        else:
+            entry.chmod(0o700 if entry.is_dir() else 0o600)
+
+
 def scoring_environment(root: Path) -> dict[str, str]:
-    """The evaluator's environment, with every sandbox child dropped to an unprivileged user: as root a candidate
-    could read a root process's environment or rewrite the bundled source the token-holding publish phase imports.
-    Raises unless this process is root, since only root can drop a child to another user."""
+    """The evaluator's environment, with every sandbox child dropped to a pool user of its own: as root a candidate
+    could read a root process's environment or rewrite the bundled source the token-holding publish phase imports,
+    and sharing one user, candidates could reach each other's processes. Raises unless this process is root, since
+    only root can drop a child to another user."""
     if os.geteuid() != 0:
-        raise RuntimeError("the eval stage runs its sandbox children as an unprivileged user, so it must run as root")
-    # The bootstrap's private job folder: the children read their runner from its source tree.
-    root.chmod(0o755)
-    return stage_environment(root) | {SANDBOX_UID_ENV: str(UNPRIVILEGED_UID)}
+        raise RuntimeError("the eval stage runs its sandbox children as unprivileged users, so it must run as root")
+    environment = stage_environment(root) | {UID_BASE_ENV: str(DEFAULT_UID_BASE)}
+    seal_job_folder(root)
+    return environment
 
 
 def evaluate(root: Path, destination: Path, plan: dict) -> int:
     """Run the evaluator, which scores model-written code in its sandbox children; the exit code is the evaluator's."""
-    verify_credentials_unreachable()
+    verify_credentials_unreachable(uid=DEFAULT_UID_BASE)
     env = scoring_environment(root)
     command = build_eval_command(
         plan["model"],
@@ -104,7 +122,7 @@ def evaluate(root: Path, destination: Path, plan: dict) -> int:
         adapter_label=plan["adapter_label"],
         completions_out=destination / "completions.jsonl" if plan["save_completions"] else None,
     )
-    return subprocess.run(command, cwd=root / "source", env=env, check=False).returncode
+    return subprocess.run(command, cwd=root / SOURCE_FOLDER, env=env, check=False).returncode
 
 
 def prepare_sample(root: Path, options: dict, repo_id: str, prefix: str, revision: str) -> dict:

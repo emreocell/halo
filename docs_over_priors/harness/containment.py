@@ -1,9 +1,9 @@
 """Exchange bounded pipe data with a child inside a killable process tree, here or in the sandbox service.
 
-Windows uses a Job Object. POSIX children set their own limits, and process-group
-cleanup covers only processes that stay in the group, so POSIX runs belong in a container.
-With DOP_SANDBOX_SOCKET set, every child runs in the sandbox service behind that unix
-socket (`sandbox_service`), a container with no network and no credentials.
+Windows uses a Job Object. POSIX children set their own limits (no fork, no thread); run from root, each child is a
+user of its own (`sandbox_users`) and every process of that user dies with it. With DOP_SANDBOX_SOCKET set, every child
+runs in the sandbox service behind that unix socket (`sandbox_service`), a container with no network and no
+credentials, and a reply counts only when the kernel shows it comes from the service's user.
 """
 
 import base64
@@ -12,6 +12,7 @@ import json
 import os
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -19,15 +20,15 @@ import time
 from dataclasses import dataclass
 from typing import Literal, get_args
 
+from docs_over_priors.harness.sandbox_users import UID_BASE_ENV, kill_uid_processes, uid_pool
 from docs_over_priors.harness.windows_job import JobObject
 
 IS_WINDOWS = sys.platform == "win32"
 READ_CHUNK_BYTES = 65536
 DRAIN_SECONDS = 2.0
 SERVICE_ENV = "DOP_SANDBOX_SOCKET"
-# The user every local child runs as when set (`ContainedProcess`); HF Jobs sets it, where the evaluator is root.
-SANDBOX_UID_ENV = "DOP_SANDBOX_UID"
-UNPRIVILEGED_UID = 65534
+# The user the sandbox service runs as; no scored child ever does, so only the service can answer at its socket.
+SERVICE_UID = 0
 # Pending connections the sandbox service queues; above it a client waits in `connect`.
 SERVICE_BACKLOG = 128
 # Stands for the child's working directory in an environment sent to the service, which runs the child in a directory
@@ -38,6 +39,11 @@ MAX_SERVICE_REQUEST_BYTES = 64 * 1024 * 1024
 SERVICE_REPLY_SLACK_SECONDS = 30.0
 SERVICE_WAIT_SECONDS = 120.0
 SERVICE_POLL_SECONDS = 0.5
+# How long a client waits for room in the service's accept queue before the evaluation fails.
+SERVICE_CONNECT_SECONDS = 120.0
+SERVICE_CONNECT_POLL_SECONDS = 0.05
+# struct ucred: pid, uid, gid.
+PEER_CREDENTIALS = struct.Struct("3i")
 
 Outcome = Literal["exited", "overflow", "timeout", "undrained"]
 
@@ -54,7 +60,8 @@ class ContainedProcess:
     """A `subprocess.Popen` with binary pipes whose whole process tree `kill` ends.
 
     With `uid` (POSIX, from root) the child runs as that user and group with no supplementary group and owns `cwd`,
-    so it can neither read root's process environments nor write a file root later imports.
+    so it can neither read root's process environments nor write a file root later imports, and `kill` ends every
+    process of that user, one that left the process group included.
     """
 
     def __init__(
@@ -68,6 +75,7 @@ class ContainedProcess:
         uid: int | None = None,
     ):
         identity = {}
+        self._uid = uid
         if uid is not None:
             if IS_WINDOWS:
                 raise RuntimeError(f"{SANDBOX_UID_ENV} needs a POSIX host")
@@ -105,6 +113,8 @@ class ContainedProcess:
                 os.killpg(self.process.pid, signal.SIGKILL)
         with contextlib.suppress(OSError):
             self.process.kill()
+        if self._uid is not None:
+            kill_uid_processes((self._uid,))
 
     def close(self) -> None:
         self.kill()
@@ -260,6 +270,18 @@ def read_line(connection: socket.socket, cap: int) -> bytes:
     return bytes(data)
 
 
+def verify_service_peer(connection: socket.socket) -> None:
+    """Raise ValueError unless the process listening at the other end of `connection` runs as `SERVICE_UID`, by the
+    credentials the kernel recorded for it (SO_PEERCRED): a scored child that bound a socket of its own at the
+    service's path could otherwise answer every later request."""
+    option = getattr(socket, "SO_PEERCRED", None)
+    if option is None:
+        raise ValueError("the sandbox service needs SO_PEERCRED (Linux) to show who answers at its socket")
+    _, uid, _ = PEER_CREDENTIALS.unpack(connection.getsockopt(socket.SOL_SOCKET, option, PEER_CREDENTIALS.size))
+    if uid != SERVICE_UID:
+        raise ValueError(f"uid {uid}, not the service's uid {SERVICE_UID}, listens at the sandbox socket")
+
+
 def exchange(connection: socket.socket, request_line: bytes, limits: dict) -> ProcessOutput:
     """Client side of one service call over a connected socket: send the request, read and check the reply."""
     connection.sendall(request_line)
@@ -278,14 +300,34 @@ def _unix_socket() -> socket.socket:
     return socket.socket(family, socket.SOCK_STREAM)
 
 
+def connect_service(address: str, seconds: float = SERVICE_CONNECT_SECONDS) -> socket.socket:
+    """A socket connected to `address`; TimeoutError when the accept queue stays full for `seconds`, any other OSError
+    at once."""
+    deadline = time.monotonic() + seconds
+    while True:
+        connection = _unix_socket()
+        connection.settimeout(seconds)
+        try:
+            connection.connect(address)
+            return connection
+        except BlockingIOError:  # a unix socket with a timeout refuses at once while the accept queue is full
+            connection.close()
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"the accept queue at {address} stayed full for {seconds:.0f}s") from None
+            time.sleep(SERVICE_CONNECT_POLL_SECONDS)
+        except BaseException:
+            connection.close()
+            raise
+
+
 def run_in_service(address: str, command: list[str], request: bytes, *, cwd: str, env: dict, limits: dict):
-    """Run one child in the sandbox service at `address`; raises RuntimeError when the service does not answer, so a
-    lost service fails the evaluation instead of scoring every candidate as crashed."""
+    """Run one child in the sandbox service at `address`; raises RuntimeError when the service does not answer, or
+    something other than the service does (`verify_service_peer`), so a lost or replaced service fails the evaluation
+    instead of scoring every candidate as crashed or as the impostor says."""
     line = encode_service_request(command, request, cwd=cwd, env=env, limits=limits)
     try:
-        with _unix_socket() as connection:
-            # Blocking, so a full accept queue makes this wait; a socket with a timeout fails at once with EAGAIN.
-            connection.connect(address)
+        with connect_service(address) as connection:
+            verify_service_peer(connection)
             connection.settimeout(limits["timeout_seconds"] + 2 * DRAIN_SECONDS + SERVICE_REPLY_SLACK_SECONDS)
             return exchange(connection, line, limits)
     except (OSError, ValueError, KeyError) as error:
@@ -305,7 +347,8 @@ def run_contained_process(
     max_stderr_bytes: int,
 ) -> ProcessOutput:
     """Return bounded output, exit code and transport outcome for one request: in the sandbox service when
-    DOP_SANDBOX_SOCKET names one, else here, as the user DOP_SANDBOX_UID names when it is set."""
+    DOP_SANDBOX_SOCKET names one, else here, as a user of its own from the pool DOP_SANDBOX_UID_BASE starts when that
+    is set."""
     limits = {
         "memory_bytes": memory_bytes,
         "cpu_seconds": cpu_seconds,
@@ -315,17 +358,20 @@ def run_contained_process(
     }
     if address := os.environ.get(SERVICE_ENV):
         return run_in_service(address, command, request, cwd=cwd, env=env, limits=limits)
-    uid = os.environ.get(SANDBOX_UID_ENV)
-    return run_local_process(command, request, cwd=cwd, env=env, uid=int(uid) if uid else None, **limits)
+    if base := os.environ.get(UID_BASE_ENV):
+        with uid_pool(int(base)).lease() as uid:
+            return run_local_process(command, request, cwd=cwd, env=env, uid=uid, **limits)
+    return run_local_process(command, request, cwd=cwd, env=env, **limits)
 
 
 def wait_for_service(address: str, seconds: float = SERVICE_WAIT_SECONDS) -> None:
-    """Return once the sandbox service at `address` accepts connections; RuntimeError after `seconds`."""
+    """Return once the sandbox service at `address` accepts connections; RuntimeError after `seconds`, ValueError at
+    once when the listener is not the service's user (`verify_service_peer`)."""
     deadline = time.monotonic() + seconds
     while True:
         try:
-            with _unix_socket() as probe:
-                probe.connect(address)
+            with connect_service(address, max(deadline - time.monotonic(), SERVICE_POLL_SECONDS)) as probe:
+                verify_service_peer(probe)
             return
         except OSError as error:
             if time.monotonic() > deadline:
