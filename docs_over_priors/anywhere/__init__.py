@@ -29,4 +29,19 @@ Secrets come only from the environment or `--env-file`, never reach a file or a 
 is public, and a token only lets the container prefetch it authenticated. The evaluation scores model code in
 the container with DOP_SANDBOX_CONTAINER=1, as on HF Jobs and Modal. Set DOCKER_RUNTIME=nvidia on a host whose
 docker default runtime rejects `--gpus`.
+
+The pre-registered candidate plan runs as a queue over a manifest (`_results/candidates/manifest.json`: every
+training file with its sha256, rows, teacher share and training seed):
+
+    python -m docs_over_priors.anywhere queue verify --manifest M
+    python -m docs_over_priors.anywhere queue --manifest M --backend docker|hf|modal [--only NAME ...] [--dry-run] [--max-usd N]
+    python -m docs_over_priors.anywhere queue report --manifest M [--results-dir D]
+
+`queue` trains each candidate with the sft_rft recipe (the manifest's seed as `--override seed=N`) and evaluates it
+with the final-run flags plus a greedy MBPP-test and FaithfulnessQA pass, writing `eval_<name>.json` and
+`completions_<name>.jsonl` (and `-side-effects` twins) to one results folder; markers make it resumable, and an
+estimate above `--max-usd` refuses the run before anything starts (hf and modal need `--max-usd`). `docker` runs
+the pipeline above, `hf` and `modal` the existing launchers through the key wrapper. `report` applies the
+pre-registered selection (regression gate vs the stored base completions, DEV-half documented UPass above the
+reference, tie-breaks) and prints the TEST half of the winner only.
 """

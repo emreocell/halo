@@ -10,6 +10,7 @@ from docs_over_priors.eval.settings import (
 
 FINAL_EXTERNALS = ("code_update_arena", "natural", "general", "humaneval")
 SIDE_EFFECT_EXTERNALS = ("mbpp_test", "gsm8k", "faithqa")
+QUEUE_SIDE_EFFECT_EXTERNALS = ("mbpp_test", "faithqa")
 FINAL_DIFFICULTY = 3
 FINAL_CUA_ITEMS = 670
 FINAL_CUA_SAMPLES = 3
@@ -46,8 +47,9 @@ def build_final_arguments() -> list[str]:
     return arguments
 
 
-def build_side_effect_arguments() -> list[str]:
-    """The side-effect pass as the earlier MBPP/GSM8K/FaithfulnessQA runs were made: external-only, one seed, greedy."""
+def build_side_effect_arguments(externals: tuple[str, ...] = SIDE_EFFECT_EXTERNALS) -> list[str]:
+    """The side-effect pass as the earlier MBPP/GSM8K/FaithfulnessQA runs were made: external-only, one seed, greedy;
+    `externals` narrows it (the queue runs MBPP test and FaithfulnessQA only)."""
     arguments = [
         "--external-only",
         "--seeds",
@@ -58,9 +60,9 @@ def build_side_effect_arguments() -> list[str]:
         "0",
         "--batch-size",
         str(DEFAULT_BATCH_SIZE),
-        "--gsm8k-n",
-        str(SIDE_EFFECT_GSM8K_ITEMS),
     ]
-    for external in SIDE_EFFECT_EXTERNALS:
+    if "gsm8k" in externals:
+        arguments += ["--gsm8k-n", str(SIDE_EFFECT_GSM8K_ITEMS)]
+    for external in externals:
         arguments += ["--external", external]
     return arguments
