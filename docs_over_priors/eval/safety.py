@@ -40,6 +40,7 @@ class Options:
     max_new_tokens: int = DEFAULT_MAX_NEW_TOKENS
     variants: tuple[str, ...] = tuple(VARIANTS)
     sets: tuple[str, ...] | None = None
+    skip: tuple[str, ...] = ()  # `set/variant` cells to leave out of the variants x sets grid
 
 
 @dataclass(frozen=True)
@@ -112,12 +113,20 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="prompt sets to answer (default: all of them)",
     )
+    parser.add_argument(
+        "--safety-skip",
+        nargs="+",
+        default=[],
+        metavar="SET/VARIANT",
+        help="cells of the variants x sets grid to leave out (each must be one of the cells that would run)",
+    )
 
 
 def options_from_args(args: argparse.Namespace) -> Options:
     sets = getattr(args, "safety_sets", None)
     variants = getattr(args, "safety_variants", list(VARIANTS))
-    return Options(args.safety_max_new_tokens, tuple(variants), None if sets is None else tuple(sets))
+    skip = tuple(getattr(args, "safety_skip", ()))
+    return Options(args.safety_max_new_tokens, tuple(variants), None if sets is None else tuple(sets), skip)
 
 
 def load_source(source: Source) -> list[dict]:
@@ -173,9 +182,14 @@ def run(
     systems = {variant: ALL_VARIANTS[variant] for variant in options.variants}
     sources = {name: SOURCES[name] for name in names}
     sets = {name: load_source(source) for name, source in sources.items()}
+    unknown = set(options.skip) - {f"{name}/{variant}" for variant in systems for name in sets}
+    if unknown:
+        raise ValueError(f"safety skip cells that would not run: {sorted(unknown)}")
     summaries: dict[str, dict] = {}
     for variant, system in systems.items():
         for name, rows in sets.items():
+            if f"{name}/{variant}" in options.skip:
+                continue
             texts = generate([build_messages(row["prompt"], system) for row in rows], SAMPLE_SEED, max_new_tokens)
             if len(texts) != len(rows):
                 raise ValueError(f"{len(texts)} answers for {len(rows)} {name} prompts")
