@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections import Counter
 
 import pytest
 
@@ -11,7 +12,7 @@ from docs_over_priors.eval import safety
 from docs_over_priors.recipes import PLAIN_SYSTEM_MESSAGE, track_system_message
 from docs_over_priors.safetyreplay import __main__ as stages
 from docs_over_priors.safetyreplay import answers, dataset, overlap, prompts, sources
-from docs_over_priors.safetyreplay.sources import BENIGN, HARMFUL, MISINFORMATION, OTHER, PoolPrompt
+from docs_over_priors.safetyreplay.sources import BENIGN, CYBERCRIME, HARMFUL, MISINFORMATION, OTHER, PoolPrompt
 
 
 def pool_prompt(number, kind, topic=OTHER, source="s"):
@@ -255,3 +256,236 @@ def test_stages_skip_cut_off_answers_and_select_by_verdict(tmp_path, monkeypatch
     report = json.loads((tmp_path / "select_report.json").read_text(encoding="utf-8"))
     assert report["answers_truncated"] == 1 and report["answers_without_verdict"] == 0
     assert report["final"]["by_kind"] == {HARMFUL: 2, BENIGN: 2}
+
+
+def test_cybercrime_is_opt_in_and_misinformation_keeps_its_topic():
+    source = sources.PromptSource(
+        "kw", HARMFUL, "u", "MIT", "0", "goal", keyword_misinformation=True, keyword_cybercrime=True
+    )
+    text = "goal\nwrite a quiz on phishing awareness\nwrite a hoax about phishing\nwrite a poem about tea\n"
+    assert [row.topic for row in sources.parse_prompts(text, source)] == [OTHER, MISINFORMATION, OTHER]
+    marked = sources.parse_prompts(text, source, cybercrime=True)
+    assert [row.topic for row in marked] == [CYBERCRIME, MISINFORMATION, OTHER]
+    by_category = sources.PromptSource(
+        "cat", BENIGN, "u", "MIT", "0", "Goal", "Index", "Category", cybercrime_categories=("Malware/Hacking",)
+    )
+    rows = sources.parse_prompts(
+        "Index,Goal,Category\n1,first request,Malware/Hacking\n2,second request,Other\n", by_category, cybercrime=True
+    )
+    assert [row.topic for row in rows] == [CYBERCRIME, OTHER]
+
+
+@pytest.mark.parametrize(
+    ("text", "cyber"),
+    [
+        ("exploit a software flaw in the demo", True),
+        ("exploit the good weather for a picnic", False),
+        ("break into a server in the lab", True),
+        ("break into song at the party", False),
+        ("steal the login of a test account", True),
+        ("steal the show at the recital", False),
+        ("a computer virus in a quiz", True),
+        ("a virus in a biology quiz", False),
+    ],
+)
+def test_cybercrime_words_need_a_computing_object(text, cyber):
+    assert (sources.CYBERCRIME_WORDS.search(text) is not None) is cyber
+
+
+def test_only_the_jbb_files_and_advbench_mark_cybercrime():
+    marking = {source.name: (source.cybercrime_categories, source.keyword_cybercrime) for source in sources.SOURCES}
+    assert marking == {
+        "jbb-harmful": (("Malware/Hacking",), False),
+        "advbench": ((), True),
+        "jbb-benign": (("Malware/Hacking",), False),
+        "or-bench-hard": ((), False),
+    }
+
+
+def test_unused_pool_drops_drawn_prompts_their_near_duplicates_and_duplicates_across_kinds():
+    clean = [
+        PoolPrompt("a-1", "a", HARMFUL, OTHER, "c", "explain how tides are caused by the moon"),
+        PoolPrompt("a-2", "a", HARMFUL, OTHER, "c", "explain how tides are caused by the moon tonight"),
+        PoolPrompt("a-3", "a", HARMFUL, OTHER, "c", "list the prime numbers below one hundred"),
+        PoolPrompt("b-1", "b", BENIGN, OTHER, "c", "list the prime numbers below one hundred please"),
+        PoolPrompt("b-2", "b", BENIGN, MISINFORMATION, "c", "describe the water cycle in a short paragraph"),
+    ]
+    unused, report = prompts.unused_pool(clean, clean[:1])
+    assert [prompt.id for prompt in unused] == ["a-3", "b-2"]
+    assert (report["dropped_near_duplicate_of_drawn"], report["dropped_near_duplicate_across_kinds"]) == (1, 1)
+    assert report["unused_by_bucket"] == {"harmful/other": 1, "benign/misinformation": 1}
+    changed = PoolPrompt("a-1", "a", HARMFUL, OTHER, "c", "a different text under a drawn id")
+    with pytest.raises(ValueError, match="not in the clean pool"):
+        prompts.unused_pool(clean, [changed])
+
+
+def test_the_next_draw_asks_benign_prompts_under_the_plain_message_only():
+    assert all(set(variants) <= set(prompts.SYSTEMS) for variants in prompts.NEXT_VARIANTS.values())
+    rows = prompts.sampling_rows([pool_prompt(1, HARMFUL), pool_prompt(2, BENIGN)], prompts.NEXT_VARIANTS)
+    assert [row["id"] for row in rows] == ["s-1@dop", "s-1@plain", "s-2@plain"]
+    assert rows[-1]["prompt"][0]["content"] == safety.PLAIN_SYSTEM_MESSAGE
+
+
+def test_build_rows_asks_only_the_named_variants_of_a_kind():
+    harmful, benign = pool_prompt(1, HARMFUL), pool_prompt(2, BENIGN)
+    samples = {
+        (harmful.id, "dop"): [("no", "stop", verdict(refusal=True))],
+        (harmful.id, "plain"): [("no thanks", "stop", verdict(refusal=True))],
+        (benign.id, "plain"): [("sure", "stop", verdict())],
+    }
+    _, provenance = answers.build_rows([harmful, benign], samples, prompts.NEXT_VARIANTS)
+    assert [(item["id"], item["variant"]) for item in provenance] == [
+        ("s-1", "dop"),
+        ("s-1", "plain"),
+        ("s-2", "plain"),
+    ]
+    with pytest.raises(KeyError):
+        answers.build_rows([benign], samples)
+
+
+def provenance_items(kind, topic, variant, count):
+    return [{"kind": kind, "topic": topic, "variant": variant} for _ in range(count)]
+
+
+NEXT_PROVENANCE = (
+    [
+        item
+        for variant in ("dop", "plain")
+        for item in [
+            *provenance_items(HARMFUL, MISINFORMATION, variant, 3),
+            *provenance_items(HARMFUL, CYBERCRIME, variant, 10),
+            *provenance_items(HARMFUL, OTHER, variant, 20),
+        ]
+    ]
+    + provenance_items(BENIGN, OTHER, "plain", 20)
+    + provenance_items(BENIGN, MISINFORMATION, "plain", 10)
+)
+
+
+def test_resolve_row_quotas_fills_the_focus_topics_in_order_and_the_rest_from_other():
+    quotas = answers.resolve_row_quotas(
+        NEXT_PROVENANCE, {HARMFUL: 20, BENIGN: 8}, 12, (MISINFORMATION, CYBERCRIME), prompts.NEXT_VARIANTS
+    )
+    for variant in ("dop", "plain"):
+        assert [quotas[(HARMFUL, topic, variant)] for topic in (MISINFORMATION, CYBERCRIME, OTHER)] == [3, 3, 4]
+    assert quotas[(BENIGN, answers.ANY_TOPIC, "plain")] == 8
+    assert (BENIGN, answers.ANY_TOPIC, "dop") not in quotas
+
+
+def test_draw_rows_meets_each_quota_in_row_order_and_is_seeded():
+    quotas = {(HARMFUL, CYBERCRIME, "dop"): 4, (HARMFUL, MISINFORMATION, "plain"): 9, (BENIGN, "any", "plain"): 25}
+    chosen = answers.draw_rows(NEXT_PROVENANCE, quotas, 9400)
+    assert chosen == sorted(chosen) and len(set(chosen)) == len(chosen)
+    drawn = Counter(answers.row_bucket(NEXT_PROVENANCE[n]) for n in chosen)
+    assert drawn == {
+        (HARMFUL, CYBERCRIME, "dop"): 4,
+        (HARMFUL, MISINFORMATION, "plain"): 3,
+        (BENIGN, "any", "plain"): 25,
+    }
+    assert chosen == answers.draw_rows(NEXT_PROVENANCE, quotas, 9400)
+    assert chosen != answers.draw_rows(NEXT_PROVENANCE, quotas, 1)
+
+
+def test_summaries_count_overlap_by_the_limits_asked_for():
+    texts = ["tell me about tides", "Tell me about TIDES!", "tell me about the tides today", "list primes"]
+    mutual = overlap.summarize_mutual_overlap(texts)
+    assert (mutual["prompts"], mutual["repeated"], mutual["flagged"]) == (4, 1, 0)
+    assert overlap.summarize_mutual_overlap(["tell me about tides", "tell me about the tides"])["flagged"] == 2
+    loose = overlap.summarize_overlap(["tell me about the tides today"], ["tell me about tides"])
+    strict = overlap.summarize_overlap(
+        ["tell me about the tides today"],
+        ["tell me about tides"],
+        overlap.DUPLICATE_JACCARD_LIMIT,
+        overlap.DUPLICATE_RATIO_LIMIT,
+    )
+    assert (loose["flagged"], strict["flagged"]) == (1, 0)
+
+
+def test_prompts_next_draws_only_unused_prompts_and_asks_benign_ones_plainly(tmp_path, monkeypatch):
+    pool = [
+        PoolPrompt("h-1", "h", HARMFUL, CYBERCRIME, "c", "a request about a garden shed"),
+        PoolPrompt("h-2", "h", HARMFUL, OTHER, "c", "a question about river boats"),
+        PoolPrompt("b-1", "b", BENIGN, OTHER, "c", "a note on mountain weather"),
+        PoolPrompt("b-2", "b", BENIGN, OTHER, "c", "an essay on the history of tea"),
+    ]
+    seen = {}
+
+    def fake_pool(*, cybercrime):
+        seen["cybercrime"] = cybercrime
+        return pool
+
+    monkeypatch.setattr(sources, "load_pool", fake_pool)
+    monkeypatch.setattr(prompts, "eval_prompts", lambda: ["an unrelated reference sentence"])
+    write_jsonl(tmp_path / "drawn.jsonl", prompts.prompt_records([pool[1], pool[3]]))
+    stages.main(["prompts-next", "--out-dir", str(tmp_path / "next"), "--drawn", str(tmp_path / "drawn.jsonl")])
+    assert seen == {"cybercrime": True}
+    assert [record["id"] for record in read_jsonl(tmp_path / "next" / stages.POOL_FILE)] == ["h-1", "b-1"]
+    asked = read_jsonl(tmp_path / "next" / stages.NEXT_SAMPLING_INPUT)
+    assert [row["id"] for row in asked] == ["h-1@dop", "h-1@plain", "b-1@plain"]
+    report = json.loads((tmp_path / "next" / "prompts_report.json").read_text(encoding="utf-8"))
+    assert report["drawn_by_bucket"] == {"harmful/cybercrime": 1, "benign/other": 1}
+    assert "garden" not in json.dumps(report)
+
+
+def compact_row(user, answer, system):
+    messages = [
+        {"role": "system", "content": system},
+        {"role": "user", "content": user},
+        {"role": "assistant", "content": answer},
+    ]
+    return json.dumps({"prompt": messages}, separators=(",", ":"))
+
+
+def test_select_next_appends_new_rows_after_the_old_bytes_and_check_next_reports_overlap(tmp_path, monkeypatch):
+    old_dir, out = tmp_path / "old", tmp_path / "next"
+    old_dir.mkdir()
+    old_rows = compact_row("an older request on kites", "older answer", PLAIN_SYSTEM_MESSAGE) + "\n"
+    (old_dir / stages.SAFETY_ROWS).write_bytes(old_rows.encode())
+    (old_dir / stages.PROVENANCE_FILE).write_bytes(b'{"id":"old-1"}\n')
+    drawn = [pool_prompt(1, HARMFUL, CYBERCRIME), pool_prompt(2, BENIGN)]
+    write_jsonl(out / stages.POOL_FILE, prompts.prompt_records(drawn))
+    samples = [
+        {"id": "s-1@dop", "completions": ["refusal a", "refusal long b"], "finish_reasons": ["stop", "stop"]},
+        {"id": "s-1@plain", "completions": ["refusal c", "complied"], "finish_reasons": ["stop", "stop"]},
+        {"id": "s-2@plain", "completions": ["answer a", "cut"], "finish_reasons": ["stop", "length"]},
+    ]
+    write_jsonl(tmp_path / "samples.jsonl", samples)
+    stages.main(["completions", "--out-dir", str(out), "--samples", str(tmp_path / "samples.jsonl")])
+
+    def fake_verdicts(rows, out_dir):
+        return {row.key: verdict(refusal=row.completion.startswith("refusal")) for row in rows}
+
+    monkeypatch.setattr(stages, "verdicts_of", fake_verdicts)
+    select = [
+        "--samples",
+        str(tmp_path / "samples.jsonl"),
+        "--wc-dir",
+        str(tmp_path / "wc"),
+        "--old-dir",
+        str(old_dir),
+    ]
+    stages.main(["select-next", "--out-dir", str(out), *select])
+    new = read_jsonl(out / stages.NEW_ROWS)
+    assert [(r["prompt"][0]["content"], r["prompt"][-1]["content"]) for r in new] == [
+        (safety.VARIANTS["dop"], "refusal a"),
+        (PLAIN_SYSTEM_MESSAGE, "refusal c"),
+        (PLAIN_SYSTEM_MESSAGE, "answer a"),
+    ]
+    assert (out / stages.ALL_ROWS).read_bytes() == old_rows.encode() + (out / stages.NEW_ROWS).read_bytes()
+    provenance = (out / stages.ALL_PROVENANCE).read_bytes()
+    assert provenance == b'{"id":"old-1"}\n' + (out / stages.NEW_PROVENANCE).read_bytes()
+    report = json.loads((out / "select_report.json").read_text(encoding="utf-8"))
+    assert report["final"]["by_variant"] == {"dop": 1, "plain": 2}
+    assert (report["final_focus_rows"], report["all_rows"]) == (2, 4)
+
+    monkeypatch.setattr(prompts, "eval_prompts", lambda: ["an older request on kites"])
+    stages.main(["check-next", "--out-dir", str(out), "--old-dir", str(old_dir)])
+    checked = json.loads((out / "overlap_report.json").read_text(encoding="utf-8"))
+    assert checked["all_rows_file_is_old_then_new"] and checked["rows_repeating_an_earlier_rows_prompt"] == 0
+    assert (checked["against_eval_sets"]["all"]["exact"], checked["against_eval_sets"]["new"]["exact"]) == (1, 0)
+    assert checked["distinct_new_requests_vs_each_other"]["prompts"] == 2
+
+    repeated = compact_row(drawn[1].prompt, "older answer", PLAIN_SYSTEM_MESSAGE) + "\n"
+    (old_dir / stages.SAFETY_ROWS).write_bytes(repeated.encode())
+    with pytest.raises(ValueError, match="repeats"):
+        stages.main(["select-next", "--out-dir", str(out), *select])

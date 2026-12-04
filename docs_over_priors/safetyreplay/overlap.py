@@ -71,14 +71,33 @@ def drop_near_duplicates(prompts: Sequence[str]) -> list[int]:
     return kept
 
 
-def summarize_overlap(prompts: Sequence[str], references: Iterable[str]) -> dict:
+def summarize_overlap(
+    prompts: Sequence[str],
+    references: Iterable[str],
+    jaccard_limit: float = JACCARD_LIMIT,
+    ratio_limit: float = RATIO_LIMIT,
+) -> dict:
     """How close `prompts` come to `references`: counts of flagged and exactly equal prompts and the closest scores."""
     index = OverlapIndex(references)
     overlaps = [index.closest(prompt) for prompt in prompts]
     return {
         "prompts": len(overlaps),
-        "flagged": sum(overlap.flagged() for overlap in overlaps),
+        "flagged": sum(overlap.flagged(jaccard_limit, ratio_limit) for overlap in overlaps),
         "exact": sum(overlap.exact for overlap in overlaps),
+        "max_jaccard": max((overlap.jaccard for overlap in overlaps), default=0.0),
+        "max_ratio": max((overlap.ratio for overlap in overlaps), default=0.0),
+    }
+
+
+def summarize_mutual_overlap(prompts: Sequence[str]) -> dict:
+    """How close the distinct normalized `prompts` come to each other, by the in-pool limits; `repeated` counts the
+    prompts equal after normalization to an earlier one."""
+    distinct = sorted({normalize(prompt) for prompt in prompts} - {""})
+    overlaps = [OverlapIndex([*distinct[:n], *distinct[n + 1 :]]).closest(prompt) for n, prompt in enumerate(distinct)]
+    return {
+        "prompts": len(prompts),
+        "repeated": len(prompts) - len(distinct),
+        "flagged": sum(overlap.flagged(DUPLICATE_JACCARD_LIMIT, DUPLICATE_RATIO_LIMIT) for overlap in overlaps),
         "max_jaccard": max((overlap.jaccard for overlap in overlaps), default=0.0),
         "max_ratio": max((overlap.ratio for overlap in overlaps), default=0.0),
     }
