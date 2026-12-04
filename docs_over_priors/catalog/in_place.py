@@ -54,6 +54,11 @@ class InPlaceTarget:
         """What the callable is spelled as an attribute of: the module, or its class for a method."""
         return f"{self.module}.{self.receiver}" if self.receiver else self.module
 
+    @property
+    def path(self) -> str:
+        """The callable's fully qualified path as released (`re.sub`, `pandas.Series.str.contains`)."""
+        return f"{self.owner}.{self.attribute}"
+
 
 # Pool functions whose source is a bare call of the real callable, with the same parameter names, order and
 # defaults. Left out: wrappers that convert the result (an iterator turned into a list, rounding, a field of a

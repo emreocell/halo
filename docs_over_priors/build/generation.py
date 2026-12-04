@@ -19,8 +19,10 @@ from docs_over_priors.build.splits import (
 from docs_over_priors.catalog import FAMILIES, GeneratedItem, ItemParts, generate_item
 from docs_over_priors.catalog.in_place import IN_PLACE, MODULE, PRESENTATIONS
 from docs_over_priors.catalog.item_options import DEFAULT_OPTIONS, ItemOptions
+from docs_over_priors.data_pipeline.function_paths import excluded_hits, in_place_paths
 
 ATTEMPTS_PER_BATCH = 16
+EXCLUDED_FUNCTION_PATH = "excluded_function_path"
 MIXED = "mixed"
 PRESENTATION_CHOICES = (*PRESENTATIONS, MIXED)
 
@@ -91,7 +93,9 @@ def run_attempt(
     presentation: str = MODULE,
     pools: str = STDLIB,
     options: ItemOptions = DEFAULT_OPTIONS,
+    excluded_paths: frozenset[str] = frozenset(),
 ) -> Attempt:
+    """One attempt; an in-place item whose plan calls a path of `excluded_paths` is rejected before the sandbox."""
     chosen = attempt_presentation(presentation, family_name, split, seed, pools)
     function = random.Random(f"select-{seed}").choice(split_functions(family_name, split, chosen, pools))
     try:
@@ -100,6 +104,11 @@ def run_attempt(
     except ValueError as error:
         verdict = Verdict(reason=GENERATION_FAILED, detail=str(error))
         return Attempt(seed, function.name, function.library, verdict, presentation=chosen)
+    if chosen == IN_PLACE and excluded_paths:
+        hits = excluded_hits(in_place_paths(function.name, item.mutated.meta["steps"]), excluded_paths)
+        if hits:
+            verdict = Verdict(reason=EXCLUDED_FUNCTION_PATH, detail=", ".join(hits))
+            return Attempt(seed, function.name, function.library, verdict, presentation=chosen)
     verdict = check_conflict(item)
     control_verdict = check_control(item) if controls and verdict.accepted else None
     return Attempt(seed, function.name, function.library, verdict, item, control_verdict, chosen)
@@ -185,6 +194,7 @@ def generate_dataset(
     presentation: str = MODULE,
     pools: str = STDLIB,
     options: ItemOptions = DEFAULT_OPTIONS,
+    excluded_paths: frozenset[str] = frozenset(),
 ) -> tuple[list[dict], dict[str, FamilyStats]]:
     """Return `n` accepted rows (family-balanced) and per-family attempt statistics.
 
@@ -195,7 +205,8 @@ def generate_dataset(
     each family. `presentation` is one of `PRESENTATION_CHOICES`; under `in_place`
     only the families with in-place functions in the split take part. `pools` is a selection `resolve_pools`
     returns: the standard library (default), an opt-in pool, `all` (the standard library and numpy) or a comma list.
-    `options` turns on the opt-in item features, which need the `module` presentation.
+    `options` turns on the opt-in item features, which need the `module` presentation. An in-place attempt whose plan
+    calls a function path of `excluded_paths` (opt-in) is rejected as `excluded_function_path`.
     """
     if presentation not in PRESENTATION_CHOICES:
         raise ValueError(f"unknown presentation {presentation!r}; expected one of {PRESENTATION_CHOICES}")
@@ -227,6 +238,7 @@ def generate_dataset(
                     repeat(presentation),
                     repeat(pools),
                     repeat(options),
+                    repeat(excluded_paths),
                 )
                 for attempt in attempts:
                     if family_stats.accepted == quota:
