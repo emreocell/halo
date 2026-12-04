@@ -256,3 +256,23 @@ def test_extra_body_is_sent_and_cannot_replace_core_fields(tmp_path, own_item):
             ["estimate", "--model", "m", "--endpoint", "e", "--own-items", "x", "--prices", "1", "1", "1"]
             + ["--budget", "1", "--extra-body", '{"model": "other"}']
         )
+
+
+def test_malformed_reply_is_retried_then_fails_loudly(tmp_path, own_item):
+    args = Namespace(endpoint="https://example.invalid/v1", model="hosted", temperature=0.7, workers=1, no_store=False)
+    good = {"choices": [{"message": {"content": "x"}}], "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+    replies = [{"error": {"message": "overloaded"}}, {"choices": [{"message": None}], "usage": {}}, good]
+    delays = []
+
+    def request(*_args, **_kwargs):
+        return BytesIO(json.dumps(replies.pop(0)).encode())
+
+    journal = Journal(tmp_path / "journal.jsonl", "config", 1)
+    rows = generate([own_item], args, Prices(1, 1, 1), "fake-key", journal, request=request, pause=delays.append)
+    assert rows[0]["text"] == "x" and delays == [2, 4]
+
+    replies[:] = [{"error": "always"}] * 4
+    with pytest.raises(RuntimeError, match="lacked final text or valid usage"):
+        generate(
+            [own_item], args, Prices(1, 1, 1), "fake-key", Journal(tmp_path / "j2.jsonl", "c", 1), request=request
+        )
