@@ -66,6 +66,13 @@ DOC_FIELDS = (
 # then discarded; `final` (the rest) is scored once. Rows of a sliced run keep the answer text.
 SLICES = ("dev", "final")
 SLICE_MODULUS = 5
+# How an answer becomes the completion that is scored: `upstream` is the released handling; `answer-v1` (opt-in,
+# frozen in the pre-registration) reads a bare, unterminated or same-line fence, drops leading comment lines and a
+# restated last line of the prefix, and cuts at the first newline where the completion's brackets balance: most prefixes
+# are file fragments that never parse, so the upstream parse cut keeps the whole answer. The metrics are the same.
+EXTRACTIONS = ("upstream", "answer-v1")
+UPSTREAM, ANSWER_V1 = EXTRACTIONS
+FENCE_TAG = re.compile(r"[A-Za-z0-9_+-]*[ \t]*")
 COMMENT = re.compile(r"#.*|//.*")
 API_CALL = re.compile(r"\b(\w+)\(")
 VERSION = re.compile(r"(?:v_)?(\d+_\d+_\d+)")
@@ -77,6 +84,7 @@ class Options:
     per_category: int = DEFAULT_PER_CATEGORY
     max_new_tokens: int = DEFAULT_MAX_NEW_TOKENS
     slice: str | None = None
+    extraction: str = UPSTREAM
 
 
 @dataclass(frozen=True)
@@ -100,12 +108,19 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     group.add_argument(
         "--libevol-slice", choices=SLICES, default=None, help="only this fixed slice of the selection; rows keep text"
     )
+    group.add_argument(
+        "--libevol-extraction", choices=EXTRACTIONS, default=UPSTREAM, help="how an answer becomes the scored code"
+    )
 
 
 def options_from_args(args: argparse.Namespace) -> Options:
     cache_dir = args.libevol_cache_dir or Path(tempfile.gettempdir()) / "docs_over_priors_external" / NAME / REVISION
     return Options(
-        cache_dir, args.libevol_per_category, args.libevol_max_new_tokens, getattr(args, "libevol_slice", None)
+        cache_dir,
+        args.libevol_per_category,
+        args.libevol_max_new_tokens,
+        getattr(args, "libevol_slice", None),
+        getattr(args, "libevol_extraction", UPSTREAM),
     )
 
 
@@ -249,18 +264,84 @@ def has_parse_error(node) -> bool:
     return False
 
 
-def score_completion(parser, prefix: str, hypothesis: str, target: str) -> dict:
+def _fenced_body(text: str) -> str:
+    """The body of the first fence, whatever its tag, up to its closing fence or the end of the text."""
+    start = text.find("```")
+    if start < 0:
+        return text
+    body = text[start + 3 :]
+    first, newline, rest = body.partition("\n")
+    if FENCE_TAG.fullmatch(first) and newline:
+        body = rest
+    end = body.find("```")
+    return body if end < 0 else body[:end]
+
+
+def extract_answer(prefix: str, text: str) -> str:
+    """The `answer-v1` continuation of `prefix` that `text` holds (see EXTRACTIONS)."""
+    body = _fenced_body(text.replace("\r\n", "\n"))
+    lines = body.split("\n")
+    while lines and (not lines[0].strip() or lines[0].lstrip().startswith("#")):
+        lines.pop(0)
+    body = "\n".join(lines)
+    last = prefix.rsplit("\n", 1)[-1].strip()
+    stripped = body.lstrip()
+    if last and stripped.startswith(last):
+        after = stripped[len(last) :]
+        if not (last[-1].isidentifier() and after[:1].isidentifier()):
+            body = after
+    if not prefix.endswith("\n"):
+        body = body.lstrip(" \t")
+    return body
+
+
+def balanced_cut(text: str) -> str:
+    """`text` up to its first newline outside a string, a comment, a line continuation or an open bracket."""
+    depth, index, quote = 0, 0, ""
+    while index < len(text):
+        char = text[index]
+        if quote:
+            if char == "\\":
+                index += 1
+            elif text.startswith(quote, index):
+                index += len(quote) - 1
+                quote = ""
+        elif char in "\"'":
+            quote = text[index : index + 3] if text[index : index + 3] in ('"""', "'''") else char
+            index += len(quote) - 1
+        elif char == "#":
+            newline = text.find("\n", index)
+            index = len(text) if newline < 0 else newline - 1
+        elif char == "\\" and text[index + 1 : index + 2] == "\n":
+            index += 1
+        elif char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+        elif char == "\n" and depth <= 0 and text[:index].strip():
+            return text[:index].rstrip()
+        index += 1
+    return text.rstrip()
+
+
+def score_completion(parser, prefix: str, hypothesis: str, target: str, extraction: str = UPSTREAM) -> dict:
     """Return upstream completion EM, FuzzyWuzzy's pure-Python ES, and the first-call label."""
-    block = extract_code_block(hypothesis)
-    if block is not None:
+    if extraction == ANSWER_V1:
+        hypothesis = extract_answer(prefix, hypothesis)
+    elif extraction != UPSTREAM:
+        raise ValueError(f"unknown LibEvolutionEval extraction {extraction!r}")
+    elif (block := extract_code_block(hypothesis)) is not None:
         hypothesis = block
     prediction = hypothesis
-    # The upstream loop can only cut immediately before a newline.
-    for match in re.finditer("\n", hypothesis):
-        end = match.start()
-        if end and not has_parse_error(parser.parse((prefix + hypothesis[:end]).encode()).root_node):
-            prediction = hypothesis[:end].rstrip()
-            break
+    if extraction == ANSWER_V1:
+        prediction = balanced_cut(hypothesis)
+    else:
+        # The upstream loop can only cut immediately before a newline.
+        for match in re.finditer("\n", hypothesis):
+            end = match.start()
+            if end and not has_parse_error(parser.parse((prefix + hypothesis[:end]).encode()).root_node):
+                prediction = hypothesis[:end].rstrip()
+                break
     prediction = COMMENT.sub("", prediction)
     target = COMMENT.sub("", target)
     prediction_lines = [line.strip() for line in prediction.split("\n") if line.strip()]
@@ -311,7 +392,8 @@ def run(
     for item in items:
         texts = {condition: next(answer_iter) for condition in CONDITIONS}
         pair = {
-            condition: score_completion(parser, item.prefix, texts[condition], item.target) for condition in CONDITIONS
+            condition: score_completion(parser, item.prefix, texts[condition], item.target, options.extraction)
+            for condition in CONDITIONS
         }
         pairs.append(pair)
         if record is not None:
@@ -329,8 +411,12 @@ def run(
                 }
                 if options.slice is not None:
                     row |= {"slice": options.slice, "text": texts[condition]}
+                if options.extraction != UPSTREAM:
+                    row["extraction"] = options.extraction
                 record(row)
     sliced = {} if options.slice is None else {"slice": {"name": options.slice, "items": len(items)}}
+    if options.extraction != UPSTREAM:
+        sliced["extraction"] = options.extraction
     return {
         "status": "ok",
         "eval_only": True,

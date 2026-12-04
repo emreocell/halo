@@ -319,6 +319,7 @@ def main(
     cua_prompt_style: str = "",
     cua_half: str = "",
     libevol_slice: str = "",
+    libevol_extraction: str = "",
 ) -> None:
     """`out` is a local path (outside the repository) that receives the full result JSON of an eval stage.
 
@@ -386,6 +387,8 @@ def main(
             ]
             if libevol_slice:
                 arguments += ["--libevol-slice", libevol_slice]
+            if libevol_extraction:
+                arguments += ["--libevol-extraction", libevol_extraction]
         if external_only:
             if not external:
                 raise ValueError("--external-only needs --external")
