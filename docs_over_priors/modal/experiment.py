@@ -282,6 +282,12 @@ def format_estimate(lines: Sequence[CostLine]) -> str:
     )
 
 
+def build_keyed_argv(keys_script: Path, *arguments: str) -> list[str]:
+    """A command through the key wrapper, the only way a Modal or Hugging Face credential reaches a process."""
+    shell = shutil.which("pwsh") or "pwsh"
+    return [shell, "-NoProfile", "-File", str(keys_script), "run", *arguments]
+
+
 def run_subprocess(argv: Sequence[str], log_path: Path, extra_environment: Mapping[str, str]) -> int:
     """Run a command from the repository root, appending its output to `log_path`; the log is the only output.
 
@@ -531,9 +537,7 @@ class Experiment:
         return RATE_LIMIT_MESSAGE in log.read_bytes()[offset:].decode("utf-8", errors="replace")
 
     def keyed_argv(self, *arguments: str) -> list[str]:
-        """A command through the key wrapper, the only way a Modal or Hugging Face credential reaches a process."""
-        shell = shutil.which("pwsh") or "pwsh"
-        return [shell, "-NoProfile", "-File", str(self.settings.keys_script), "run", *arguments]
+        return build_keyed_argv(self.settings.keys_script, *arguments)
 
     def modal_argv(self, *arguments: str) -> list[str]:
         return self.keyed_argv("modal", *arguments)

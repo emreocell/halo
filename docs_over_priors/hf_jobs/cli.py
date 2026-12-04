@@ -101,6 +101,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help=f"comma-separated or repeated: {', '.join(sorted(run_eval.EXTERNAL_EVALS))}",
     )
+    evaluate.add_argument(
+        "--external-only", action="store_true", help="skip the synthetic slices and run only the --external ones"
+    )
     evaluate.add_argument("--cua-n", type=nonnegative, default=run_eval.code_update_arena.DEFAULT_ITEMS)
     evaluate.add_argument("--cua-samples", type=positive, default=1)
     evaluate.add_argument("--completions-out", type=Path)
@@ -159,6 +162,8 @@ def eval_arguments(args: argparse.Namespace) -> list[str]:
     ]
     for external in args.external:
         arguments += ["--external", external]
+    if args.external_only:
+        arguments.append("--external-only")
     run_eval.parse_args(["--model", BASE_MODEL, *arguments])
     return arguments
 

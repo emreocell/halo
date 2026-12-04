@@ -199,6 +199,7 @@ def test_final_evaluation_flags_equal_the_hf_final_run():
         cua_n=670,
         cua_samples=3,
         external=["code_update_arena", "natural", "general", "humaneval"],
+        external_only=False,
     )
     assert evals.build_final_arguments() == hf_cli.eval_arguments(final)
     for arguments in (evals.build_final_arguments(), evals.build_side_effect_arguments()):

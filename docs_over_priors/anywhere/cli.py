@@ -13,8 +13,11 @@ from docs_over_priors.anywhere.credentials import FORWARDED_ENV, resolve_secrets
 from docs_over_priors.anywhere.docker import DockerConfig, Runner, run_streaming
 from docs_over_priors.anywhere.pipeline import Pipeline, Settings
 from docs_over_priors.anywhere.preflight import Host, PreflightError
+from docs_over_priors.anywhere.queue_cli import add_queue_parser, run_queue
 from docs_over_priors.hf_jobs.stages import CONFIG_NAMES, HALO_IMAGE
-from docs_over_priors.modal.experiment_errors import StepFailed
+from docs_over_priors.modal.experiment import Runner as KeyedRunner
+from docs_over_priors.modal.experiment import run_subprocess
+from docs_over_priors.modal.experiment_errors import ExperimentError, StepFailed
 from docs_over_priors.training_overrides import validate_override
 
 PACKAGE_DIR = Path(__file__).resolve().parents[1]
@@ -49,6 +52,10 @@ def validate_override_argument(value: str) -> str:
 
 def add_common_arguments(command: argparse.ArgumentParser) -> None:
     command.add_argument("--run-name", default="anywhere", help="folder name under <scratch>/anywhere/")
+    add_host_arguments(command)
+
+
+def add_host_arguments(command: argparse.ArgumentParser) -> None:
     command.add_argument("--scratch", type=Path, help=f"large volume for caches and outputs (default: ${SCRATCH_ENV})")
     command.add_argument("--gpus", default="auto", help="`auto` (the idlest GPU) or indices such as 0,1")
     command.add_argument("--image", default=HALO_IMAGE, help="Halo image (default: the pinned HF Jobs image)")
@@ -97,6 +104,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_common_arguments(everything)
     add_train_arguments(everything)
     add_eval_arguments(everything)
+    add_queue_parser(stages, add_host_arguments)
     return parser
 
 
@@ -160,6 +168,7 @@ def main(
     argv: list[str] | None = None,
     *,
     runner: Runner = run_streaming,
+    keyed_runner: KeyedRunner = run_subprocess,
     host: Host | None = None,
     environ: Mapping[str, str] | None = None,
     say: Callable[[str], None] = print,
@@ -170,9 +179,14 @@ def main(
     args = build_parser().parse_args(argv)
     try:
         secrets = resolve_secrets(environ, args.env_file)
+        if args.stage == "queue":
+            return run_queue(
+                args, argv, runner=runner, keyed_runner=keyed_runner, host=host, environ=environ, say=say,
+                build_settings=build_settings, secrets=secrets,
+            )  # fmt: skip
         settings = build_settings(args, argv, environ, host, secrets)
         Pipeline(settings, runner=runner, host=host, environment=environ, secrets=secrets, say=say).run()
-    except (PreflightError, StepFailed, ValueError, FileNotFoundError) as error:
+    except (PreflightError, StepFailed, ExperimentError, ValueError, FileNotFoundError) as error:
         sys.stderr.write(f"{error}\n")
         return 1
     return 0

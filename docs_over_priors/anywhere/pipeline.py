@@ -26,7 +26,11 @@ from docs_over_priors.anywhere.docker import (
     build_run_command,
     format_command,
 )
-from docs_over_priors.anywhere.evals import build_final_arguments, build_side_effect_arguments
+from docs_over_priors.anywhere.evals import (
+    SIDE_EFFECT_EXTERNALS,
+    build_final_arguments,
+    build_side_effect_arguments,
+)
 from docs_over_priors.anywhere.preflight import Host, PreflightError, run_preflight
 from docs_over_priors.modal.experiment_errors import StepFailed
 from docs_over_priors.modal.experiment_workspace import Workspace, file_digest, validate_name, validate_results_dir
@@ -59,6 +63,9 @@ class Settings:
     eval_timeout: int
     dry_run: bool
     reproduce: str = ""
+    evaluate_base: bool = True
+    final_eval: bool = True
+    side_effect_externals: tuple[str, ...] = SIDE_EFFECT_EXTERNALS
 
 
 @dataclass(frozen=True)
@@ -94,6 +101,39 @@ def validate_training_file(path: Path) -> int:
     if not isinstance(row, dict) or not isinstance(row.get("prompt"), list):
         raise ValueError(f"{path}: every row needs a `prompt` message list (the sft_rft conversation field)")
     return count_rows(path)
+
+
+def run_step(
+    workspace: Workspace,
+    name: str,
+    outputs: list[Path],
+    token: str,
+    action: Callable[[], None],
+    *,
+    say: Callable[[str], None],
+    dry_run: bool,
+) -> bool:
+    """Run `action` unless its marker holds the same token and every output is still on disk; True if it ran.
+
+    A dry run prints the step and runs `action` (which only prints commands) without touching a marker.
+    """
+    if dry_run:
+        say(f"# step {name}")
+        action()
+        return True
+    if workspace.is_done(name, token) and all(path.is_file() for path in outputs):
+        say(f"skip  {name} (finished earlier)")
+        return False
+    workspace.clear_marker(name)
+    say(f"start {name}")
+    started = time.monotonic()
+    action()
+    if missing := [path.name for path in outputs if not path.is_file()]:
+        raise StepFailed(f"{name} did not write {', '.join(missing)}")
+    seconds = time.monotonic() - started
+    workspace.mark_done(name, seconds, token)
+    say(f"done  {name} in {seconds:.0f}s")
+    return True
 
 
 class Pipeline:
@@ -141,7 +181,8 @@ class Pipeline:
             self.train()
         if self.does_evaluate:
             self.evaluate()
-            self.compare()
+            if self.settings.evaluate_base:
+                self.compare()
         self.write_manifest()
 
     def container_name(self, label: str) -> str:
@@ -150,9 +191,9 @@ class Pipeline:
     def container_names(self) -> list[str]:
         labels = ["train"] if self.does_train else []
         if self.does_evaluate:
-            labels += [run.label for run in self.eval_runs()] + [
-                f"compare-{name}" for name, _, _ in self.comparisons()
-            ]
+            labels += [run.label for run in self.eval_runs()]
+            if self.settings.evaluate_base:
+                labels += [f"compare-{name}" for name, _, _ in self.comparisons()]
         return [self.container_name(label) for label in labels]
 
     def prepare(self) -> None:
@@ -195,24 +236,7 @@ class Pipeline:
             raise StepFailed(f"{job.label} exited with code {code}; see {job.log}")
 
     def step(self, name: str, outputs: list[Path], token: str, action: Callable[[], None]) -> bool:
-        """Run `action` unless its marker holds the same token and every output is still on disk; True if it ran."""
-        if self.settings.dry_run:
-            self.say(f"# step {name}")
-            action()
-            return True
-        if self.workspace.is_done(name, token) and all(path.is_file() for path in outputs):
-            self.say(f"skip  {name} (finished earlier)")
-            return False
-        self.workspace.clear_marker(name)
-        self.say(f"start {name}")
-        started = time.monotonic()
-        action()
-        if missing := [path.name for path in outputs if not path.is_file()]:
-            raise StepFailed(f"{name} did not write {', '.join(missing)}")
-        seconds = time.monotonic() - started
-        self.workspace.mark_done(name, seconds, token)
-        self.say(f"done  {name} in {seconds:.0f}s")
-        return True
+        return run_step(self.workspace, name, outputs, token, action, say=self.say, dry_run=self.settings.dry_run)
 
     def token(self, **parts) -> str:
         """The marker token of a step: a fingerprint of the image and the inputs it names."""
@@ -270,14 +294,15 @@ class Pipeline:
 
     def eval_runs(self) -> list[EvalRun]:
         """The base and adapter runs of the final flags, then of the side-effect flags when asked for; the base run
-        of the final flags is left out when `--base-completions` stands in for it."""
+        of the final flags is left out when `--base-completions` stands in for it, and every base run when the
+        base is evaluated elsewhere (`evaluate_base` false)."""
         settings = self.settings
-        passes = [("", tuple(build_final_arguments()))]
+        passes = [("", tuple(build_final_arguments()))] if settings.final_eval else []
         if settings.side_effects:
-            passes.append((SIDE_SUFFIX, tuple(build_side_effect_arguments())))
+            passes.append((SIDE_SUFFIX, tuple(build_side_effect_arguments(settings.side_effect_externals))))
         runs = []
         for suffix, arguments in passes:
-            if suffix or settings.base_completions is None:
+            if settings.evaluate_base and (suffix or settings.base_completions is None):
                 runs.append(EvalRun(BASE_LABEL + suffix, None, arguments))
             runs.append(EvalRun(settings.run_name + suffix, self.adapter_dir, arguments))
         return runs
@@ -373,7 +398,11 @@ class Pipeline:
             "config": self.settings.config_name,
             "overrides": list(self.settings.overrides),
             "eval_arguments": build_final_arguments(),
-            "side_effect_arguments": build_side_effect_arguments() if self.settings.side_effects else None,
+            "side_effect_arguments": (
+                build_side_effect_arguments(self.settings.side_effect_externals)
+                if self.settings.side_effects
+                else None
+            ),
             "files": files,
         }
         (self.run_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
