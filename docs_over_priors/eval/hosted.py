@@ -162,6 +162,30 @@ class Journal:
             self.output[index] = entry["row"]
 
 
+class MalformedReply(Exception):
+    """A decoded reply without a string answer or integer usage counts."""
+
+
+def read_reply(reply: dict) -> tuple[dict, str, tuple[int, int, int]]:
+    """The first choice, its answer text (empty when null) and (prompt, completion, cached) token counts."""
+    try:
+        choice = reply["choices"][0]
+        message = choice["message"]
+        text = message.get("content")
+        text = "" if text is None else text
+        usage = reply["usage"]
+        input_tokens, output_tokens = usage["prompt_tokens"], usage["completion_tokens"]
+        cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0) or 0
+        counts = (input_tokens, output_tokens, cached)
+        if not isinstance(text, str) or any(type(value) is not int or value < 0 for value in counts):
+            raise ValueError
+        if cached > input_tokens:
+            raise ValueError
+    except (KeyError, IndexError, TypeError, AttributeError, ValueError):
+        raise MalformedReply from None
+    return choice, text, counts
+
+
 def generate(
     prompts: list[Prompt],
     args: argparse.Namespace,
@@ -208,7 +232,15 @@ def generate(
             try:
                 with request(http, timeout=180) as response:
                     reply = json.load(response)
+                choice, text, (input_tokens, output_tokens, cached) = read_reply(reply)
                 break
+            except MalformedReply:
+                # Some providers answer 200 with an error body under load; the attempt stays reserved in the journal.
+                if attempt + 1 == MAX_ATTEMPTS:
+                    raise RuntimeError(
+                        f"chat completion lacked final text or valid usage at request {index}"
+                    ) from None
+                pause(min(60, 2 ** (attempt + 1)))
             except HTTPError as error:
                 status = error.code
                 retry_after = error.headers.get("Retry-After", "") if error.headers else ""
@@ -225,25 +257,6 @@ def generate(
                 pause(min(60, 2 ** (attempt + 1)))
             except ValueError:
                 raise RuntimeError(f"chat completion could not be decoded at request {index}") from None
-        try:
-            choice = reply["choices"][0]
-            message = choice["message"]
-            if not isinstance(message, dict):
-                raise TypeError
-            text = message.get("content")
-            if text is None:
-                text = ""
-            if not isinstance(text, str):
-                raise TypeError
-            usage = reply["usage"]
-            input_tokens, output_tokens = usage["prompt_tokens"], usage["completion_tokens"]
-            cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0) or 0
-            if any(type(value) is not int or value < 0 for value in (input_tokens, output_tokens, cached)):
-                raise ValueError
-            if cached > input_tokens:
-                raise ValueError
-        except (KeyError, IndexError, TypeError, ValueError):
-            raise RuntimeError(f"chat completion lacked final text or valid usage at request {index}") from None
         row = {**prompt.row, "text": text}
         if row.get("benchmark") == "code_update_arena":
             row["code"] = cua.extract_solution(text)
