@@ -13,7 +13,9 @@ from pathlib import Path
 import pytest
 
 from docs_over_priors.realchange import container_driver
+from docs_over_priors.realchange.assemble import assemble, pick_variants, pick_verified
 from docs_over_priors.realchange.candidates import KINDS, Candidate, extraction_prompt, find_refs, gate_entry
+from docs_over_priors.realchange.drafts import task_number
 from docs_over_priors.realchange.helper import ask_helper
 from docs_over_priors.realchange.items import CHANGE_TYPES, build_row, render_doc
 from docs_over_priors.realchange.pages import (
@@ -39,6 +41,7 @@ from docs_over_priors.realchange.reasons import (
 from docs_over_priors.realchange.recheck import split_by_text
 from docs_over_priors.realchange.search import search_refs
 from docs_over_priors.realchange.spans import CHANGELOG_MODULE, Span
+from docs_over_priors.realchange.variants import variant_drafts
 from docs_over_priors.realchange.verification import (
     PILOT_INTERPRETERS,
     Verdict,
@@ -47,7 +50,7 @@ from docs_over_priors.realchange.verification import (
     interpreters_for,
     judge_all,
 )
-from docs_over_priors.tests.test_realchange_verification import GOOD, MISSING, candidate, draft, matrix
+from docs_over_priors.tests.test_realchange_verification import GOOD, MISSING, candidate, draft, matrix, reply
 
 TODAY = datetime.date(2026, 12, 4)
 
@@ -367,3 +370,37 @@ def test_a_searched_discussion_must_name_the_function_to_count():
     assert gate_reason(quote, cand, replace(base, via="documentation")).via == "documentation"
     found = fetch_all([cand], lambda ref: replace(base, ref=ref), {cand.id: ("gh-1", "gh-2", "gh-3")})
     assert [d.ref for d in found[cand.id]] == ["gh-1", "gh-2"] and found[cand.id][0].via == "search"
+
+
+def test_task_numbers_run_from_the_first_task_to_the_fourth():
+    assert [task_number(attempt) for attempt in (1, 2, 3, 4, 5)] == [1, 1, 2, 3, 4]
+
+
+def test_a_third_task_is_asked_for_with_every_earlier_task_listed_and_gets_its_own_id():
+    cand = candidate(version="3.8", api="math.prod", module="math")
+    first, second = draft(cand=cand), replace(draft(cand=cand, attempt=3), entry_point="other")
+    asked = {}
+
+    def ask(prompts):
+        asked.update({p["id"]: p["prompt"] for p in prompts})
+        return {cand.id: reply()}
+
+    made, outcomes = variant_drafts({cand.id: cand}, {cand.id: first}, ask, "h", 4, {cand.id: (second,)})
+    assert made[0].attempt == 4 and outcomes == {"ok": 1}
+    text = asked[cand.id][-1]["content"]
+    assert "- function pairs(xs)" in text and "- function other(xs)" in text
+    verdict = judge_all([made[0]], {cand.id: cand}, matrix(made[0], {"3.7": MISSING, "3.8": GOOD, "3.12": GOOD}))[0]
+    row = build_row(0, cand, made[0], verdict)
+    assert row["id"].endswith("-v3") and row["meta"]["task_variant"] == 3
+
+
+def test_every_verified_variant_of_a_change_becomes_an_item():
+    cand = candidate(version="3.8", api="math.prod", module="math")
+    drafts = {1: [draft(cand=cand)], 3: [draft(cand=cand, attempt=3)], 4: [draft(cand=cand, attempt=4)]}
+    good = {"3.7": MISSING, "3.8": GOOD, "3.12": GOOD}
+    verdicts = {attempt: judge_all(made, {cand.id: cand}, matrix(made[0], good)) for attempt, made in drafts.items()}
+    chosen, _ = pick_verified(drafts, verdicts)
+    assert [d.attempt for d, _ in pick_variants(drafts, verdicts, chosen)[cand.id]] == [3, 4]
+    result = assemble({cand.id: cand}, drafts, verdicts, {}, {})
+    assert [row["meta"]["task_variant"] for row in result.rows] == [1, 2, 3]
+    assert result.stages["kept_variants"] == 2 and result.stages["verified_variants"] == 2

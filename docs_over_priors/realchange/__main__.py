@@ -29,7 +29,13 @@ from docs_over_priors.natural.changes import CHANGES
 from docs_over_priors.natural.cua_overlap import function_paths as natural_function_paths
 from docs_over_priors.realchange.assemble import assemble, pick_verified, write_outputs
 from docs_over_priors.realchange.candidates import Candidate
-from docs_over_priors.realchange.drafts import REPAIR_ATTEMPT, VARIANT_ATTEMPT, Draft, draft_candidates
+from docs_over_priors.realchange.drafts import (
+    LAST_VARIANT_ATTEMPT,
+    REPAIR_ATTEMPT,
+    VARIANT_ATTEMPT,
+    Draft,
+    draft_candidates,
+)
 from docs_over_priors.realchange.helper import DEFAULT_HELPER, HELPERS, PROVIDER_KEYS, PROVIDERS, WORKERS, ask_helper
 from docs_over_priors.realchange.mine import extract_candidates
 from docs_over_priors.realchange.overlap import arena_updates, load_natural_records, natural_paths
@@ -51,6 +57,7 @@ from docs_over_priors.realchange.variants import variant_drafts
 from docs_over_priors.realchange.verification import Verdict, build_jobs, judge_all, summarize
 
 MAX_TOKENS = 12000
+ATTEMPTS = tuple(range(1, LAST_VARIANT_ATTEMPT + 1))
 DEFAULT_BUDGET = {"extract": 3.0, "draft": 5.0, "repair": 5.0, "variant": 5.0, "reasons": 3.0}
 
 
@@ -189,16 +196,29 @@ def run_variant(args: argparse.Namespace) -> int:
         {attempt: _drafts(args.work, attempt) for attempt in attempts},
         {attempt: _verdicts(args.work, attempt) for attempt in attempts},
     )
+    earlier_attempts = [
+        attempt
+        for attempt in range(VARIANT_ATTEMPT, args.attempt)
+        if (args.work / f"verdicts-{attempt}.jsonl").exists()
+    ]
+    earlier: dict[str, list[Draft]] = {}
+    for attempt in earlier_attempts:
+        kept = {verdict.candidate for verdict in _verdicts(args.work, attempt) if verdict.kept}
+        for draft in _drafts(args.work, attempt):
+            if draft.candidate in kept:
+                earlier.setdefault(draft.candidate, []).append(draft)
     summaries: list[dict] = []
     variants, outcomes = variant_drafts(
         _candidates(args.work),
         {key: draft for key, (draft, _) in chosen.items()},
-        _asker(args, "variant", summaries),
+        _asker(args, f"variant{args.attempt}", summaries),
         args.model,
+        args.attempt,
+        {key: tuple(found) for key, found in earlier.items()},
     )
     report = {"firsts": len(chosen), "outcomes": outcomes, "drafted": len(variants), "helper": summaries[0]}
-    write_jsonl(args.work / f"drafts-{VARIANT_ATTEMPT}.jsonl", (draft.to_json() for draft in variants))
-    _write_json(args.work / "variant_report.json", report)
+    write_jsonl(args.work / f"drafts-{args.attempt}.jsonl", (draft.to_json() for draft in variants))
+    _write_json(args.work / f"variant_report-{args.attempt}.json", report)
     _print(report)
     return 0
 
@@ -254,11 +274,7 @@ def _natural_records() -> list[dict]:
 
 
 def run_assemble(args: argparse.Namespace) -> int:
-    attempts = [
-        attempt
-        for attempt in (1, REPAIR_ATTEMPT, VARIANT_ATTEMPT)
-        if (args.work / f"verdicts-{attempt}.jsonl").exists()
-    ]
+    attempts = [attempt for attempt in ATTEMPTS if (args.work / f"verdicts-{attempt}.jsonl").exists()]
     arena = arena_updates(read_jsonl(args.arena))
     natural = _natural_records() if args.natural is None else natural_paths(load_natural_records(args.natural))
     reasons = (
@@ -306,6 +322,13 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("--provider", choices=sorted(PROVIDERS), default="baseten")
         command.add_argument("--workers", type=int, default=WORKERS, help="concurrent helper requests")
         command.add_argument("--budget", type=float, default=DEFAULT_BUDGET[name], help="USD cap for this stage")
+        if name == "variant":
+            command.add_argument(
+                "--attempt",
+                type=int,
+                choices=range(VARIANT_ATTEMPT, LAST_VARIANT_ATTEMPT + 1),
+                default=VARIANT_ATTEMPT,
+            )
         if name == "reasons":
             command.add_argument(
                 "--search", action="store_true", help="search the web for the issue of a change with no reference"
@@ -333,7 +356,7 @@ def build_parser() -> argparse.ArgumentParser:
             name, help="drafts -> container jobs" if name == "prepare" else "runs -> verdicts"
         )
         command.add_argument("--work", type=Path, required=True)
-        command.add_argument("--attempt", type=int, choices=(1, REPAIR_ATTEMPT, VARIANT_ATTEMPT), required=True)
+        command.add_argument("--attempt", type=int, choices=ATTEMPTS, required=True)
     assemble_command = commands.add_parser("assemble", help="verdicts -> overlap-free items")
     assemble_command.add_argument("--work", type=Path, required=True)
     assemble_command.add_argument("--arena", type=Path, required=True, help="cached CodeUpdateArena JSONL")

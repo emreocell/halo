@@ -397,7 +397,7 @@ def test_a_verified_variant_becomes_a_second_item_and_is_asked_for_from_the_veri
         "h",
     )
     assert drafts_made[0].attempt == 3 and outcomes == {"ok": 1}
-    assert "already exists: function pairs(xs)" in asked[cand.id][-1]["content"]
+    assert "- function pairs(xs)" in asked[cand.id][-1]["content"]
     result = assemble(
         {cand.id: cand},
         {1: [first], 3: [variant]},

@@ -9,7 +9,7 @@ from docs_over_priors.catalog.shim import UNPATCHED_SHIM
 from docs_over_priors.catalog.update_notice import STANDARD_LIBRARY
 from docs_over_priors.harness.expectations import suite_to_data
 from docs_over_priors.realchange.candidates import Candidate
-from docs_over_priors.realchange.drafts import VARIANT_ATTEMPT, Draft
+from docs_over_priors.realchange.drafts import Draft, task_number
 from docs_over_priors.realchange.pages import CHANGELOG, LIBRARY, PREVIOUS, WHATS_NEW
 from docs_over_priors.realchange.reasons import Reason
 from docs_over_priors.realchange.verification import SCORING_RUNTIME, Verdict, suite_of
@@ -66,7 +66,7 @@ def build_row(index: int, candidate: Candidate, draft: Draft, verdict: Verdict, 
     doc = render_doc(candidate, reason)
     old = PREVIOUS[candidate.version]
     return {
-        "id": f"realchange-{candidate.id.removeprefix('rc-')}{'-v2' if draft.attempt == VARIANT_ATTEMPT else ''}",
+        "id": f"realchange-{candidate.id.removeprefix('rc-')}{f'-v{task_number(draft.attempt)}' if task_number(draft.attempt) > 1 else ''}",
         "seed": index,
         "split": SPLIT,
         "family": FAMILY,
@@ -97,7 +97,7 @@ def build_row(index: int, candidate: Candidate, draft: Draft, verdict: Verdict, 
             "naive_habit": draft.naive_habit,
             "helper": draft.helper,
             "draft_attempt": draft.attempt,
-            "task_variant": 2 if draft.attempt == VARIANT_ATTEMPT else 1,
+            "task_variant": task_number(draft.attempt),
             "verified": {
                 "reference": verdict.statuses["reference"],
                 "naive": verdict.statuses["naive"],

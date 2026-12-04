@@ -18,7 +18,8 @@ from docs_over_priors.realchange.pages import PREVIOUS
 
 FIRST_ATTEMPT = 1
 REPAIR_ATTEMPT = 2
-VARIANT_ATTEMPT = 3
+VARIANT_ATTEMPT = 3  # the second task of a change; 4 and 5 are its third and fourth
+LAST_VARIANT_ATTEMPT = 5
 MIN_CASES = 3
 MAX_CASES = 6
 FENCE = re.compile(r"^```[a-z]*\n(.*?)\n?```\s*$", re.DOTALL)
@@ -128,16 +129,24 @@ def repair_prompt(candidate: Candidate, previous: Draft, failure: str) -> list[d
     return messages
 
 
-def variant_prompt(candidate: Candidate, first: Draft) -> list[dict[str, str]]:
-    """The first prompt plus the verified item that exists, with the request for a different task on the same change."""
+def task_number(attempt: int) -> int:
+    """Which task of its change a draft of this attempt is: the first for attempts 1 and 2, then 2, 3 and 4."""
+    return attempt - 1 if attempt >= VARIANT_ATTEMPT else 1
+
+
+def variant_prompt(candidate: Candidate, first: Draft, others: tuple[Draft, ...] = ()) -> list[dict[str, str]]:
+    """The first prompt plus the verified items that exist, with the request for a different task on the same change."""
     messages = draft_prompt(candidate)
+    existing = "\n".join(
+        f"- function {item.entry_point}({', '.join(item.params)}), scenario: {item.scenario} Problem: {item.problem}"
+        for item in (first, *others)
+    )
     messages.append(
         {
             "role": "user",
-            "content": f"A verified item for this change already exists: function {first.entry_point}({', '.join(first.params)}), "
-            f"scenario: {first.scenario} Problem: {first.problem}\n\nWrite a second, different item for the same change: another "
-            "function name, another scenario, another data shape and different cases, still needing the new behaviour. "
-            "Reply with one complete JSON object in the same format.",
+            "content": f"Verified items for this change already exist:\n{existing}\n\nWrite one more, different item for "
+            "the same change: another function name, another scenario, another data shape and different cases, still "
+            "needing the new behaviour. Reply with one complete JSON object in the same format.",
         }
     )
     return messages
