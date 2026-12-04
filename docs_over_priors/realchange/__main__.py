@@ -293,6 +293,11 @@ def run_assemble(args: argparse.Namespace) -> int:
         if (args.work / "reasons.jsonl").exists()
         else {}
     )
+    if args.reason_review is not None:
+        rejected = json.loads(args.reason_review.read_text(encoding="utf-8"))
+        if not isinstance(rejected, dict) or rejected.keys() - reasons.keys():
+            raise ValueError("the reason review must be an object keyed by candidate ids in reasons.jsonl")
+        reasons = {key: reason for key, reason in reasons.items() if key not in rejected}
     result = assemble(
         _candidates(args.work),
         {attempt: _drafts(args.work, attempt) for attempt in attempts},
@@ -378,6 +383,9 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="JSON list of the natural slice's changes (default: the slice on this branch, checked by name and text)",
+    )
+    assemble_command.add_argument(
+        "--reason-review", type=Path, help="JSON object keyed by the ids of rejected CPython discussion quotes"
     )
     assemble_command.add_argument("--out", type=Path, required=True)
     report = commands.add_parser("report", help="artifacts -> report.md")

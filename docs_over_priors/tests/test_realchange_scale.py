@@ -12,7 +12,9 @@ from pathlib import Path
 
 import pytest
 
+from docs_over_priors.data_pipeline.jsonl import read_jsonl, write_jsonl
 from docs_over_priors.realchange import container_driver
+from docs_over_priors.realchange.__main__ import main
 from docs_over_priors.realchange.assemble import assemble, pick_variants, pick_verified
 from docs_over_priors.realchange.candidates import KINDS, Candidate, extraction_prompt, find_refs, gate_entry
 from docs_over_priors.realchange.drafts import task_number
@@ -277,6 +279,43 @@ def test_the_reason_enters_the_notice_and_the_labels_of_the_row():
 
 def test_every_candidate_kind_has_a_change_type_label():
     assert set(CHANGE_TYPES) == set(KINDS)
+
+
+def test_assembly_applies_a_reason_review_without_removing_the_item(tmp_path):
+    cand = candidate(version="3.8", api="math.prod", module="math", refs=("gh-1",))
+    made = draft(cand=cand)
+    verdict = judge_all([made], {cand.id: cand}, matrix(made, {"3.7": MISSING, "3.8": GOOD, "3.12": GOOD}))[0]
+    reason = Reason(
+        cand.id, "gh-1", "https://github.com/python/cpython/issues/1", "Because it is slow.", "d", "0" * 64
+    )
+    write_jsonl(tmp_path / "candidates.jsonl", [cand.to_json()])
+    write_jsonl(tmp_path / "drafts-1.jsonl", [made.to_json()])
+    write_jsonl(tmp_path / "verdicts-1.jsonl", [verdict.to_json()])
+    write_jsonl(tmp_path / "reasons.jsonl", [reason.to_json()])
+    arena = tmp_path / "arena.jsonl"
+    write_jsonl(arena, [])
+    review = tmp_path / "review.json"
+    review.write_text(json.dumps({cand.id: {"decision": "Quote concerns a different change."}}), encoding="utf-8")
+    output = tmp_path / "output"
+    assert (
+        main(
+            [
+                "assemble",
+                "--work",
+                str(tmp_path),
+                "--arena",
+                str(arena),
+                "--reason-review",
+                str(review),
+                "--out",
+                str(output),
+            ]
+        )
+        == 0
+    )
+    [item] = read_jsonl(output / "items.jsonl")
+    assert item == build_row(0, cand, made, verdict)
+    assert read_jsonl(tmp_path / "reasons.jsonl") == [reason.to_json()]
 
 
 def test_the_text_recheck_drops_a_change_that_names_a_natural_function():
