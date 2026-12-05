@@ -17,9 +17,9 @@ CREDENTIAL_WORDS = frozenset(
     {"APIKEY", "CREDENTIAL", "CREDENTIALS", "KEY", "KEYS", "PASSWD", "PASSWORD", "PAT", "SECRET", "SECRETS", "TOKEN"}
 )
 CREDENTIAL_PREFIXES = ("AWS_", "MODAL_")
-# Names that hold a credential word but whose values are public: a flag, and the release-signing key fingerprint the
-# official Python images set.
-PUBLIC_CREDENTIAL_NAMES = frozenset({"GPG_KEY", "HF_HUB_DISABLE_IMPLICIT_TOKEN"})
+# Names that hold a credential word but whose values are public: a flag, the release-signing key fingerprint the
+# official Python images set, and the AWS OFI NCCL plugin version the public Halo image sets.
+PUBLIC_CREDENTIAL_NAMES = frozenset({"AWS_OFI_NCCL_VERSION", "GPG_KEY", "HF_HUB_DISABLE_IMPLICIT_TOKEN"})
 # Prefixes no child of model-written code starts with, credential or not: the services that hand out credentials.
 UNTRUSTED_REFUSED_PREFIXES = ("AWS_", "HF_", "HUGGING_FACE_", "HUGGINGFACE_", "MODAL_")
 PROC_ROOT = Path("/proc")

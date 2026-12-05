@@ -28,7 +28,12 @@ from pathlib import Path
 
 from docs_over_priors.eval.code_update_arena import is_dev
 from docs_over_priors.eval.settings import DEFAULT_BATCH_SIZE, DEFAULT_MAX_NEW_TOKENS, DEFAULT_TEMPERATURE
-from docs_over_priors.harness.environment import drop_credentials, verify_credentials_unreachable
+from docs_over_priors.harness.environment import (
+    credential_files,
+    drop_credentials,
+    find_readable_files,
+    verify_credentials_unreachable,
+)
 from docs_over_priors.harness.numpy_surface import CONTAINER_MARKER
 from docs_over_priors.harness.sandbox_users import DEFAULT_UID_BASE, UID_BASE_ENV
 from docs_over_priors.hf_jobs.local_stages import build_eval_command, stage_environment
@@ -41,6 +46,13 @@ CUA_ITEMS = 670
 DEFAULT_SEEDS = (0, 1, 2)
 HALVES = ("dev", "test", "all")
 METRIC = "CodeUpdateArena documented UPass"
+# Run as the pool user: the credential variables of every process environment that user can read.
+ENVIRON_PROBE = (
+    "import json, sys; sys.path.insert(0, sys.argv[1]); "
+    "from docs_over_priors.harness.environment import find_reachable_credentials; "
+    "print(json.dumps(sorted({f'{n} in /proc/{p}/environ' for p, n in find_reachable_credentials()})))"
+)
+PROBE_SECONDS = 60
 
 
 def protect_process() -> None:
@@ -81,6 +93,30 @@ def resolve_model(model: str, destination: Path, fetch: Callable[[str, Path], Pa
     if adapter is None:
         raise ValueError(f"{model} is neither {BASE_MODEL} nor a public LoRA adapter repository trained on it")
     return adapter
+
+
+def verify_isolation(uid: int | None) -> None:
+    """Raise unless scored children can read no credential. With `uid`, the pool user they run as is asked itself:
+    a root process's environment is closed to it, so the image's own variables in PID 1 do not count; without, the
+    check is `verify_credentials_unreachable` for this process's user."""
+    if uid is None:
+        verify_credentials_unreachable()
+        return
+    probe = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", ENVIRON_PROBE, str(SOURCE_ROOT)],
+        cwd="/",
+        env={},
+        user=uid,
+        group=uid,
+        extra_groups=[],
+        capture_output=True,
+        text=True,
+        timeout=PROBE_SECONDS,
+        check=True,
+    )
+    found = json.loads(probe.stdout) + find_readable_files(credential_files(), uid)
+    if found:
+        raise RuntimeError(f"scored code could read {', '.join(found)}; start the judge with no credential set")
 
 
 def seal_work_folder(root: Path) -> None:
@@ -158,7 +194,7 @@ def main(
     *,
     run: Callable[..., subprocess.CompletedProcess] = subprocess.run,
     fetch: Callable[[str, Path], Path | None] = fetch_adapter,
-    verify: Callable[..., None] = verify_credentials_unreachable,
+    verify: Callable[[int | None], None] = verify_isolation,
     is_root: Callable[[], bool] = lambda: os.geteuid() == 0,
 ) -> int:
     parser = build_parser()
@@ -181,9 +217,9 @@ def main(
     environment = judge_environment(work, as_root=as_root)
     if as_root:
         seal_work_folder(work)
-        verify(uid=DEFAULT_UID_BASE)
+        verify(DEFAULT_UID_BASE)
     else:
-        verify()
+        verify(None)
         sys.stderr.write("not root: scored children run as this user, not as a pool user of their own\n")
     completions = out / "completions.jsonl"
     command = build_eval_command(

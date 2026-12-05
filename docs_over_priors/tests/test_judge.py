@@ -132,9 +132,9 @@ def test_as_root_children_run_as_pool_users_after_the_credential_check(tmp_path,
     local = adapter_dir(tmp_path / "adapter")
     code = judge.main(
         ["--model", str(local), "--seeds", "0", "--work", str(tmp_path / "work")],
-        run=fake_evaluator(calls), fetch=lambda *_: None, verify=lambda **kw: verified.append(kw), is_root=lambda: True,
+        run=fake_evaluator(calls), fetch=lambda *_: None, verify=verified.append, is_root=lambda: True,
     )  # fmt: skip
-    assert code == 0 and verified == [{"uid": DEFAULT_UID_BASE}]
+    assert code == 0 and verified == [DEFAULT_UID_BASE]
     command, kwargs = calls[0]
     assert command[1:5] == ["-m", "docs_over_priors.eval.run_eval", "--model", BASE_MODEL]
     assert command[command.index("--adapter") + 1] == str(local)
@@ -153,10 +153,10 @@ def test_as_another_user_children_share_it_and_the_summary_says_so(tmp_path, mon
     calls, verified = [], []
     code = judge.main(
         ["--work", str(tmp_path / "work"), "--seeds", "1", "2"],
-        run=fake_evaluator(calls), fetch=lambda *_: None, verify=lambda **kw: verified.append(kw), is_root=lambda: False,
+        run=fake_evaluator(calls), fetch=lambda *_: None, verify=verified.append, is_root=lambda: False,
     )  # fmt: skip
     command, kwargs = calls[0]
-    assert code == 0 and verified == [{}] and UID_BASE_ENV not in kwargs["env"]
+    assert code == 0 and verified == [None] and UID_BASE_ENV not in kwargs["env"]
     assert "--adapter" not in command and command[command.index("--cua-first-seed") + 1] == "1"
     assert json.loads((tmp_path / "work" / "out" / "summary.json").read_text())["sandbox_users"] is False
 
@@ -164,7 +164,7 @@ def test_as_another_user_children_share_it_and_the_summary_says_so(tmp_path, mon
 def test_a_failed_evaluation_returns_its_code_and_writes_no_summary(tmp_path, credential_free_environ):
     code = judge.main(
         ["--work", str(tmp_path / "work")],
-        run=lambda *a, **k: SimpleNamespace(returncode=3), fetch=lambda *_: None, verify=lambda **kw: None,
+        run=lambda *a, **k: SimpleNamespace(returncode=3), fetch=lambda *_: None, verify=lambda uid: None,
         is_root=lambda: False,
     )  # fmt: skip
     assert code == 3 and not (tmp_path / "work" / "out" / "summary.json").exists()
@@ -188,3 +188,34 @@ def test_a_first_seed_shifts_every_sample_seed_and_the_default_is_unchanged(tmp_
     assert seeds == [0, 1] and "first_seed" not in default and default["samples"]["seeds"] == [0, 1]
     with pytest.raises(SystemExit):
         run_eval.parse_args(["--model", BASE_MODEL, "--external", "code_update_arena", "--cua-first-seed", "-1"])
+
+
+def test_the_pool_user_itself_is_asked_which_credentials_it_can_read(monkeypatch):
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append((command, kwargs))
+        return SimpleNamespace(stdout=json.dumps(found_environ))
+
+    monkeypatch.setattr(judge.subprocess, "run", run)
+    monkeypatch.setattr(judge, "find_readable_files", lambda paths, uid: list(found_files))
+    found_environ, found_files = [], []
+    judge.verify_isolation(DEFAULT_UID_BASE)
+    command, kwargs = calls[0]
+    assert (
+        kwargs["user"] == kwargs["group"] == DEFAULT_UID_BASE and kwargs["env"] == {} and kwargs["extra_groups"] == []
+    )
+    assert command[-1] == str(judge.SOURCE_ROOT) and "find_reachable_credentials" in command[-2]
+    found_environ = ["HF_TOKEN in /proc/7/environ"]
+    with pytest.raises(RuntimeError, match="HF_TOKEN in /proc/7/environ"):
+        judge.verify_isolation(DEFAULT_UID_BASE)
+    found_environ, found_files = [], ["/root/.cache/huggingface/token"]
+    with pytest.raises(RuntimeError, match="huggingface/token"):
+        judge.verify_isolation(DEFAULT_UID_BASE)
+
+
+def test_as_the_same_user_the_whole_process_tree_is_checked(monkeypatch):
+    checked = []
+    monkeypatch.setattr(judge, "verify_credentials_unreachable", lambda: checked.append(True))
+    judge.verify_isolation(None)
+    assert checked == [True]
