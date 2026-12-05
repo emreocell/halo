@@ -113,7 +113,7 @@ def test_modal_sample_uses_adapter_in_engine_and_each_chat(tmp_path: Path, monke
         request.assert_not_called()
         assert "enable_lora" not in llm.call_args.kwargs
         assert "adapter_checkpoint" not in report
-    assert read_jsonl(tmp_path / "out.jsonl") == [{"id": "one", "completions": ["sample"]}]
+    assert read_jsonl(tmp_path / "out.jsonl") == [{"id": "one", "completions": ["sample"], "finish_reasons": ["stop"]}]
 
 
 def test_modal_sample_refuses_an_adapter_on_another_base_revision(tmp_path: Path, monkeypatch):
