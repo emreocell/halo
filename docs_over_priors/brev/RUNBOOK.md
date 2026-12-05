@@ -161,7 +161,9 @@ uvx -q --python 3.12 --with pyyaml --with numpy==2.5.5 python -m docs_over_prior
 uvx -q --python 3.12 --with pyyaml --with numpy==2.5.5 python -m docs_over_priors.freshitems report --labels base rc-next2 $Run --versus rc-next2 --out $Fresh
 ```
 
-**HumanEval and CUA DEV stop after generation.** Their unchanged scorers call `cua_program.run_program`, which launches a child interpreter. The locked kit exposes `run_one(runtime, ref, tests)` and uses different execution limits. Its available images cover stdlib plus older NumPy/Pandas releases. Historical CUA used NumPy 2.5.5, Pandas 2.3.3, SymPy 1.14.0 and PyTorch 2.11.0. The orchestrator needs to supply an approved, equivalent locked verify-kit runtime and scorer integration before running either execution gate. Preserve the generated JSONL. Run candidate code only inside the approved execution containers.
+### HumanEval and CUA DEV
+
+Preserve the generated JSONL and use the [scorebox](scorebox/README.md) on a Linux Docker host after the three historical parity checks pass. It runs the existing evaluator callbacks on the Modal Halo base image with the configured package pins. Give each arm a private output directory and pass its `<gate>-scores.jsonl` to the paired analysis. Track readiness in the [validation log](scorebox/VALIDATION.md). Apply Amendment A1.3 while parity is unverified.
 
 ### White Circle
 

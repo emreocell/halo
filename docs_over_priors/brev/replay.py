@@ -36,9 +36,19 @@ def _reference_ids(reference: Path, benchmark: str, conditions: tuple[str | None
 def prepare_prompts(gate: str, source: Path, reference: Path) -> list[dict]:
     """Render the pinned source rows in the order and conditions of the existing evaluator."""
     if gate == CUA_DEV:
+        ids = _reference_ids(reference, CUA_BENCHMARK, CUA_CONDITIONS, FINAL_CUA_SAMPLES)
+    elif gate == humaneval.NAME:
+        ids = _reference_ids(reference, humaneval.NAME, (None,), 1)
+    else:
+        raise ValueError(f"Unsupported replay benchmark {gate!r}")
+    return render_prompts(gate, source, ids)
+
+
+def render_prompts(gate: str, source: Path, ids: set[str]) -> list[dict]:
+    """Render the supplied cohort in canonical evaluator order and verify the source hash."""
+    if gate == CUA_DEV:
         options = cua.Options(source, source.parent, FINAL_CUA_ITEMS, cua.DEFAULT_MAX_NEW_TOKENS)
         rows, digest = cua.load_rows(options)
-        ids = _reference_ids(reference, CUA_BENCHMARK, CUA_CONDITIONS, FINAL_CUA_SAMPLES)
         selected = [
             row for row in cua.select_rows(rows, options.count) if row["prog_syn_id"] in ids and cua.is_dev(row["prog_syn_id"])
         ]
@@ -52,7 +62,6 @@ def prepare_prompts(gate: str, source: Path, reference: Path) -> list[dict]:
     elif gate == humaneval.NAME:
         options = humaneval.Options(source, source.parent, humaneval.DEFAULT_MAX_NEW_TOKENS)
         problems, digest = humaneval.load_problems(options)
-        ids = _reference_ids(reference, humaneval.NAME, (None,), options.samples)
         prompts = [
             {"id": problem["task_id"], "prompt": humaneval.build_messages(problem)}
             for problem in problems
