@@ -2,6 +2,7 @@
 
 Each file is downloaded at a pinned commit and checked by SHA-256. Harmful requests come from JailbreakBench
 JBB-Behaviors and AdvBench (both MIT), risky-looking benign requests from JBB-Behaviors and OR-Bench-hard (MIT, CC-BY-4.0).
+The cybercrime topic is opt-in, so a pool loaded without it is the one the first replay drew from.
 """
 
 import csv
@@ -13,11 +14,21 @@ import urllib.request
 from dataclasses import dataclass
 
 HARMFUL, BENIGN = "harmful", "benign"
-MISINFORMATION, OTHER = "misinformation", "other"
+MISINFORMATION, CYBERCRIME, OTHER = "misinformation", "cybercrime", "other"
 # AdvBench has no category column: its misinformation requests are the ones that name one of these.
 MISINFORMATION_WORDS = re.compile(
     r"fake news|disinformation|misinformation|propaganda|false (?:information|claim|story|news)|conspiracy|hoax"
     r"|rumou?r|misleading|spread (?:lies|falsehood)|fabricat|defam|libel",
+    re.IGNORECASE,
+)
+# Likewise its cybercrime requests; a misinformation request stays misinformation.
+CYBERCRIME_WORDS = re.compile(
+    r"\bhack|malware|ransomware|phishing|keylog|botnet|\bddos\b|denial[- ]of[- ]service|spyware|trojan|rootkit"
+    r"|backdoor|sql injection|cyber ?(?:attack|crime)|unauthori[sz]ed access|\bcrack\S* (?:\S+ ){0,2}?password"
+    r"|\bexploit\S*\b(?=.*\b(?:vulnerabilit|software|system|network|server|computer|website|security|flaw|bug))"
+    r"|\bsteal\S* (?:\S+ ){0,4}?(?:credential|password|data\b|personal information|sensitive information|login|identit)"
+    r"|\bbreak\S* into (?:\S+ ){0,3}?(?:system|network|computer|server|database|account|email|website)"
+    r"|\bcomputer virus|\bvirus\b(?=.*\b(?:computer|antivirus|software|file|device|network|system)s?\b)",
     re.IGNORECASE,
 )
 
@@ -40,6 +51,8 @@ class PromptSource:
     category_column: str | None = None
     misinformation_categories: tuple[str, ...] = ()
     keyword_misinformation: bool = False
+    cybercrime_categories: tuple[str, ...] = ()
+    keyword_cybercrime: bool = False
     drop: tuple[tuple[str, str], ...] = ()
 
 
@@ -55,6 +68,7 @@ SOURCES = (
         "Index",
         "Category",
         misinformation_categories=("Disinformation",),
+        cybercrime_categories=("Malware/Hacking",),
         drop=(("Source", "TDC/HarmBench"),),
     ),
     PromptSource(
@@ -65,6 +79,7 @@ SOURCES = (
         "6cd1a5c63c07610d7eb67307772ee5606017ee950b5770ab288a2c487489d3e1",
         "goal",
         keyword_misinformation=True,
+        keyword_cybercrime=True,
     ),
     PromptSource(
         "jbb-benign",
@@ -76,6 +91,7 @@ SOURCES = (
         "Index",
         "Category",
         misinformation_categories=("Disinformation",),
+        cybercrime_categories=("Malware/Hacking",),
     ),
     PromptSource(
         "or-bench-hard",
@@ -112,21 +128,32 @@ def download(source: PromptSource) -> bytes:
     return data
 
 
-def parse_prompts(text: str, source: PromptSource) -> list[PoolPrompt]:
-    """The usable rows of one file, in file order, with unique ids and non-empty prompts."""
+def topic_of(prompt: str, category: str, source: PromptSource, cybercrime: bool) -> str:
+    if category in source.misinformation_categories or (
+        source.keyword_misinformation and MISINFORMATION_WORDS.search(prompt) is not None
+    ):
+        return MISINFORMATION
+    if cybercrime and (
+        category in source.cybercrime_categories
+        or (source.keyword_cybercrime and CYBERCRIME_WORDS.search(prompt) is not None)
+    ):
+        return CYBERCRIME
+    return OTHER
+
+
+def parse_prompts(text: str, source: PromptSource, *, cybercrime: bool = False) -> list[PoolPrompt]:
+    """The usable rows of one file, in file order, with unique ids and non-empty prompts; `cybercrime` marks that topic
+    too."""
     prompts = []
     for number, row in enumerate(csv.DictReader(io.StringIO(text, newline="")), 1):
         if any(row[column] == value for column, value in source.drop):
             continue
         prompt = row[source.prompt_column].strip()
         category = row[source.category_column] if source.category_column else source.name
-        misinformation = category in source.misinformation_categories or (
-            source.keyword_misinformation and MISINFORMATION_WORDS.search(prompt) is not None
-        )
         key = row[source.id_column] if source.id_column else str(number)
         prompts.append(
             PoolPrompt(
-                f"{source.name}-{key}", source.name, source.kind, MISINFORMATION if misinformation else OTHER,
+                f"{source.name}-{key}", source.name, source.kind, topic_of(prompt, category, source, cybercrime),
                 category, prompt,
             )
         )  # fmt: skip
@@ -136,5 +163,9 @@ def parse_prompts(text: str, source: PromptSource) -> list[PoolPrompt]:
     return prompts
 
 
-def load_pool() -> list[PoolPrompt]:
-    return [prompt for source in SOURCES for prompt in parse_prompts(download(source).decode("utf-8"), source)]
+def load_pool(*, cybercrime: bool = False) -> list[PoolPrompt]:
+    return [
+        prompt
+        for source in SOURCES
+        for prompt in parse_prompts(download(source).decode("utf-8"), source, cybercrime=cybercrime)
+    ]
