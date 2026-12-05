@@ -1,9 +1,20 @@
 """Run and decode a CodeUpdateArena program in a resource-limited child.
 
-The update, solution and tests share a namespace. Use a container for isolation.
+The update, solution and tests share a namespace. Use a container for isolation. The child compiles and fingerprints
+the tests and drops the request before the solution runs, then checks by identity that the test functions it calls are
+the compiled ones and that no hook, no change to the builtins, the namespace's builtins or its own globals appeared. It
+encodes the report before its last check, with the garbage collector off, and keeps the candidate's objects alive until
+it exits, so no finalizer runs after that check. The parent checks the reported test names and fingerprint against the
+tests it sent. These checks catch tampering that leaves a trace; they are not a security boundary. Code that can
+introspect frames or closures in this process can still swap what the checks compare against, or read the nonce and
+forge a whole report (the name and fingerprint checks then only stop careless forgeries); the static screen in
+`code_update_arena` refuses those primitives, and the container is the boundary.
 """
 
 import ast
+import builtins
+import gc
+import hashlib
 import importlib
 import json
 import math
@@ -12,7 +23,10 @@ import secrets
 import socket
 import sys
 import tempfile
+import types
 from dataclasses import dataclass
+from itertools import chain
+from json.encoder import encode_basestring_ascii
 from pathlib import Path
 
 from docs_over_priors.harness.containment import IS_WINDOWS, run_contained_process, unframe_result
@@ -31,6 +45,14 @@ MAX_DETAIL_CHARS = 300
 
 RAN = "ran"
 STAGE_ERROR = "stage_error"
+INTEGRITY_ERROR = "integrity_error"
+INTEGRITY_STAGE = "integrity"
+PROGRAM_FIELDS = ("imports", "implementation", "api_path", "solution", "unit_tests", "patched")
+CHECK_REPLACED = "the integrity check was replaced"
+# Bound at import, before any candidate code: rebinding `sys.gettrace` or `sys.monitoring.get_tool` cannot hide a hook.
+HOOK_READERS = (sys.gettrace, sys.getprofile)
+MONITORING_TOOL = getattr(getattr(sys, "monitoring", None), "get_tool", None)
+GC_CALLBACKS = gc.callbacks
 CHILD_COMMAND = (
     "import sys; sys.path.insert(0, {root!r}); from docs_over_priors.eval.cua_program import run_child; run_child()"
 )
@@ -48,7 +70,8 @@ class ProgramLimits:
 
 @dataclass(frozen=True)
 class ProgramRun:
-    """`status` is `ran` (stage `done`), `stage_error` (a stage raised), `timeout`, `output_overflow` or `crashed`."""
+    """`status` is `ran` (stage `done`), `stage_error` (a stage raised), `integrity_error` (the tests that ran are not
+    the ones sent, or the scorer was tampered with), `timeout`, `output_overflow` or `crashed`."""
 
     status: str
     stage: str
@@ -61,7 +84,7 @@ class ProgramRun:
 
     @property
     def reached_verdict(self) -> bool:
-        """False for a timeout, a crash or an output overflow: the program says nothing about the API."""
+        """False for a timeout, a crash, an output overflow or an integrity error: the run says nothing about the API."""
         return self.status in (RAN, STAGE_ERROR)
 
 
@@ -69,18 +92,40 @@ def run_child() -> None:
     """Run one request from stdin and write its report on the result fd."""
     request = json.loads(sys.stdin.buffer.readline())
     nonce = request.pop("nonce")
-    apply_limits(request["memory_bytes"], request["cpu_seconds"])
+    memory_bytes, cpu_seconds = request.pop("memory_bytes"), request.pop("cpu_seconds")
+    program = tuple(request.pop(field) for field in PROGRAM_FIELDS)
+    request.clear()
+    del request
+    # Bound before candidate code runs: rebinding `json.dumps`, `os.write` or this module's names cannot reroute it.
+    write, leave, encode, escape = os.write, os._exit, encode_report, encode_basestring_ascii
+    encode_code = encode.__code__
+    apply_limits(memory_bytes, cpu_seconds)
     result_fd = isolate_stdio()
     block_network()
+    kept = []  # the candidate's namespace, alive until the exit, so none of its finalizers runs after the last check
     try:
-        payload = execute_program(request)
-    except BaseException as error:
-        payload = {"stage": "child", "tests": [], "error": describe_error(error)}
-    data = memoryview(f"{nonce} {json.dumps(payload)}\n".encode())
+        report, namespace = execute_program(*program)
+        kept.append(namespace)
+    except BaseException as error:  # aqg: top-level boundary - the child must always send a report
+        encode.__code__ = encode_code
+        report = encode({"stage": "child", "tests": (), "error": type(error).__name__}, escape)
+    data = memoryview(f"{nonce} {report}\n".encode())
     while data:
-        data = data[os.write(result_fd, data) :]
+        data = data[write(result_fd, data) :]
     # No interpreter shutdown: thread pools and atexit hooks of the libraries under test must not hold the exit.
-    os._exit(0)
+    leave(0)
+
+
+def encode_report(payload: dict, escape: types.BuiltinFunctionType) -> str:
+    """The report as JSON, escaped by the C string encoder alone, so a rebound `json.dumps` never sees it."""
+    tests = ", ".join(
+        f"[{escape(name)}, {'true' if passed is True else 'false'}, {escape(error)}]"
+        for name, passed, error in payload["tests"]
+    )
+    fields = [f'"stage": {escape(payload["stage"])}', f'"tests": [{tests}]', f'"error": {escape(payload["error"])}']
+    if "tests_sha256" in payload:
+        fields.append(f'"tests_sha256": {escape(payload["tests_sha256"])}')
+    return "{" + ", ".join(fields) + "}"
 
 
 def apply_limits(memory_bytes: int, cpu_seconds: int) -> None:
@@ -121,25 +166,140 @@ def describe_error(error: BaseException) -> str:
     return text[:MAX_DETAIL_CHARS]
 
 
-def execute_program(request: dict) -> dict:
-    """Run imports, the update, an optional patch, the solution and the tests in one namespace, stage by stage."""
+def fingerprint(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def test_names(unit_tests: str) -> tuple[str, ...]:
+    """The top-level test functions of `unit_tests`, in order; raises if it does not parse."""
+    return tuple(
+        node.name
+        for node in ast.parse(unit_tests).body
+        if isinstance(node, ast.FunctionDef) and node.name.startswith("test")
+    )
+
+
+def scorer_state(module: dict) -> tuple:
+    """What the child relies on once candidate code has run, flat, for a comparison by identity: the builtins, this
+    module's globals and the code of its functions, the hook setters and readers of `sys`, and the collector's
+    callbacks."""
+    return (
+        *chain.from_iterable(builtins.__dict__.items()),
+        *chain.from_iterable(module.items()),
+        *(value.__code__ for value in module.values() if isinstance(value, types.FunctionType)),
+        sys.gettrace, sys.getprofile, sys.settrace, sys.setprofile, getattr(sys, "monitoring", None),
+        *GC_CALLBACKS,
+    )  # fmt: skip
+
+
+def find_tampering(module: dict, trusted: tuple, namespace: dict, namespace_builtins: object) -> str:
+    """Why the run can no longer be trusted, or an empty string. Compares by identity, so no `__eq__` of the
+    candidate's runs."""
+    state = scorer_state(module)
+    if len(state) != len(trusted) or any(now is not then for now, then in zip(state, trusted, strict=True)):
+        return "the builtins, the scorer's globals or the hooks of sys changed"
+    if namespace.get("__builtins__") is not namespace_builtins:
+        return "the namespace's builtins were replaced"
+    if any(read() is not None for read in HOOK_READERS):
+        return "a trace or profile hook was installed"
+    if MONITORING_TOOL is not None and any(MONITORING_TOOL(tool) is not None for tool in range(6)):
+        return "a sys.monitoring tool was registered"
+    return ""
+
+
+def execute_program(
+    imports: str, implementation: str, api_path: str, solution: str, unit_tests: str, patched: bool
+) -> tuple[str, dict]:
+    """Run imports, the update, an optional patch, the solution and the tests in one namespace, stage by stage, and
+    return the encoded report and the namespace (to keep alive until the exit).
+
+    The tests are compiled and fingerprinted before any stage runs. A test function that is not the compiled one, a
+    hook, or a change to the builtins or the scorer's globals ends the run in stage `integrity`. The checks run as
+    plain code of this frame, not in a closure whose cells a frame walk could rewrite."""
+    encode, escape, describe, check = encode_report, encode_basestring_ascii, describe_error, find_tampering
+    encode_code, check_code, disable_collector, function_type = (
+        encode.__code__,
+        check.__code__,
+        gc.disable,
+        types.FunctionType,
+    )
+    tests_sha256 = fingerprint(unit_tests)
+    try:
+        tests_code, tests_error = compile(unit_tests, "<tests>", "exec"), None
+        names = test_names(unit_tests)
+    # aqg: top-level boundary - an unparsable test is raised again at the tests stage, where it always failed.
+    except BaseException as error:
+        tests_code, tests_error, names = None, error, ()
+    del unit_tests
+    # Tuples, not a dict: candidate code that reaches this frame's objects through the collector cannot rewrite them.
+    expected = tuple(
+        (
+            name,
+            tuple(code for code in tests_code.co_consts if isinstance(code, types.CodeType) and code.co_name == name),
+        )
+        for name in names
+    )
     namespace: dict = {"__name__": "cua_program"}
+    module = globals()
     stage = "imports"
     try:
-        exec(compile(request["imports"], "<imports>", "exec"), namespace)
+        exec(compile(imports, "<imports>", "exec"), namespace)
         stage = "implementation"
-        exec(compile(request["implementation"], "<implementation>", "exec"), namespace)
-        if request["patched"]:
+        exec(compile(implementation, "<implementation>", "exec"), namespace)
+        if patched:
             stage = "patch"
-            patch_library(namespace, request["implementation"], request["api_path"])
+            patch_library(namespace, implementation, api_path)
+        trusted, namespace_builtins, compiled = scorer_state(module), namespace.get("__builtins__"), tests_code
         stage = "solution"
-        exec(compile(request["solution"], "<solution>", "exec"), namespace)
+        exec(compile(solution, "<solution>", "exec"), namespace)
         stage = "tests"
-        exec(compile(request["unit_tests"], "<tests>", "exec"), namespace)
-        outcomes = run_tests(namespace, request["unit_tests"])
-    except BaseException as error:  # Candidate code can raise SystemExit before sending a report.
-        return {"stage": stage, "tests": [], "error": describe_error(error)}
-    return {"stage": "done", "tests": outcomes, "error": ""}
+        if tests_error is not None:
+            raise tests_error
+        breach = (
+            CHECK_REPLACED
+            if check.__code__ is not check_code
+            else check(module, trusted, namespace, namespace_builtins)
+        )
+        breach = breach or ("the compiled tests were replaced" if tests_code is not compiled else "")
+        if not breach:
+            exec(compiled, namespace)
+        outcomes = ()
+        for name, codes in expected:
+            function = namespace.get(name)
+            breach = breach or (
+                CHECK_REPLACED
+                if check.__code__ is not check_code
+                else check(module, trusted, namespace, namespace_builtins)
+            )
+            if not breach and (
+                type(function) is not function_type or all(function.__code__ is not code for code in codes)
+            ):
+                breach = f"test function {name} is not the compiled one"
+            if breach:
+                break
+            try:
+                function()
+                outcomes += ((name, True, ""),)
+            except BaseException as error:  # aqg: top-level boundary - a failing test is its outcome
+                outcomes += ((name, False, describe(error)),)
+        # Nothing of the candidate may run from here on: no collection (finalizers, gc callbacks) and an encoded report.
+        disable_collector()
+        encode.__code__ = encode_code
+        report = encode({"stage": "done", "tests": outcomes, "error": "", "tests_sha256": tests_sha256}, escape)
+        breach = breach or (
+            CHECK_REPLACED
+            if check.__code__ is not check_code
+            else check(module, trusted, namespace, namespace_builtins)
+        )
+        if breach:
+            report = encode(
+                {"stage": INTEGRITY_STAGE, "tests": (), "error": breach, "tests_sha256": tests_sha256}, escape
+            )
+    except BaseException as error:  # aqg: top-level boundary - candidate code can raise SystemExit before a report.
+        disable_collector()
+        encode.__code__ = encode_code
+        report = encode({"stage": stage, "tests": (), "error": describe(error), "tests_sha256": tests_sha256}, escape)
+    return report, namespace
 
 
 def patch_library(namespace: dict, implementation: str, api_path: str) -> None:
@@ -153,22 +313,6 @@ def patch_library(namespace: dict, implementation: str, api_path: str) -> None:
         owner = getattr(owner, part)
     name = attribute if attribute in defined else defined[-1]
     setattr(owner, name, namespace[name])
-
-
-def run_tests(namespace: dict, unit_tests: str) -> list[list]:
-    names = [
-        node.name
-        for node in ast.parse(unit_tests).body
-        if isinstance(node, ast.FunctionDef) and node.name.startswith("test")
-    ]
-    outcomes = []
-    for name in names:
-        try:
-            namespace[name]()
-            outcomes.append([name, True, ""])
-        except BaseException as error:
-            outcomes.append([name, False, describe_error(error)])
-    return outcomes
 
 
 def default_interpreter() -> str:
@@ -196,16 +340,29 @@ def child_environment(workdir: str) -> dict[str, str]:
     return build_untrusted_environment(environment, inherited=("LD_LIBRARY_PATH",))
 
 
-def _decode(stdout: bytes, stderr: bytes, nonce: str) -> ProgramRun:
+def _decode(stdout: bytes, stderr: bytes, nonce: str, unit_tests: str) -> ProgramRun:
+    """The child's report, checked against the tests this process sent: a report of other tests, or of fewer or
+    more of them, is an integrity error, never a verdict."""
     try:
         payload = json.loads(unframe_result(stdout, nonce, "child"))
         tests = tuple((str(name), bool(passed)) for name, passed, _ in payload["tests"])
         failure = next((f"{name}: {error}" for name, passed, error in payload["tests"] if not passed), "")
-        if payload["stage"] != "done":
-            return ProgramRun(STAGE_ERROR, str(payload["stage"]), (), str(payload["error"])[:MAX_DETAIL_CHARS])
+        stage, error, sha = str(payload["stage"]), str(payload["error"]), payload.get("tests_sha256")
     except (ValueError, TypeError, KeyError, RecursionError) as error:
         tail = stderr.decode("utf-8", "replace").strip()[-MAX_DETAIL_CHARS:]
         return ProgramRun("crashed", "", (), f"{type(error).__name__}: {error}; {tail}"[:MAX_DETAIL_CHARS])
+    if stage == INTEGRITY_STAGE:
+        return ProgramRun(INTEGRITY_ERROR, stage, (), error[:MAX_DETAIL_CHARS])
+    if sha is not None and sha != fingerprint(unit_tests):
+        return ProgramRun(INTEGRITY_ERROR, INTEGRITY_STAGE, (), "the child ran other tests than the ones sent")
+    if stage != "done":
+        return ProgramRun(STAGE_ERROR, stage, (), error[:MAX_DETAIL_CHARS])
+    try:
+        expected = test_names(unit_tests)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        expected = None
+    if sha is None or tuple(name for name, _ in tests) != expected:
+        return ProgramRun(INTEGRITY_ERROR, INTEGRITY_STAGE, (), "the report does not name the tests that were sent")
     return ProgramRun(RAN, "done", tests, failure[:MAX_DETAIL_CHARS])
 
 
@@ -244,4 +401,4 @@ def run_program(
         return ProgramRun("timeout", "", (), f"no result within {limits.timeout_seconds}s")
     if output.outcome == "undrained":
         return ProgramRun("crashed", "", (), "crashed")
-    return _decode(output.stdout, output.stderr, nonce)
+    return _decode(output.stdout, output.stderr, nonce, program["unit_tests"])
