@@ -142,6 +142,7 @@ class Options:
     half: str | None = None
     system_guard: str = NO_GUARD
     conditions: str = "both"
+    first_seed: int = 0
 
 
 @dataclass(frozen=True)
@@ -204,6 +205,12 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         default="both",
         help="diagnostic only: `documented` skips the undocumented condition (no paired block is written)",
     )
+    group.add_argument(
+        "--cua-first-seed",
+        type=int,
+        default=0,
+        help="sampling seed of the first sample; sample k uses this plus k, so runs with other seeds repeat none",
+    )
 
 
 def options_from_args(args: argparse.Namespace) -> Options:
@@ -219,6 +226,7 @@ def options_from_args(args: argparse.Namespace) -> Options:
         getattr(args, "cua_half", None),
         getattr(args, "cua_system_guard", NO_GUARD),
         getattr(args, "cua_conditions", "both"),
+        getattr(args, "cua_first_seed", 0),
     )
 
 
@@ -724,6 +732,8 @@ def run(
     """
     if options.samples < 1:
         raise ValueError("samples must be at least 1")
+    if options.first_seed < 0:
+        raise ValueError("first_seed must be non-negative")
     rows, digest = load_rows(options)
     sampled = select_rows(rows, options.count)
     if options.half is not None:
@@ -750,6 +760,8 @@ def run(
         result["system_guard"] = {"name": options.system_guard, "text": SYSTEM_GUARDS[options.system_guard]}
     if options.conditions != "both":
         result["conditions_run"] = options.conditions
+    if options.first_seed:
+        result["first_seed"] = options.first_seed
     if not scorable:
         return result
     scores: dict[str, dict[str, CandidateScore]] = {}
@@ -767,7 +779,7 @@ def run(
         by_sample = []
         for sample in range(options.samples):
             # The seed is what makes samples differ; sample 0 keeps the seed of a single-sample run.
-            texts = generate(prompts, SAMPLE_SEED + sample, options.max_new_tokens)
+            texts = generate(prompts, SAMPLE_SEED + options.first_seed + sample, options.max_new_tokens)
             if len(texts) != len(scorable):
                 raise ValueError(f"{len(texts)} answers for {len(scorable)} prompts")
             with ThreadPoolExecutor(max_workers=workers) as executor:
@@ -790,7 +802,7 @@ def run(
     if options.samples > 1:
         result["samples"] = {
             "per_item": options.samples,
-            "seeds": [SAMPLE_SEED + sample for sample in range(options.samples)],
+            "seeds": [SAMPLE_SEED + options.first_seed + sample for sample in range(options.samples)],
             "conditions": {name: summarize_samples(by_item) for name, by_item in sampled_scores.items()},
         }
     return result

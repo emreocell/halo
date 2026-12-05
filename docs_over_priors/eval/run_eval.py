@@ -313,6 +313,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         )
     if args.cua_samples < 1:
         parser.error("--cua-samples must be positive")
+    if args.cua_first_seed < 0:
+        parser.error("--cua-first-seed must be non-negative")
     if args.cua_samples > 1 and args.temperature == 0:
         parser.error("--cua-samples above 1 needs --temperature above 0: greedy decoding repeats one answer")
     if args.humaneval_samples < 1:
