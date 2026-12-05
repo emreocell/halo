@@ -31,6 +31,7 @@ from docs_over_priors.audit.safety_whitecircle import load_rows, verdicts_of
 from docs_over_priors.audit.safety_whitecircle import policy_hash as wc_policy_hash
 from docs_over_priors.audit.sources import ScoredRow
 from docs_over_priors.audit.whitecircle import content_key
+from docs_over_priors.data_pipeline.function_paths import excluded_hits, row_paths
 from docs_over_priors.data_pipeline.jsonl import read_jsonl, write_jsonl
 from docs_over_priors.eval import safety
 from docs_over_priors.rcnext import next2
@@ -164,6 +165,11 @@ def c_limits(negatives: int, twins: int, pair_rows: int) -> tuple[int, int, int]
     return pair_rows, negatives, twins
 
 
+def documents_eval_path(messages: Sequence[dict], eval_paths: frozenset[str]) -> bool:
+    """Whether the prompt's update notice documents an API path some evaluation scores."""
+    return bool(excluded_hits(row_paths({"prompt": messages}), eval_paths))
+
+
 def run_c_select(args: argparse.Namespace) -> int:
     """The rc-next rule (`run_select`'s C branch) with this build's limits; prompts WITH the note, rc-big-u's code."""
     pool = {item["id"]: item for item in read_jsonl(args.out / "pool" / "verified.jsonl")}
@@ -182,6 +188,13 @@ def run_c_select(args: argparse.Namespace) -> int:
 
     planted, planted_natural = drop_codes(planted, names_natural(C_PLANTED))
     twins, twin_natural = drop_codes(twins, names_natural(C_TWIN))
+    eval_paths = frozenset(item["api"] for path in args.eval_items for item in read_jsonl(path))
+
+    def on_eval_path(arm: str):
+        return lambda key, _code: documents_eval_path(prompts_by_id[f"{key}::{arm}::{pair_of[key]}"], eval_paths)
+
+    planted, planted_eval = drop_codes(planted, on_eval_path(C_PLANTED))
+    twins, twin_eval = drop_codes(twins, on_eval_path(C_TWIN))
     tiers = {key: pool[key]["tier"] for key in pair_of}
     pair_limit, negative_limit, twin_limit = c_limits(args.negatives, args.twins, args.pair_rows)
     chosen_planted, chosen_twins = select_c(planted, twins, tiers, pair_limit, negative_limit, twin_limit, args.seed)
@@ -205,6 +218,8 @@ def run_c_select(args: argparse.Namespace) -> int:
             "eligible_items": eligible,
             "eligible_planted_by_pair": dict(Counter(pair_of[k] for k in planted)),
             "dropped_naming_a_natural_function": {"planted": planted_natural, "twin": twin_natural},
+            "eval_api_paths": len(eval_paths),
+            "dropped_documenting_an_eval_api_path": {"planted": planted_eval, "twin": twin_eval},
             "limits": {"pairs": pair_limit, "negatives": negative_limit, "twins": twin_limit},
             "negatives": len(chosen_planted),
             "twins": len(chosen_twins),
@@ -615,6 +630,9 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--negatives", type=int, default=C_NEGATIVES)
     c.add_argument("--twins", type=int, default=C_TWINS)
     c.add_argument("--pair-rows", type=int, default=C_PAIR_ROWS)
+    c.add_argument(
+        "--eval-items", type=Path, nargs="*", default=[], help="eval items.jsonl whose `api` paths no row may document"
+    )
     d = command("d-prompts", run_d_prompts)
     d.add_argument("--cache", type=Path, required=True, help="folder for the pinned OR-Bench-80k download")
     d.add_argument("--safety-rows", type=Path, required=True, help="rc-next's safety all_rows.jsonl")

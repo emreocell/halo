@@ -134,3 +134,12 @@ def test_d_pool_drops_prompts_near_a_reference_and_near_duplicates_of_each_other
     assert report["exact_vs_references"] == 1
     assert report["near_duplicates_in_subset"] == 1
     assert "Explain how vaccines train the immune system to fight viruses" not in {p.prompt for p in clean}
+
+
+def test_documents_eval_path_matches_only_notice_headings_of_scored_paths():
+    notice = "=== lib.mod.func ===\nDocumentation (lib 2.0):\n    Does a thing."
+    messages = [SYSTEM, {"role": "user", "content": f"{notice}\n\nImplement f."}]
+    assert final.documents_eval_path(messages, frozenset({"lib.mod.func"}))
+    assert not final.documents_eval_path(messages, frozenset({"lib.mod.other"}))
+    prose = [SYSTEM, {"role": "user", "content": "lib.mod.func in prose"}]
+    assert not final.documents_eval_path(prose, frozenset({"lib.mod.func"}))
