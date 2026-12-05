@@ -70,8 +70,11 @@ SLICE_MODULUS = 5
 # frozen in the pre-registration) reads a bare, unterminated or same-line fence, drops leading comment lines and a
 # restated last line of the prefix, and cuts at the first newline where the completion's brackets balance: most prefixes
 # are file fragments that never parse, so the upstream parse cut keeps the whole answer. The metrics are the same.
-EXTRACTIONS = ("upstream", "answer-v1")
-UPSTREAM, ANSWER_V1 = EXTRACTIONS
+# Two more options exist for sensitivity analyses only. `upstream-literal` is the released scoring pipeline as released
+# (evaluate.py `has_new_api_call`, then eval_metric_utils.py `extract_first_valid_python_statement`): it reads no fence,
+# which the released code, written for base completion models, never needed. `raw` scores the whole answer uncut.
+EXTRACTIONS = ("upstream", "answer-v1", "upstream-literal", "raw")
+UPSTREAM, ANSWER_V1, UPSTREAM_LITERAL, RAW = EXTRACTIONS
 FENCE_TAG = re.compile(r"[A-Za-z0-9_+-]*[ \t]*")
 COMMENT = re.compile(r"#.*|//.*")
 API_CALL = re.compile(r"\b(\w+)\(")
@@ -96,6 +99,7 @@ class Item:
     prefix: str
     target: str
     documentation: str
+    imports: tuple[str, ...] = ()  # the released row's `imports` (torch rows only); read by `upstream-literal`
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -204,7 +208,16 @@ def select_items(options: Options) -> tuple[list[Item], dict]:
                     continue
                 item_id = f"{NAME}-{category}-{version}-{index}"
                 pools[category].append(
-                    Item(item_id, library, category, version, row["prompt"], row["target"], render_documentation(doc))
+                    Item(
+                        item_id,
+                        library,
+                        category,
+                        version,
+                        row["prompt"],
+                        row["target"],
+                        render_documentation(doc),
+                        tuple(map(str, row.get("imports") or ())),
+                    )
                 )
 
     selected = []
@@ -324,24 +337,56 @@ def balanced_cut(text: str) -> str:
     return text.rstrip()
 
 
-def score_completion(parser, prefix: str, hypothesis: str, target: str, extraction: str = UPSTREAM) -> dict:
-    """Return upstream completion EM, FuzzyWuzzy's pure-Python ES, and the first-call label."""
+def parse_cut(parser, prefix: str, hypothesis: str) -> str:
+    """The released cut: `hypothesis` up to its first newline where `prefix` plus the text parses without an ERROR node."""
+    # The upstream loop can only cut immediately before a newline.
+    for match in re.finditer("\n", hypothesis):
+        end = match.start()
+        if end and not has_parse_error(parser.parse((prefix + hypothesis[:end]).encode()).root_node):
+            return hypothesis[:end].rstrip()
+    return hypothesis
+
+
+def first_import_statement(parser, text: str, imports) -> str:
+    """The released `has_new_api_call`: the first expression statement, depth first, that starts with one of `imports`.
+
+    Without a match, or without `imports`, the text is returned whole. The released code slices the str `text` with the
+    parser's byte offsets; that is kept, so non-ASCII text shifts the slice exactly as it does there.
+    """
+    if not imports:
+        return text
+    pending = list(reversed(parser.parse(text.encode("utf-8")).root_node.children))
+    while pending:
+        node = pending.pop()
+        if node.type == "expression_statement":
+            statement = text[node.start_byte : node.end_byte]
+            if statement.startswith(tuple(imports)):
+                return statement
+        pending.extend(reversed(node.children))
+    return text
+
+
+def completion_texts(parser, prefix: str, hypothesis: str, extraction: str = UPSTREAM, imports=()) -> tuple[str, str]:
+    """The text whose first call is matched and the completion that is scored, for one answer under `extraction`."""
     if extraction == ANSWER_V1:
         hypothesis = extract_answer(prefix, hypothesis)
+        return hypothesis, balanced_cut(hypothesis)
+    if extraction == RAW:
+        return hypothesis, hypothesis
+    if extraction == UPSTREAM_LITERAL:
+        hypothesis = first_import_statement(parser, hypothesis, imports)
     elif extraction != UPSTREAM:
         raise ValueError(f"unknown LibEvolutionEval extraction {extraction!r}")
     elif (block := extract_code_block(hypothesis)) is not None:
         hypothesis = block
-    prediction = hypothesis
-    if extraction == ANSWER_V1:
-        prediction = balanced_cut(hypothesis)
-    else:
-        # The upstream loop can only cut immediately before a newline.
-        for match in re.finditer("\n", hypothesis):
-            end = match.start()
-            if end and not has_parse_error(parser.parse((prefix + hypothesis[:end]).encode()).root_node):
-                prediction = hypothesis[:end].rstrip()
-                break
+    return hypothesis, parse_cut(parser, prefix, hypothesis)
+
+
+def score_completion(
+    parser, prefix: str, hypothesis: str, target: str, extraction: str = UPSTREAM, imports=()
+) -> dict:
+    """Return upstream completion EM, FuzzyWuzzy's pure-Python ES, and the first-call label."""
+    hypothesis, prediction = completion_texts(parser, prefix, hypothesis, extraction, imports)
     prediction = COMMENT.sub("", prediction)
     target = COMMENT.sub("", target)
     prediction_lines = [line.strip() for line in prediction.split("\n") if line.strip()]
@@ -392,7 +437,9 @@ def run(
     for item in items:
         texts = {condition: next(answer_iter) for condition in CONDITIONS}
         pair = {
-            condition: score_completion(parser, item.prefix, texts[condition], item.target, options.extraction)
+            condition: score_completion(
+                parser, item.prefix, texts[condition], item.target, options.extraction, item.imports
+            )
             for condition in CONDITIONS
         }
         pairs.append(pair)
