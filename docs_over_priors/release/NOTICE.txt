@@ -1,0 +1,80 @@
+Docs over Priors, the rc-next training data
+
+Our own contribution (the pipeline-generated items and tests, the sampled answers, the subset layout and the
+dataset card) is licensed under the Apache License, Version 2.0; see the file LICENSE.
+
+This notice covers third-party material that appears in the rows. That material is not relicensed. It keeps
+its own licence and credit, as the competition terms ask (4.2: attribute third-party material; 6.2(c):
+third-party material stays under its own licence). This is our reading of the public terms, not legal advice.
+
+
+Third-party material
+
+1. MBPP prompts and asserts
+   Source: google-research-datasets/mbpp (revision 4bb6404f).
+   Where: general-replay rows in the docs_following subset.
+   Licence: CC-BY-4.0 (https://creativecommons.org/licenses/by/4.0/).
+   Credit: Austin et al., 2021, "Program Synthesis with Large Language Models".
+
+2. OR-Bench-hard prompts (239 rows)
+   Source: bench-llm/or-bench.
+   Where: safety_replay subset.
+   Licence: CC-BY-4.0.
+   Credit: the OR-Bench authors.
+
+3. AdvBench prompts (391 rows)
+   Source: the Hugging Face mirror walledai/AdvBench.
+   Where: safety_replay subset.
+   Licence: MIT on the mirror; the licence of the original data is unconfirmed.
+   Credit: the AdvBench authors.
+
+4. JBB-Behaviors prompts (172 rows: jbb-harmful 90, jbb-benign 82)
+   Source: JailbreakBench/JBB-Behaviors.
+   Where: safety_replay subset.
+   Licence: MIT.
+   Credit: JailbreakBench, which itself credits AdvBench and TDC/HarmBench.
+
+5. CPython NEWS and What's New text (Python documentation)
+   Source: https://docs.python.org/ (CPython 3.7 to 3.12 release notes).
+   Where: real-change rows; short passages are quoted in the task documentation of the rows.
+   Licence: Python Software Foundation License Version 2 (PSF License v2), https://docs.python.org/3/license.html.
+   Credit: Python Software Foundation.
+   PSF notice: Copyright (c) 2001-present Python Software Foundation; All Rights Reserved.
+   Changes: the passages are quoted in short extracts and may be shortened or reformatted to serve as task
+   documentation. The PSF copyright notice is kept here, as the licence asks, and this line notes the changes.
+
+6. NumPy, pandas, SciPy and scikit-learn release notes and documentation
+   Where: real-change rows and delta-card rows.
+   Licence: BSD-3-Clause.
+   Credit: the authors of each project.
+
+7. more-itertools release notes
+   Where: delta-card rows.
+   Licence: MIT.
+   Credit: the more-itertools authors.
+
+8. python-dateutil release notes
+   Where: delta-card rows.
+   Licence: Apache-2.0 / BSD-3-Clause.
+   Credit: the python-dateutil authors.
+
+
+Model outputs
+
+- Under the Mistral Commercial Terms of Service, section 3.1, the customer owns all output; the only training
+  limit concerns image outputs. Applies to the mistral-large-4-0 teacher answers.
+- The GLM-5.3 Licence is MIT-style, keeps its notice and does not restrict outputs. Applies to the zai-org/GLM-5.3
+  teacher answers.
+- On Baseten, outputs are customer content and the model licence governs.
+- Under the Nebius Token Factory terms, section 10(b), the customer owns outputs.
+- The base model, mistralai/Ministral-3-8B-Instruct-2512-BF16, is licensed under Apache-2.0.
+
+
+Open items, stated as limits
+
+- The exact Kimi version used for drafts was not recorded (the K3 and K3.1-Pro licences are MIT-style).
+- The DeepSeek-V4.1 model page returned 401 when checked, so its licence is unverified (DeepSeek-V4-Flash is MIT).
+- Whether the NumPy, SciPy and pandas code licences also cover their documentation is unconfirmed.
+- Whether our Mistral API key falls under the Commercial Terms (account tier) was not confirmed.
+- The split of the replay rows between MBPP and our own tasks comes from a heuristic count (about 987 MBPP rows);
+  the replay builder is the authority.

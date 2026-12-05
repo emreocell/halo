@@ -5,7 +5,6 @@ Rows are copied, split and labelled, never written or filtered. `python -m docs_
 
 import argparse
 import json
-import shutil
 import sys
 from collections import Counter
 from pathlib import Path
@@ -26,7 +25,11 @@ MANIFEST = "manifest.json"
 CHECKS = "checks.json"
 JOURNAL = "JOURNAL.md"
 CARD = "README.md"
+LICENSE = "LICENSE"
+NOTICE = "NOTICE"
 SHIPPED_SCRIPT = "rebuild_rft_sft.py"
+APACHE_TEXT = Path(__file__).resolve().parents[2] / "APACHE-2.0.txt"
+NOTICE_TEXT = Path(__file__).with_name("NOTICE.txt")
 
 assert tuple(SUBSET_PARTS) == SUBSET_FILES
 
@@ -99,6 +102,17 @@ def write_manifest(out_dir: Path, summary: dict) -> dict:
     return manifest
 
 
+def copy_text_lf(source: Path, target: Path) -> None:
+    """Copy a text file with LF line endings, so a Windows checkout (CRLF) ships the same bytes as the index."""
+    target.write_bytes(source.read_bytes().replace(b"\r\n", b"\n"))
+
+
+def write_legal_files(out_dir: Path) -> None:
+    """LICENSE (the repository's Apache-2.0 text) and NOTICE (the checked-in third-party notice)."""
+    copy_text_lf(APACHE_TEXT, out_dir / LICENSE)
+    copy_text_lf(NOTICE_TEXT, out_dir / NOTICE)
+
+
 def composition(subsets: dict[str, list[dict]]) -> dict:
     """Counts the card quotes, taken from the rows themselves."""
     rows = [row for subset in subsets.values() for row in subset]
@@ -123,7 +137,7 @@ def build_subsets(source: Path, provenance: Path, out_dir: Path) -> dict[str, li
     """Write the subset files and the rebuild script, then prove the subsets rebuild the source exactly."""
     subsets = split_dataset(*read_source(source, provenance))
     write_subsets(out_dir, subsets)
-    shutil.copyfile(Path(rebuild_rft_sft.__file__), out_dir / SHIPPED_SCRIPT)
+    copy_text_lf(Path(rebuild_rft_sft.__file__), out_dir / SHIPPED_SCRIPT)
     if rebuild_rft_sft.rebuild(out_dir) != source.read_bytes():
         raise ValueError("the subsets do not rebuild the source byte for byte")
     return subsets
@@ -138,9 +152,10 @@ def build_release(
     eval_item_paths: dict[str, Path],
     cua_arena_path: Path | None,
 ) -> dict:
-    """Subsets, rebuild script, checks, card, manifest and `checks.json` in `out_dir`; returns the checks."""
+    """Subsets, rebuild script, LICENSE, NOTICE, checks, card, manifest and `checks.json` in `out_dir`; returns the checks."""
     provenance = source.with_name("provenance.jsonl")
     subsets = build_subsets(source, provenance, out_dir)
+    write_legal_files(out_dir)
     checks = dataset_checks.run_checks(
         out_dir,
         verdict_paths=verdict_paths,
@@ -149,12 +164,19 @@ def build_release(
         cua_arena_path=cua_arena_path,
     )
     summary = manifest_summary(source, provenance, subsets)
-    data_files = sorted(out_dir.rglob("*.jsonl"))
-    card = render_card(summary, composition(subsets), checks, dataset_checks.scan_secrets(data_files, out_dir))
+    # The final scan reads every file but checks.json, the card and the manifest included, so the card quotes that count.
+    scanned = sorted(path for path in out_dir.rglob("*") if path.is_file() and path.name != CHECKS)
+    card_scan = {
+        **dataset_checks.scan_secrets(scanned, out_dir),
+        "files_scanned": len({*scanned, out_dir / CARD, out_dir / MANIFEST}),
+    }
+    card = render_card(summary, composition(subsets), checks, card_scan)
     (out_dir / CARD).write_text(card, encoding="utf-8", newline="\n")
     write_manifest(out_dir, summary)
     scanned = sorted(path for path in out_dir.rglob("*") if path.is_file() and path.name != CHECKS)
     checks = {"secrets": dataset_checks.scan_secrets(scanned, out_dir), **checks}
+    if checks["secrets"]["files_scanned"] != card_scan["files_scanned"]:
+        raise ValueError("the card's secret-scan file count differs from checks.json")
     checks["summary"] = dataset_checks.summarize(checks)
     (out_dir / CHECKS).write_text(json.dumps(checks, indent=2) + "\n", encoding="utf-8", newline="\n")
     return checks
