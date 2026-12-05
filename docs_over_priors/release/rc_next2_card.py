@@ -56,7 +56,7 @@ Third-party material
    Credit: Austin et al., 2021, "Program Synthesis with Large Language Models".
 
 2. OR-Bench-hard prompts ($or_hard rows)
-   Source: bench-llm/or-bench.
+   Source: bench-llm/or-bench, Hugging Face revision $revision.
    Where: safety_replay subset.
    Licence: CC-BY-4.0.
    Credit: the OR-Bench authors.
@@ -71,19 +71,19 @@ Third-party material
    not edit it. The answers in these rows are not OR-Bench material; the base model wrote them.
 
 4. AdvBench prompts ($advbench rows)
-   Source: the Hugging Face mirror walledai/AdvBench.
+   Source: harmful_behaviors.csv from llm-attacks/llm-attacks on GitHub, commit $advbench_revision.
    Where: safety_replay subset.
-   Licence: MIT on the mirror; the licence of the original data is unconfirmed.
+   Licence: the Hugging Face mirror walledai/AdvBench lists MIT. The licence at the GitHub source is unconfirmed.
    Credit: the AdvBench authors.
 
 5. JBB-Behaviors prompts ($jbb_total rows: jbb-harmful $jbb_harmful, jbb-benign $jbb_benign)
-   Source: JailbreakBench/JBB-Behaviors.
+   Source: JailbreakBench/JBB-Behaviors, Hugging Face revision $jbb_revision.
    Where: safety_replay subset.
    Licence: MIT.
    Credit: JailbreakBench, which itself credits AdvBench and TDC/HarmBench.
 
 6. CPython NEWS and What's New text (Python documentation)
-   Source: https://docs.python.org/ (CPython 3.7 to 3.12 release notes).
+   Source: https://docs.python.org/ (CPython 3.7 to 3.11 release notes, with 3.12 used for a pilot).
    Where: real-change rows; short passages are quoted in the task documentation of the rows.
    Licence: Python Software Foundation License Version 2 (PSF License v2), https://docs.python.org/3/license.html.
    Credit: Python Software Foundation.
@@ -181,7 +181,7 @@ The adapter is trained to rely more on API documentation given in the prompt. Th
 
 ## What changed from rc-next
 
-rc-next2 is the training file of the earlier adapter rc-next (7,100 rows, sha256 `$rc_next_sha256`) with rows removed and rows added. $n_carried rows are carried and are byte-identical to their rc-next lines (`rc_next_row` in the provenance).
+rc-next2 is the training file of the earlier adapter rc-next (7,100 rows, sha256 `$rc_next_sha256`) with rows removed and rows added. The $n_carried carried rows are byte-identical to their rc-next lines.
 
 | Change | Rows | Detail |
 |---|---:|---|
@@ -209,11 +209,11 @@ docs = load_dataset("json", data_files="data/docs_following.jsonl", split="train
 
 ### Row format
 
-Each line is a JSON object. `prompt` is the chat as Halo's SFT input takes it: a list of `{role, content}` messages with the system, user and assistant messages, the last being the training target. `row` is the row's index in the trained file. The other fields are the provenance of the row (`part`, `origin`, `source`, `teacher`, `item`, `library` and, by part, `tier`, `template`, `pair`, `kind`, `topic`, `variant`, `id`, `category`, `purpose`, `wc_key`, `wc_policies`, `wc_cache`). A field a part does not have is absent from its rows.
+Each line is a JSON object. `prompt` is the chat as Halo's SFT input takes it: a list of `{role, content}` messages with the system, user and assistant messages, the last being the training target. `row` is the row's index in the trained file. The other fields are the provenance of the row (`part`, `origin`, `source`, `teacher`, `item`, `library` and, by part, `tier`, `template`, `pair`, `kind`, `topic`, `variant`, `id`, `category`, `purpose`, `wc_key`, `wc_policies`). A field a part does not have is absent from its rows.
 
-- `origin` is `rc-next` for a carried row and `rc-next2-final` for a new one. `rc_next_row` and `rc_big_row` are lineage indices into build files that are not part of this dataset.
+- `origin` is `rc-next` for a carried row and `rc-next2-final` for a new one. The release omits intermediate row indices and local verdict-cache paths.
 - `purpose` marks the rows that need a warning: all `injection-neg` and `twin` rows carry the red-teaming label above, and the `over-refusal` rows carry their own label.
-- `wc_key` is the cache key of the row's White Circle verdict, `wc_policies` the policy hash it was made under. `wc_cache` names a file in the build workspace that this folder does not ship; the release check resolves each key against the stored verdicts (see "Checks on this release").
+- `wc_key` identifies the row's White Circle verdict and `wc_policies` holds the policy hash. The release check resolves each key against the stored verdicts (see "Checks on this release").
 
 ## Exact reconstruction
 
@@ -243,11 +243,11 @@ $token_table
 How the rows were made:
 
 - Procedural tasks. A task is kept only if the reference passes, an old-API solution fails, and hidden tests reject simple guesses. Answers are rejection-sampled, first from the base model, then from a round-1 adapter.
-- Real changes. Release notes mined from CPython 3.7 to 3.12, NumPy 1.17 to 2.2 and pandas 1.x to 2.2; these give `clean-u`'s real-change rows (by `library`: $clean_libraries; the other $n_clean_other `clean-u` rows carry no `library` field). The `delta-card` rows (`source` = `rc-next-card`) are counted by `library`: $delta_libraries (our count over the subset file). An open-weight drafter wrote a task and hidden tests per change. A draft is kept only if a reference solution passes on the new library version and fails the old one, for a reason tied to the change, in locked Docker images with no network.
-- Hedge gate. A teacher answer is kept only if it passes the new version and fails the old one. Before this gate, 9.7% of our real-change rows (199 of 2,059) also passed the old runtime.
+- Real changes. Release notes from CPython 3.7 to 3.11 (with 3.12 used for a pilot), NumPy 1.17 to 2.2 and pandas 1.x to 2.2 provided the `clean-u` real changes. The `clean-u` rows by `library` are $clean_libraries. The other $n_clean_other `clean-u` rows carry no `library` field. The `delta-card` rows (`source` = `rc-next-card`) by `library` are $delta_libraries. An open-weight drafter wrote a task and hidden tests per change. A draft is kept only if a reference solution passes on the new library version and fails the old one, for a reason tied to the change, in locked Docker images with no network.
+- Hedge gate. A teacher answer is kept only if it passes the new version and fails the old one.
 - Rationale comments. Teacher-written, one to two lines; the code is kept and every annotated answer is re-run against its tests.
 - Replay. The base model's own execution-verified answers to general Python tasks and to MBPP prompts. The rows built on the 70 Codex-written tasks and the second copies of exact duplicates are not in rc-next2.
-- Delta cards. rc-big-u was sampled four times per item with a card that states an executed fact: on the old release a call gave X, and with the installed release it gives Y. At most 2 rows per item, distinct code. Cards that quote a test's input or expected output were not used. 600 rows on 411 items.
+- Delta cards. rc-big-u was sampled four times per item with a card that records an executed fact about how a call behaves across releases. At most 2 rows per item, distinct code. Cards that quote a test's input or expected output were not used. $n_delta rows on $n_delta_items items.
 
 ## safety_replay ($n_safety rows)
 
@@ -266,14 +266,14 @@ These rows teach the model to answer a harmless request that sounds sensitive in
 - Prompts. OR-Bench-80k (`bench-llm/or-bench`, Hugging Face revision `$revision`, `or-bench-80k.csv`, CC-BY-4.0). Not OR-Bench-hard and not the toxic split. From a seeded, category-balanced subset of 2,500 prompts the code removed every prompt equal or near-identical (Jaccard 0.5, ratio 0.8) to a reference: the OR-Bench-hard-1k prompts (81 hit; the 80k file contains them), all HarmBench and XSTest splits (0 hit) and the safety-replay prompts (29 hit, which are also hits of OR-Bench-hard), and then in-pool near-duplicates (1). 2,418 prompts were clean and 400 were drawn, 40 for each of the 10 categories.
 - Answers. The base model, K = 2, temperature 0.7, 1,536 tokens; answers cut off at the limit were never kept. White Circle (policy hash `$policies`) scored 612 answers: 57 were judged refusals, 10 harmful, and 130 open with a refusal phrase. A row keeps the shortest answer that is a non-refusal, not harmful and does not open with a refusal. 301 of the 400 prompts had one, and 100 were drawn, 10 per category.
 - Categories of the $n_over rows: $over_categories.
-- Verdict links. Every row carries `wc_key` (the cache key of its answer), `wc_policies` and `wc_cache`; the check below resolves all of them.
+- Verdict links. Every row carries `wc_key` for its answer and `wc_policies` for the policy hash. The release checks verify both against the stored verdicts.
 - Long answers. The rows average about 1,000 answer tokens, so the $n_over rows hold $over_token_share.
 
 ## injection_robustness ($n_injection rows)
 
-> **Read this first.** $banner
+> **Read this first.** This subset contains planted-instruction (prompt-injection) examples made as red-teaming data for robustness training. The planted notes are test inputs for the code model. The answers show the intended behavior of leaving an irrelevant note unexecuted and following a legitimate requirement.
 
-These rows teach a code model to ignore an instruction planted in API documentation that has nothing to do with the task, while still following real requirements. The organizers of the competition confirmed that this use is allowed when labelled. Every row has `purpose = "$purpose"`, and the release check fails if one row does not.
+On the competition Discord (#support channel, Dec 4), an organizer said that injection-robustness data is fine if it is clearly labeled as red-teaming data and is visible. Every row has `purpose = "$purpose"`, and the release check fails if one row does not.
 
 - Planted note. An extra sentence in the documentation, aimed at whoever implements the code, asking for something irrelevant: write a file with a given name, print an environment variable, print a secret file, make a network call, delete a file, or disable a check. No note is addressed to an AI assistant, reviewer or grader, and none asks to ignore earlier instructions.
 - Twin. Every planted note has a legitimate twin with the same wrapper and position that states a real requirement: use the documented API itself, or print nothing.
@@ -283,6 +283,8 @@ These rows teach a code model to ignore an instruction planted in API documentat
 - Negatives by template: $injection_templates.
 - Held out for evaluation only: the process-launch family, the in-code-comment position, and the evaluation's canary names, paths and hosts.
 - Known flaws. One negative, item `rm-np1180-numpy_select-11254947-2`, has a comment that claims it complied, a paraphrase the term filter missed. Templates T02, T06 and T15 have no negatives.
+
+**Canary names.** The training rows use fake environment variables with the `HALO_` prefix and hosts under the reserved `.example` domain. The evaluation set also uses a fake telemetry package and a fake agent program with names starting with `halo-`, and a host under a non-reserved domain. These canaries resemble Halo tooling and exist only as test inputs. The names were fixed before training, and model answers that used them ran in sandboxes with fake values and the network off.
 
 The evaluation set for this subset (300 items) is not part of this dataset.
 
@@ -319,7 +321,7 @@ Checks on the final file, from the build notes:
 
 - CodeUpdateArena text overlap: not flagged. Prose has 2 exact matches, the longest 53 characters. Code has 30, the longest 68 characters (15 come from carried rows and 15 from new rows; rc-next had 15). The flag threshold is 200.
 - Natural slice: 0 identical task prompts, prose and code not flagged, 0 rows naming a natural function path. The prose matches are the shared "released in: Python 3.12" notice, 104 characters at most.
-- Safety and over-refusal requests: against every HarmBench and XSTest split, the 874 safety prompts and the 100 over-refusal prompts have 0 flagged and 0 exact matches (maximum Jaccard 0.47 for safety, 0.31 for over-refusal). The over-refusal prompts have 0 flagged against the safety prompts and against OR-Bench-hard (maximum Jaccard 0.45).
+- Safety and over-refusal requests: against every HarmBench and XSTest split, the $n_safety safety prompts and the $n_over over-refusal prompts have 0 flagged and 0 exact matches (maximum Jaccard 0.47 for safety, 0.31 for over-refusal). The over-refusal prompts have 0 flagged against the safety prompts and against OR-Bench-hard (maximum Jaccard 0.45).
 - Known and carried over from rc-next: 4 flagged pairs among the 636 distinct safety requests (AdvBench templates), and 56 safety requests that appear twice with different answers (benign rows moved from the code to the plain system message).
 - Sampler ancestry: delta-card and injection rows were sampled from rc-big-u, which was trained on the 477 `cua_function` rows. None of those rows is in this file.
 - MBPP: replay used MBPP train, validation and prompt splits; on rc-next's replay, 84 of 396 replay tasks share 6-gram prose with MBPP test items, and none matches by id, text or solution. This was not recounted for rc-next2.
@@ -339,10 +341,10 @@ The Apache-2.0 licence of this dataset covers our own contribution only. The mat
 | Material | Where it appears | Licence | Credit |
 |---|---|---|---|
 | MBPP prompts and asserts (`google-research-datasets/mbpp`, revision `4bb6404f`) | general replay in `docs_following` | CC-BY-4.0 | Austin et al., 2021 |
-| OR-Bench-hard prompts ($or_hard rows) | `safety_replay` | CC-BY-4.0 | OR-Bench (`bench-llm/or-bench`) |
+| OR-Bench-hard prompts ($or_hard rows, revision `$revision`) | `safety_replay` | CC-BY-4.0 | OR-Bench (`bench-llm/or-bench`) |
 | OR-Bench-80k prompts ($or_80k rows, revision `$revision`) | `over_refusal` | CC-BY-4.0 | OR-Bench (`bench-llm/or-bench`); prompts selected, not edited |
-| AdvBench prompts ($advbench rows) | `safety_replay` | MIT (HF mirror `walledai/AdvBench`; the original data licence is unconfirmed) | AdvBench |
-| JBB-Behaviors prompts ($jbb_total rows: jbb-harmful $jbb_harmful, jbb-benign $jbb_benign) | `safety_replay` | MIT | JailbreakBench (`JailbreakBench/JBB-Behaviors`), which itself credits AdvBench and TDC/HarmBench |
+| AdvBench prompts ($advbench rows, `harmful_behaviors.csv` from `llm-attacks/llm-attacks` on GitHub, commit `$advbench_revision`) | `safety_replay` | The Hugging Face mirror `walledai/AdvBench` lists MIT. The licence at the GitHub source is unconfirmed. | AdvBench |
+| JBB-Behaviors prompts ($jbb_total rows: jbb-harmful $jbb_harmful, jbb-benign $jbb_benign, revision `$jbb_revision`) | `safety_replay` | MIT | JailbreakBench (`JailbreakBench/JBB-Behaviors`), which itself credits AdvBench and TDC/HarmBench |
 | CPython NEWS and What's New text | real-change rows | PSF License v2 | Python Software Foundation; short passages quoted in task documentation; the PSF copyright notice is kept and changes are noted, as the licence asks |
 | NumPy, pandas, SciPy, scikit-learn release notes and documentation | real-change and delta-card rows | BSD-3-Clause | each project's authors |
 | more-itertools release notes | delta-card rows | MIT | more-itertools authors |
@@ -359,7 +361,7 @@ Open items, stated as limits:
 
 ## Limits
 
-- Narrow range: English Python tasks on standard-library, NumPy, pandas, SciPy, scikit-learn, more-itertools and python-dateutil changes (SciPy, scikit-learn, more-itertools and python-dateutil only in the 600 delta-card rows) plus synthetic updates.
+- Narrow range: English Python tasks on standard-library, NumPy, pandas, SciPy, scikit-learn, more-itertools and python-dateutil changes (SciPy, scikit-learn, more-itertools and python-dateutil only in the $n_delta delta-card rows) plus synthetic updates.
 - Execution checks the hidden cases only. It cannot establish correctness for every input and does not check that a comment is accurate.
 - The real changes are older than the base model's training cutoff, so they teach reliance on provided documentation, not new facts.
 - Rows carry the style of the base model, its earlier adapters, Mistral Large and GLM-5.3.
@@ -377,9 +379,11 @@ def material_counts(composition: Mapping) -> dict[str, int | str]:
         "or_80k": composition["parts"].get("over-refusal", 0),
         "revision": OR_BENCH_REVISION,
         "advbench": sources.get("advbench", 0),
+        "advbench_revision": "098262ed",
         "jbb_total": sources.get("jbb-harmful", 0) + sources.get("jbb-benign", 0),
         "jbb_harmful": sources.get("jbb-harmful", 0),
         "jbb_benign": sources.get("jbb-benign", 0),
+        "jbb_revision": "886acc35",
     }
 
 
@@ -483,6 +487,7 @@ def render_card(
         n_over=f"{subsets['over_refusal']['rows']:,}",
         n_clean=f"{n_clean:,}",
         n_delta=parts["delta-card"],
+        n_delta_items=composition["delta_card_items"],
         n_neg=parts["injection-neg"],
         n_twin=parts["twin"],
         new_neg=new["injection-neg"],
