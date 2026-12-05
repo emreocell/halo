@@ -103,6 +103,17 @@ def own_prompts(path: Path, max_tokens: int, seed: int = 0) -> list[Prompt]:
     return prompts
 
 
+def fresh_prompts(path: Path, max_tokens: int) -> list[Prompt]:
+    """The frozen fresh-item prompts (`prompts.jsonl` rows of `id` and `prompt`), sent exactly as stored."""
+    prompts, seen = [], set()
+    for row in read_jsonl(path):
+        if row["id"] in seen:
+            raise ValueError(f"fresh prompt id {row['id']!r} repeats")
+        seen.add(row["id"])
+        prompts.append(Prompt(row["prompt"], max_tokens, {"benchmark": "fresh", "id": row["id"]}))
+    return prompts
+
+
 class Journal:
     """Persist spend reservations before each attempt and reusable responses after success."""
 
@@ -292,6 +303,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--own-seed", type=int, default=0, help="evaluation seed label for the selected own-eval slice"
     )
+    parser.add_argument(
+        "--fresh-prompts", type=Path, help="frozen fresh-item prompts.jsonl, one sample each at the own-eval cap"
+    )
     parser.add_argument("--out", type=Path)
     parser.add_argument("--workers", type=int, choices=range(1, MAX_WORKERS + 1), default=DEFAULT_WORKERS)
     parser.add_argument("--requests-per-minute", type=int, help="pace request starts to a provider's quota")
@@ -324,8 +338,8 @@ def main(argv: list[str] | None = None) -> int:
         if not args.endpoint:
             parser.error("--endpoint is required for the OpenAI-compatible provider")
         args.key_env = args.key_env or "OPENAI_API_KEY"
-    if bool(args.cua_data) != bool(args.cua_reference) or not (args.cua_data or args.own_items):
-        parser.error("provide --cua-data and --cua-reference together, or --own-items, or both")
+    if bool(args.cua_data) != bool(args.cua_reference) or not (args.cua_data or args.own_items or args.fresh_prompts):
+        parser.error("provide --cua-data and --cua-reference together, --own-items, --fresh-prompts, or any of them")
     if not all(math.isfinite(value) and value >= 0 for value in (*args.prices, args.temperature, args.budget)):
         parser.error("prices, temperature and budget must be nonnegative and finite")
     if args.prices[1] > args.prices[0] or args.reasoning_tokens < 0 or not args.budget:
@@ -340,6 +354,8 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.own_items:
         prompts.extend(own_prompts(args.own_items, DEFAULT_MAX_NEW_TOKENS + args.reasoning_tokens, args.own_seed))
+    if args.fresh_prompts:
+        prompts.extend(fresh_prompts(args.fresh_prompts, DEFAULT_MAX_NEW_TOKENS + args.reasoning_tokens))
     estimate = sum(prices.cost(prompt.input_bound, prompt.tokens) for prompt in prompts)
     sys.stdout.write(
         json.dumps({"model": args.model, "requests": len(prompts), "cap_estimate_usd": round(estimate, 8)}) + "\n"

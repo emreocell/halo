@@ -27,6 +27,7 @@ from pathlib import Path
 
 from docs_over_priors.data_pipeline.jsonl import read_jsonl, write_jsonl
 from docs_over_priors.freshitems.freeze import HELDOUT, ITEMS, SCREENING, file_sha256, freeze, verify_frozen
+from docs_over_priors.freshitems.hosted import hosted_samples
 from docs_over_priors.freshitems.paired import LEVEL, ROUNDS, SEED
 from docs_over_priors.freshitems.report import comparisons, markdown, summarize
 from docs_over_priors.killtests.pools import load_samples, prompt_row
@@ -84,6 +85,16 @@ def _frozen(out: Path) -> tuple[dict, dict[str, dict]]:
     return manifest, {item["id"]: item for item in read_jsonl(out / ITEMS)}
 
 
+def run_from_hosted(args: argparse.Namespace) -> int:
+    """Turn one hosted model's generated answers (`eval.hosted --fresh-prompts`) into a samples file, in frozen order."""
+    _, items = _frozen(args.out)
+    samples, stats = hosted_samples(list(items), read_jsonl(args.generated))
+    write_jsonl(args.samples_out, samples)
+    _write_json(args.samples_out.with_suffix(".stats.json"), stats)
+    sys.stdout.write(json.dumps(stats) + "\n")
+    return 0
+
+
 def run_score(args: argparse.Namespace) -> int:
     """Score one model's samples on NEW and OLD in verify-kit and write its per-sample outcomes and summary."""
     _, items = _frozen(args.out)
@@ -94,8 +105,11 @@ def run_score(args: argparse.Namespace) -> int:
             f"{len(items.keys() - samples.keys())} frozen ones missing: sample the frozen prompts.jsonl"
         )
     counts = Counter(len(texts) for texts in samples.values())
-    if set(counts) != {SAMPLES_PER_ITEM}:
-        raise ValueError(f"completions per prompt {dict(counts)}, expected {SAMPLES_PER_ITEM}: sample --num-samples 2")
+    if set(counts) != {args.samples_per_item}:
+        raise ValueError(
+            f"completions per prompt {dict(counts)}, expected {args.samples_per_item}: "
+            f"sample --num-samples {args.samples_per_item}"
+        )
     journal = args.out / "journals" / f"score-{args.label}.journal.jsonl"
     scored = score(items, samples, journal, load_runner(args.verify_kit), args.jobs)
     rows = [
@@ -155,12 +169,19 @@ def build_parser() -> argparse.ArgumentParser:
     score_stage.add_argument("--label", type=_label, required=True, help="model label (base, rc-strict, ...)")
     score_stage.add_argument("--verify-kit", type=Path, required=True, help="verify-kit directory (or the ssh shim)")
     score_stage.add_argument("--jobs", type=int, default=WORKERS)
+    score_stage.add_argument(
+        "--samples-per-item", type=int, default=SAMPLES_PER_ITEM, help="completions per prompt (hosted runs use 1)"
+    )
     score_stage.set_defaults(run=run_score)
+    hosted = commands.add_parser("from-hosted", help="samples file from a hosted model's generated answers")
+    hosted.add_argument("--generated", type=Path, required=True, help="eval.hosted generate output JSONL")
+    hosted.add_argument("--samples-out", type=Path, required=True)
+    hosted.set_defaults(run=run_from_hosted)
     report = commands.add_parser("report", help="comparison table of scored labels")
     report.add_argument("--labels", type=_label, nargs="+", required=True)
     report.add_argument("--versus", type=_label, nargs="+", default=["base", "rc-strict"], help="paired references")
     report.set_defaults(run=run_report)
-    for command in (build, score_stage, report):
+    for command in (build, score_stage, hosted, report):
         command.add_argument("--out", type=Path, required=True)
     return parser
 
