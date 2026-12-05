@@ -206,6 +206,8 @@ def test_a_code_update_arena_program_reading_os_environ_sees_no_credential(paren
         ("GPG_KEY", False),  # the release-signing fingerprint the official Python images set
         ("gpg_key", False),
         ("GPG_KEY_ID", True),
+        ("AWS_OFI_NCCL_VERSION", False),  # a plugin version in the public Halo image's environment
+        ("AWS_OFI_NCCL_TOKEN", True),
         ("HF_HOME", False),
         ("TOKENIZERS_PARALLELISM", False),
         ("PYTHONHASHSEED", False),
