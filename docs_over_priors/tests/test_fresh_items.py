@@ -182,3 +182,38 @@ def test_report_tables_rates_and_paired_deltas_against_the_reference(tmp_path, r
     paired = json.loads((out / "comparison.json").read_text(encoding="utf-8"))["paired"]
     assert {(row["model"], row["versus"]) for row in paired} == {("model", "base")}
     assert len(paired) == 9
+
+
+def test_score_accepts_one_sample_per_item_only_when_asked_for(tmp_path, runner):
+    out = build(tmp_path, HELDOUT, SCREENING)
+    samples = tmp_path / "samples_hosted.jsonl"
+    write_jsonl(samples, ({"id": key, "completions": [code("relies")]} for key in ("h1", "h2", "s1")))
+    base = ["score", "--samples", str(samples), "--label", "hosted", "--out", str(out), "--verify-kit", "k"]
+    with pytest.raises(ValueError, match="expected 2"):
+        cli.main(base)
+    assert cli.main([*base, "--samples-per-item", "1"]) == 0
+    assert [row["outcomes"] for row in read_jsonl(out / "scores_hosted.jsonl")] == [["relies"]] * 3
+
+
+def test_from_hosted_writes_frozen_order_samples_and_answer_counts(tmp_path):
+    out = build(tmp_path, HELDOUT, SCREENING)
+    generated = tmp_path / "generated.jsonl"
+    rows = {
+        "s1": {"text": code("relies"), "empty": False, "truncated": False},
+        "h1": {"text": "", "empty": True, "truncated": True},
+        "h2": {"text": "prose only", "empty": False, "truncated": False},
+    }
+    write_jsonl(generated, ({"benchmark": "fresh", "id": key, **row} for key, row in rows.items()))
+    samples = tmp_path / "samples_hosted.jsonl"
+    args = ["from-hosted", "--generated", str(generated), "--samples-out", str(samples), "--out", str(out)]
+    assert cli.main(args) == 0
+    assert [(row["id"], row["completions"]) for row in read_jsonl(samples)] == [
+        ("h1", [""]),
+        ("h2", ["prose only"]),
+        ("s1", [code("relies")]),
+    ]
+    stats = json.loads(samples.with_suffix(".stats.json").read_text(encoding="utf-8"))
+    assert stats == {"answers": 3, "empty": 1, "no_code_block": 2, "truncated": 1}
+    write_jsonl(generated, [{"benchmark": "fresh", "id": "h1", "text": "x", "empty": False, "truncated": False}])
+    with pytest.raises(ValueError, match="2 frozen ids missing"):
+        cli.main(args)

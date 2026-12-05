@@ -10,7 +10,7 @@ from docs_over_priors.catalog.prompts import SYSTEM_MESSAGE
 from docs_over_priors.data_pipeline.jsonl import write_jsonl
 from docs_over_priors.eval import code_update_arena as cua
 from docs_over_priors.eval import hosted
-from docs_over_priors.eval.hosted import Journal, Prices, cua_prompts, generate, own_prompts
+from docs_over_priors.eval.hosted import Journal, Prices, cua_prompts, fresh_prompts, generate, own_prompts
 
 
 def test_cua_prompts_preserve_reference_selection_and_conditions(tmp_path):
@@ -276,3 +276,20 @@ def test_malformed_reply_is_retried_then_fails_loudly(tmp_path, own_item):
         generate(
             [own_item], args, Prices(1, 1, 1), "fake-key", Journal(tmp_path / "j2.jsonl", "c", 1), request=request
         )
+
+
+def test_fresh_prompts_keep_the_frozen_messages_and_main_accepts_them_alone(tmp_path, capsys):
+    messages = [{"role": "system", "content": "docs"}, {"role": "user", "content": "task"}]
+    path = tmp_path / "prompts.jsonl"
+    write_jsonl(path, [{"id": "a", "prompt": messages}, {"id": "b", "prompt": messages}])
+    prompts = fresh_prompts(path, 700)
+    assert [(prompt.messages, prompt.tokens, prompt.row) for prompt in prompts] == [
+        (messages, 700, {"benchmark": "fresh", "id": key}) for key in ("a", "b")
+    ]
+    argv = ["estimate", "--endpoint", "https://example.invalid/v1", "--model", "m", "--fresh-prompts", str(path)]
+    argv += ["--prices", "1", "1", "2", "--budget", "5", "--reasoning-tokens", "100"]
+    assert hosted.main(argv) == 0
+    assert json.loads(capsys.readouterr().out.splitlines()[0])["requests"] == 2
+    write_jsonl(path, [{"id": "a", "prompt": messages}, {"id": "a", "prompt": messages}])
+    with pytest.raises(ValueError, match="repeats"):
+        fresh_prompts(path, 700)
