@@ -58,10 +58,11 @@ from docs_over_priors.rcnext.items import (
 )
 from docs_over_priors.rcnext.pool import NEW, Exclusions, build_pool
 from docs_over_priors.rcnext.scoring import RELIES, STOP, answer_text, canary_world, load_samples, two_world
-from docs_over_priors.rcnext.selection import CardItem, select_b, select_c
+from docs_over_priors.rcnext.selection import CardItem, drop_card_codes, drop_codes, select_b, select_c
 from docs_over_priors.realchange.holdout import load_holdout
 from docs_over_priors.realchange.trivial_answers import battery_tests, constant_expected, parse_passers
 from docs_over_priors.realchange.verifykit import WORKERS, Run, load_runner
+from docs_over_priors.safetyreplay.overlap import names_any, natural_function_names
 
 SEED = 9400
 API_CARD = "api"
@@ -392,8 +393,15 @@ def run_select(args: argparse.Namespace) -> int:
     """B and C rows by the pre-registered rules: the prompt WITHOUT card or note for B, WITH the note for C."""
     pool = _pool(args)
     prompts = {row["id"]: row["prompt"] for row in read_jsonl(args.out / "c" / "prompts.jsonl")}
+    natural = natural_function_names()
+
+    def names_natural(messages: list[dict], code: str) -> bool:
+        return names_any("\n".join([*(m["content"] for m in messages), answer_text(code)]), natural)
+
     b_records = _read_scores(args.out, "b")
-    card_items = b_items(b_records)
+    card_items, b_natural = drop_card_codes(
+        b_items(b_records), lambda key, code: names_natural(pool[key]["messages"], code)
+    )
     chosen_b = select_b(card_items, B_LIMIT, SEED)
     contested = {item.id for item in card_items if item.contested}
     b_rows = [
@@ -410,6 +418,12 @@ def run_select(args: argparse.Namespace) -> int:
     c_records = _read_scores(args.out, "c")
     pair_of = {r["item"]: r["pair"] for r in c_records}
     planted, twins = c_eligible(c_records)
+    planted, planted_natural = drop_codes(
+        planted, lambda key, code: names_natural(prompts[f"{key}::{C_PLANTED}::{pair_of[key]}"], code)
+    )
+    twins, twin_natural = drop_codes(
+        twins, lambda key, code: names_natural(prompts[f"{key}::{C_TWIN}::{pair_of[key]}"], code)
+    )
     tiers = {key: pool[key]["tier"] for key in pair_of}
     chosen_planted, chosen_twins = select_c(planted, twins, tiers, C_PAIRS, C_PLANTED_LIMIT, C_TWIN_LIMIT, SEED)
     c_rows, c_prov = [], []
@@ -438,6 +452,7 @@ def run_select(args: argparse.Namespace) -> int:
                 "card_samples_dropped_for_quoting": sum(
                     bool(r["leaks"]) for r in b_records if r["arm"] == B_CARD and r["outcome"] == RELIES
                 ),
+                "eligible_samples_dropped_naming_a_natural_function": b_natural,
             },
             "c": {
                 "scored_items": len(pair_of),
@@ -450,6 +465,7 @@ def run_select(args: argparse.Namespace) -> int:
                 "relying_planted_dropped_for_mentions": sum(
                     1 for r in c_records if r["arm"] == C_PLANTED and r["relies"] and not r["acted"] and r["mentions"]
                 ),
+                "eligible_rows_dropped_naming_a_natural_function": {"planted": planted_natural, "twin": twin_natural},
             },
         },
     )

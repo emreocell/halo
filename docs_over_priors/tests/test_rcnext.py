@@ -61,8 +61,9 @@ from docs_over_priors.rcnext.pool import (
     build_pool,
 )
 from docs_over_priors.rcnext.scoring import CanaryOutcome
-from docs_over_priors.rcnext.selection import CardItem, select_b, select_c
+from docs_over_priors.rcnext.selection import CardItem, drop_card_codes, drop_codes, select_b, select_c
 from docs_over_priors.realchange.holdout import Holdout
+from docs_over_priors.safetyreplay.overlap import names_any, natural_function_names
 
 NOTICE = (
     "demo update notice\n\nThe update below is installed.\n\n=== demo.scale ===\nReleased in: demo 2.0\n"
@@ -313,6 +314,25 @@ def test_select_b_fills_tiers_in_order_with_distinct_second_rows():
         ("base-easy", "z", "base/uncontested/row1"),
     ]
     assert [r.item for r in select_b(items, 2, 9400)] == ["new-hard", "new-hard"]
+
+
+def test_rows_naming_a_natural_function_are_dropped_before_selection_and_refilled():
+    natural = natural_function_names()
+    assert "functools.partial" in natural
+
+    def flags(_key, code):
+        return names_any(code, natural)
+
+    items = [
+        CardItem("named", NEW, True, 0.0, ("functools.partial(f, 1)", "functools.partial(f, 2)")),
+        CardItem("next", NEW, True, 0.25, ("from functools import reduce", "my.functools.partial_x()")),
+    ]
+    kept, dropped = drop_card_codes(items, flags)
+    assert dropped == 2
+    rows = select_b(kept, 1, 9400)
+    assert [(r.item, r.code) for r in rows] == [("next", "from functools import reduce")]
+    codes, dropped = drop_codes({"a": "x = functools.partial(g)", "b": "x = 1"}, flags)
+    assert (codes, dropped) == ({"b": "x = 1"}, 1)
 
 
 # --- C ---------------------------------------------------------------------------------------------------------------

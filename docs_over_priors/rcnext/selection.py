@@ -8,8 +8,8 @@ items holding both come first as pairs (NEW before BASE, seeded order), then pla
 """
 
 import random
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 
 from docs_over_priors.rcnext.pool import BASE, NEW
 
@@ -53,6 +53,25 @@ def _distinct(codes: Sequence[str]) -> list[str]:
             seen.add(code.strip())
             out.append(code)
     return out
+
+
+def drop_card_codes(
+    items: Sequence[CardItem], names_natural: Callable[[str, str], bool]
+) -> tuple[list[CardItem], int]:
+    """(items whose eligible codes exclude every (item id, code) row `names_natural` flags, codes dropped); selection
+    then refills from the next eligible rows, so no natural-slice function name reaches a row."""
+    kept, dropped = [], 0
+    for item in items:
+        codes = tuple(code for code in item.eligible if not names_natural(item.id, code))
+        dropped += len(item.eligible) - len(codes)
+        kept.append(replace(item, eligible=codes))
+    return kept, dropped
+
+
+def drop_codes(codes: dict[str, str], names_natural: Callable[[str, str], bool]) -> tuple[dict[str, str], int]:
+    """(the item -> code map without the rows `names_natural` flags, rows dropped)."""
+    kept = {key: code for key, code in codes.items() if not names_natural(key, code)}
+    return kept, len(codes) - len(kept)
 
 
 def select_b(items: Sequence[CardItem], limit: int, seed: int) -> list[Chosen]:
