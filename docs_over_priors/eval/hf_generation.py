@@ -119,6 +119,7 @@ class HfGenerator:
         batch_size: int,
         adapter: Path | None = None,
         template_default_system: bool = False,
+        revision: str | None = None,
     ):
         # Require the inference stack only when loading a model.
         torch = import_module("torch")
@@ -128,12 +129,13 @@ class HfGenerator:
         self._device = "cuda" if torch.cuda.is_available() else "cpu"
         self._temperature, self._max_new_tokens, self._batch_size = temperature, max_new_tokens, batch_size
         self._template_default_system = template_default_system
-        self._tokenizer = transformers.AutoTokenizer.from_pretrained(model)
+        pinned = {} if revision is None else {"revision": revision}
+        self._tokenizer = transformers.AutoTokenizer.from_pretrained(model, **pinned)
         self._tokenizer.padding_side = "left"
         if self._tokenizer.pad_token is None:
             self._tokenizer.pad_token = self._tokenizer.eos_token
         self._model = transformers.AutoModelForImageTextToText.from_pretrained(
-            model, dtype=torch.bfloat16, device_map=self._device, attn_implementation="sdpa"
+            model, dtype=torch.bfloat16, device_map=self._device, attn_implementation="sdpa", **pinned
         )
         if adapter is not None:
             self._model = merge_adapter(self._model, adapter, model)

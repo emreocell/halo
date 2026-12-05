@@ -167,6 +167,7 @@ class Settings:
     adapter_name: str | None = None
     answer_instruction: str = NO_INSTRUCTION
     template_default_system: bool = False
+    model_revision: str | None = None
 
 
 def _log(message: str) -> None:
@@ -211,6 +212,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--adapter-label",
         default=None,
         help="name recorded as the adapter in the result instead of the --adapter path (e.g. its Hub URI)",
+    )
+    parser.add_argument(
+        "--model-revision", default=None, help="Hub commit of --model to load (default: the repository's main)"
     )
     parser.add_argument(
         "--seeds", type=int, nargs="+", default=list(DEFAULT_SEEDS), help="eval run seeds, one repetition each"
@@ -339,6 +343,7 @@ def load_hf_generator(settings: Settings) -> Generator:
         settings.batch_size,
         settings.adapter,
         settings.template_default_system,
+        settings.model_revision,
     )
 
 
@@ -615,6 +620,7 @@ def run_evaluation(settings: Settings, generator: Generator, item_sets: dict) ->
                 "name": settings.answer_instruction,
                 "text": ANSWER_INSTRUCTIONS[settings.answer_instruction],
             },
+            **({"model_revision": settings.model_revision} if settings.model_revision else {}),
         },
         **summarize(scored, settings.pools, settings.presentation),
         "hygiene": summarize_hygiene(scored),
@@ -641,6 +647,7 @@ def main(argv: list[str] | None = None, *, load_generator=load_hf_generator, bui
         adapter_name=args.adapter_label or (None if args.adapter is None else str(args.adapter)),
         answer_instruction=args.answer_instruction,
         template_default_system=args.cua_prompt_style == code_update_arena.NO_SYSTEM_PROMPT,
+        model_revision=args.model_revision,
     )
     if mbpp_test.NAME in args.external:
         require_container("MBPP test items")

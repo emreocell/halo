@@ -12,22 +12,27 @@ of `--seeds` (contiguous, default 0 1 2) is one full pass over the items with th
 Model-written code runs only in the evaluator's contained children: as root, each with a uid of its own, after a check
 that this uid can read no credential variable or credential file; always with an allow-listed environment and resource
 limits. As another user than root, children run as that user, and the summary says so. Everything lands under `--work`
-(default `$HALO_SCRATCH/dop-judge`, else `/tmp/dop-judge`), outside the checkout; `out/summary.json` there holds the
-documented UPass per seed for the requested half (and for DEV, TEST and both when both halves run).
+(default `$HALO_SCRATCH/dop-judge`, else `/tmp/dop-judge`), outside the checkout; each run writes its own folder
+`out/<model>__<half>__seeds<first>-<last>/`, never touching another run's, whose `summary.json` holds the documented
+UPass per seed for the requested half (and for DEV, TEST and both when both halves run). The base model and the
+CodeUpdateArena data are pinned to the revisions of our stored runs, and the summary records the pins.
 """
 
 import argparse
 import ctypes
+import hashlib
 import json
 import os
-import shutil
+import re
 import statistics
 import subprocess
 import sys
+import urllib.request
+from collections import Counter
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
-from docs_over_priors.eval.code_update_arena import is_dev
+from docs_over_priors.eval.code_update_arena import DATASET_FILE, STALE_UNRUN, is_dev
 from docs_over_priors.eval.settings import DEFAULT_BATCH_SIZE, DEFAULT_MAX_NEW_TOKENS, DEFAULT_TEMPERATURE
 from docs_over_priors.harness.environment import (
     credential_files,
@@ -48,6 +53,13 @@ DEFAULT_SEEDS = (0, 1, 2)
 HALVES = ("dev", "test", "all")
 METRIC = "CodeUpdateArena documented UPass"
 CUA = "code_update_arena"
+# The revisions of our stored runs: the base model's Hub commit (the snapshot in the training logs) and the
+# CodeUpdateArena dataset commit whose arena-ungrouped.jsonl has the SHA-256 every stored result records.
+BASE_REVISION = "fb3313d27dd71163eb24636a1845883489b542f2"
+CUA_REVISION = "3fe9d5f914524241a9e09b379464b5e8ac7472db"
+CUA_SHA256 = "d5380a7fa2e7b95ba28c1066ad4eb4214b771d84f35ab104b12ac9da3e8ebd27"
+CUA_URL = f"https://huggingface.co/datasets/leo-liuzy/CodeUpdateArena/resolve/{CUA_REVISION}/{DATASET_FILE}"
+DOWNLOAD_SECONDS = 300
 # Run as the pool user: the credential variables of every process environment that user can read.
 ENVIRON_PROBE = (
     "import json, sys; sys.path.insert(0, sys.argv[1]); "
@@ -81,6 +93,24 @@ def fetch_adapter(repo_id: str, destination: Path) -> tuple[Path, str] | None:
         repo_id, revision=info.sha, allow_patterns=list(ADAPTER_FILES), local_dir=destination, token=False
     )
     return destination, info.sha
+
+
+def fetch_arena(destination: Path) -> Path:
+    """The pinned CodeUpdateArena file at `destination`, downloaded once; raises unless its SHA-256 is the pinned one."""
+    if not destination.is_file():
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with urllib.request.urlopen(CUA_URL, timeout=DOWNLOAD_SECONDS) as response:
+            body = response.read()
+        digest = hashlib.sha256(body).hexdigest()
+        if digest != CUA_SHA256:
+            raise ValueError(f"{CUA_URL} served SHA-256 {digest}, not the pinned {CUA_SHA256}")
+        partial = destination.with_suffix(".part")
+        partial.write_bytes(body)
+        partial.replace(destination)
+    digest = hashlib.sha256(destination.read_bytes()).hexdigest()
+    if digest != CUA_SHA256:
+        raise ValueError(f"{destination} has SHA-256 {digest}, not the pinned {CUA_SHA256}; delete it and rerun")
+    return destination
 
 
 def resolve_model(
@@ -133,19 +163,28 @@ def verify_isolation(uid: int | None) -> None:
         raise RuntimeError(f"scored code could read {', '.join(found)}; start the judge with no credential set")
 
 
-def prepare_work(work: Path, uid: int) -> Path:
-    """The work folder, owned by `uid` and not a link, with an empty `out/`: the judge changes modes and writes results
-    there, as root when it runs as root, so a folder another user planted is refused."""
+def run_name(model: str, half: str, seeds: list[int]) -> str:
+    """The folder name of one run: the model (a Hub id or a path, made file-safe), the half and the seeds."""
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", model).strip("_.") or "model"
+    return f"{slug}__{half}__seeds{seeds[0]}-{seeds[-1]}"
+
+
+def prepare_work(work: Path, uid: int, name: str) -> Path:
+    """The run's own empty folder `out/<name>` in the work folder, which `uid` owns and which is not a link: the judge
+    changes modes and writes results there, as root when it runs as root, so a folder another user planted is refused.
+    Earlier runs are kept: a run folder that already holds files is refused, not emptied."""
     if work.is_symlink():
         raise ValueError(f"{work} is a symbolic link; pass a real folder as --work")
     work.mkdir(parents=True, exist_ok=True)
     if work.stat().st_uid != uid:
         raise ValueError(f"{work} belongs to another user; pass an empty --work that uid {uid} owns")
-    out = work / "out"
-    if out.is_symlink():
-        raise ValueError(f"{out} is a symbolic link; remove it")
-    shutil.rmtree(out, ignore_errors=True)
-    out.mkdir()
+    out = work / "out" / name
+    for path in (out.parent, out):
+        if path.is_symlink():
+            raise ValueError(f"{path} is a symbolic link; remove it")
+    if out.is_dir() and any(out.iterdir()):
+        raise ValueError(f"{out} holds an earlier run of the same model, half and seeds; move it away to rerun")
+    out.mkdir(parents=True, exist_ok=True)
     return out
 
 
@@ -170,9 +209,11 @@ def judge_environment(root: Path, *, as_root: bool) -> dict[str, str]:
     return environment
 
 
-def evaluator_arguments(seeds: list[int], half: str, batch_size: int) -> list[str]:
-    """The flags of the stored CUA runs (`_results/rc-next-train/run_modal.sh`), documented condition only."""
+def evaluator_arguments(seeds: list[int], half: str, batch_size: int, data: Path) -> list[str]:
+    """The flags of the stored CUA runs (`_results/rc-next-train/run_modal.sh`), documented condition only, on the
+    pinned base revision and the pinned data file."""
     arguments = [
+        "--model-revision", BASE_REVISION, "--cua-data", str(data),
         "--external-only", "--external", CUA, "--seeds", "0",
         "--max-new-tokens", str(DEFAULT_MAX_NEW_TOKENS), "--temperature", str(DEFAULT_TEMPERATURE),
         "--batch-size", str(batch_size), "--cua-n", str(CUA_ITEMS), "--cua-samples", str(len(seeds)),
@@ -181,9 +222,15 @@ def evaluator_arguments(seeds: list[int], half: str, batch_size: int) -> list[st
     return arguments if half == "all" else [*arguments, "--cua-half", half]
 
 
+def is_stale_unrun(row: dict) -> bool:
+    return row.get("status") == STALE_UNRUN
+
+
 def summarize(rows: Iterable[dict], seeds: list[int], half: str, scorable: int) -> dict:
     """Documented UPass per seed for `half` (and for DEV and TEST apart when `half` is `all`), with the mean and the
-    standard deviation over seeds. Raises unless there is exactly one completion per scorable item and seed."""
+    standard deviation over seeds. As in the evaluator, a `stale_unrun` sample (its stale run timed out or crashed, so
+    UPass is undefined) leaves the denominator; it is counted, and every status is reported. Raises unless there is
+    exactly one completion per scorable item and seed."""
     rows = [row for row in rows if row.get("benchmark") == CUA and row["condition"] == "documented"]
     keys = [(row["id"], row["sample"]) for row in rows]
     items = {item for item, _ in keys}
@@ -206,13 +253,25 @@ def summarize(rows: Iterable[dict], seeds: list[int], half: str, scorable: int) 
         per_seed = {}
         for index, seed in enumerate(seeds):
             sample = [row for row in chosen if row["sample"] == index]
-            passed = sum(bool(row["upass"]) for row in sample)
-            per_seed[str(seed)] = {"upass": passed, "items": len(sample), "rate": round(100 * passed / len(sample), 2)}
+            decided = [row for row in sample if not is_stale_unrun(row)]
+            if not decided:
+                raise ValueError(f"every {name} sample of seed {seed} is stale_unrun, so its UPass is undefined")
+            passed = sum(bool(row["upass"]) for row in decided)
+            per_seed[str(seed)] = {
+                "upass": passed,
+                "items": len(sample),
+                "decided": len(decided),
+                "stale_unrun": len(sample) - len(decided),
+                "rate": round(100 * passed / len(decided), 2),
+            }
         rates = [value["rate"] for value in per_seed.values()]
         halves[name] = {
             "items": len({row["id"] for row in chosen}),
             "upass": sum(value["upass"] for value in per_seed.values()),
             "samples": len(chosen),
+            "decided": sum(value["decided"] for value in per_seed.values()),
+            "stale_unrun": sum(value["stale_unrun"] for value in per_seed.values()),
+            "statuses": dict(sorted(Counter(str(row.get("status", "unrecorded")) for row in chosen).items())),
             "mean_rate": round(statistics.mean(rates), 2),
             "sd_rate": round(statistics.stdev(rates), 2) if len(rates) > 1 else 0.0,
             "per_seed": per_seed,
@@ -241,6 +300,7 @@ def main(
     fetch: Callable[[str, Path], tuple[Path, str] | None] = fetch_adapter,
     verify: Callable[[int | None], None] = verify_isolation,
     euid: Callable[[], int] = lambda: os.geteuid(),
+    get_data: Callable[[Path], Path] = fetch_arena,
 ) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -256,8 +316,9 @@ def main(
         sys.stderr.write(f"ignoring credential variables: {', '.join(sorted(dropped))}\n")
     work = args.work or Path(os.environ.get("HALO_SCRATCH") or "/tmp") / "dop-judge"
     user = euid()
-    out = prepare_work(work, user)
-    adapter, revision = resolve_model(args.model, work / "input" / "adapter", fetch)
+    out = prepare_work(work, user, run_name(args.model, args.half, seeds))
+    adapter, revision = resolve_model(args.model, out / "adapter", fetch)
+    data = get_data(work / "input" / "cua" / CUA_REVISION / DATASET_FILE)
     as_root = user == 0
     environment = judge_environment(work, as_root=as_root)
     if as_root:
@@ -270,7 +331,7 @@ def main(
     command = build_eval_command(
         BASE_MODEL,
         result,
-        evaluator_arguments(seeds, args.half, args.batch_size),
+        evaluator_arguments(seeds, args.half, args.batch_size, data),
         adapter=adapter,
         adapter_label=args.model if adapter is not None else None,
         completions_out=completions,
@@ -279,9 +340,18 @@ def main(
     if code != 0:
         sys.stderr.write(f"the evaluator exited with {code}; see {result}\n")
         return code
-    arena = json.loads(result.read_text(encoding="utf-8"))["external"][CUA]
+    report = json.loads(result.read_text(encoding="utf-8"))
+    if report["settings"].get("model_revision") != BASE_REVISION:
+        sys.stderr.write(
+            f"the evaluator loaded base revision {report['settings'].get('model_revision')}, not {BASE_REVISION}\n"
+        )
+        return 1
+    arena = report["external"][CUA]
     if arena["status"] != "ok":
         sys.stderr.write(f"CodeUpdateArena did not run: {arena['status']}; see {result}\n")
+        return 1
+    if arena["dataset"]["sha256"] != CUA_SHA256:
+        sys.stderr.write(f"the evaluator read data with SHA-256 {arena['dataset']['sha256']}, not {CUA_SHA256}\n")
         return 1
     rows = [json.loads(line) for line in completions.read_text(encoding="utf-8").splitlines() if line.strip()]
     summary = {
@@ -289,6 +359,12 @@ def main(
         "unit": "% of samples",
         "model": args.model,
         "adapter_revision": revision,
+        "pins": {
+            "base_model": BASE_MODEL,
+            "base_revision": BASE_REVISION,
+            "cua_dataset_revision": CUA_REVISION,
+            "cua_sha256": CUA_SHA256,
+        },
         "seeds": seeds,
         "half": args.half,
         "sandbox_users": as_root,
@@ -299,7 +375,8 @@ def main(
         seeds_text = ", ".join(f"seed {seed}: {value['rate']}" for seed, value in values["per_seed"].items())
         sys.stdout.write(
             f"{METRIC} {half.upper()} ({values['items']} items): {values['mean_rate']} +- {values['sd_rate']} "
-            f"({seeds_text}; {values['upass']}/{values['samples']} samples)\n"
+            f"({seeds_text}; {values['upass']}/{values['decided']} decided samples, "
+            f"{values['stale_unrun']} stale_unrun)\n"
         )
     sys.stdout.write(f"summary written to {out / 'summary.json'}\n")
     return 0
