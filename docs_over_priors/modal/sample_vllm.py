@@ -24,20 +24,28 @@ from typing import get_args
 
 import modal
 
+from docs_over_priors.eval.settings import DEFAULT_MAX_NEW_TOKENS, DEFAULT_TEMPERATURE, SAMPLE_SEED
 from docs_over_priors.modal.checkpoints import require_latest_adapter, validate_output_name
 from docs_over_priors.modal.gpu_memory import measure_gpu_memory
 from docs_over_priors.sampling_adapter import load_sampling_adapter, verify_model_revision
+from docs_over_priors.vllm_sampling import (
+    DEFAULT_CHUNK_SIZE,
+    DEFAULT_MODEL_LENGTH,
+    DEFAULT_SAMPLES,
+    MODEL_FILES,
+    MODEL_ID,
+    VLLM_IMAGE,
+    decode_options,
+    engine_options,
+    sample_record,
+)
 
-VLLM_IMAGE = "public.ecr.aws/whitecircle/halo:vllm-0.32.0"
-MODEL_ID = "mistralai/Ministral-3-8B-Instruct-2512-BF16"
 VOLUME_MOUNT = "/mnt/halo"  # a plain str: the client may run on Windows, where Path would mangle it
 CHECKPOINT_MOUNT = "/mnt/halo-training"
 VOLUME_ROOT = Path(VOLUME_MOUNT)
 MODEL_DIR = VOLUME_ROOT / "models" / "ministral3-8b-bf16"
 INPUT_DIR = VOLUME_ROOT / "inputs"
 OUTPUT_DIR = VOLUME_ROOT / "outputs"
-# Mistral-format files only: the repo also ships a 17 GB HF-format copy of the weights that this stage never reads.
-MODEL_FILES = ("params.json", "consolidated.safetensors", "tekken.json", "SYSTEM_PROMPT.txt")
 UNWANTED_DEFAULT_PROMPT_MARKERS = ("Le Chat", "The current date is")
 GPU_POLL_SECONDS = 1.0
 MODAL_DEPS_DIR = "/opt/modal_client_deps"
@@ -65,6 +73,8 @@ image = (
         "docs_over_priors.modal.checkpoints",
         "docs_over_priors.modal.gpu_memory",
         "docs_over_priors.sampling_adapter",
+        "docs_over_priors.vllm_sampling",
+        "docs_over_priors.eval.settings",
     )
 )
 
@@ -83,17 +93,7 @@ checkpoint_volume = modal.Volume.from_name("halo-dop-smoke", version=2).with_mou
 
 
 def engine_kwargs(max_model_len: int, seed: int) -> dict:
-    return {
-        "model": str(MODEL_DIR),
-        "tokenizer_mode": "mistral",
-        "config_format": "mistral",
-        "load_format": "mistral",
-        "dtype": "bfloat16",
-        "max_model_len": max_model_len,
-        "gpu_memory_utilization": 0.9,
-        "limit_mm_per_prompt": {"image": 0},  # text only: skips the vision tower's profiling pass
-        "seed": seed,
-    }
+    return engine_options(str(MODEL_DIR), max_model_len, seed)
 
 
 def read_prompts(path: Path, limit: int) -> list[dict]:
@@ -164,12 +164,12 @@ def sample(
     output_name: str,
     submitted_at: float,
     num_prompts: int = 0,
-    num_samples: int = 4,
-    temperature: float = 0.7,
-    max_tokens: int = 700,
-    max_model_len: int = 4096,
-    chunk_size: int = 512,
-    seed: int = 0,
+    num_samples: int = DEFAULT_SAMPLES,
+    temperature: float = DEFAULT_TEMPERATURE,
+    max_tokens: int = DEFAULT_MAX_NEW_TOKENS,
+    max_model_len: int = DEFAULT_MODEL_LENGTH,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    seed: int = SAMPLE_SEED,
     adapter_run: str = "",
 ) -> dict:
     entered = time.monotonic()
@@ -197,7 +197,7 @@ def sample(
         llm = LLM(**engine_kwargs(max_model_len, seed), **options)
         init_seconds = time.monotonic() - started
 
-        params = SamplingParams(n=num_samples, temperature=temperature, top_p=1.0, max_tokens=max_tokens, seed=seed)
+        params = SamplingParams(**decode_options(num_samples, temperature, max_tokens, seed))
         finish_reasons: Counter = Counter()
         prompt_tokens = completion_tokens = 0
         first_prompt_check: dict = {}
@@ -216,19 +216,11 @@ def sample(
                         "engine_matches_mistral_common": list(outputs[0].prompt_token_ids) == list(expected.tokens),
                     }
                 for row, output in zip(chunk, outputs, strict=True):
-                    if len(output.outputs) != num_samples:
-                        raise RuntimeError(
-                            f"vLLM returned {len(output.outputs)} of {num_samples} samples for {row['id']}"
-                        )
+                    record = sample_record(row["id"], output.outputs, num_samples)
                     prompt_tokens += len(output.prompt_token_ids)
                     for completion in output.outputs:
                         completion_tokens += len(completion.token_ids)
                         finish_reasons[completion.finish_reason] += 1
-                    record = {
-                        "id": row["id"],
-                        "completions": [c.text for c in output.outputs],
-                        "finish_reasons": [c.finish_reason for c in output.outputs],
-                    }
                     sink.write(json.dumps(record) + "\n")
         generate_seconds = time.monotonic() - started
 
@@ -270,12 +262,12 @@ def main(
     input_path: str = "",
     output_name: str = "samples.jsonl",
     num_prompts: int = 0,
-    num_samples: int = 4,
-    temperature: float = 0.7,
-    max_tokens: int = 700,
-    max_model_len: int = 4096,
-    chunk_size: int = 512,
-    seed: int = 0,
+    num_samples: int = DEFAULT_SAMPLES,
+    temperature: float = DEFAULT_TEMPERATURE,
+    max_tokens: int = DEFAULT_MAX_NEW_TOKENS,
+    max_model_len: int = DEFAULT_MODEL_LENGTH,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    seed: int = SAMPLE_SEED,
     adapter_run: str = "",
 ) -> None:
     if stage in STAGES:

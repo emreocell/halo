@@ -68,17 +68,23 @@ def build_eval_command(
     return command
 
 
+def build_training_config(config: Path, dataset: str, output_dir: str, max_steps: int) -> dict:
+    """Bind a recipe to its dataset and output, applying the existing short-run schedule."""
+    values = yaml.safe_load(config.read_text(encoding="utf-8"))
+    values.update(dataset=[dataset], output_dir=output_dir, push_to_hub=False, report_to="none")
+    if max_steps:
+        values.update(
+            max_steps=max_steps,
+            warmup_steps=min(values["warmup_steps"], max(1, max_steps // 10)),
+            save_steps=min(values["save_steps"], max_steps),
+        )
+    return values
+
+
 def load_training_config(root: Path, options: dict, dataset: Path, source: Path | None = None) -> Path:
     package_root = source if source is not None else root / "source"
     config = package_root / "docs_over_priors" / "configs" / f"{options['config_name']}.yaml"
-    values = yaml.safe_load(config.read_text(encoding="utf-8"))
-    values.update(dataset=[str(dataset)], output_dir=str(root / "checkpoints"), push_to_hub=False, report_to="none")
-    if steps := options["max_steps"]:
-        values.update(
-            max_steps=steps,
-            warmup_steps=min(values["warmup_steps"], max(1, steps // 10)),
-            save_steps=min(values["save_steps"], steps),
-        )
+    values = build_training_config(config, str(dataset), str(root / "checkpoints"), options["max_steps"])
     path = root / "train.yaml"
     path.write_text(yaml.safe_dump(values), encoding="utf-8")
     return path
