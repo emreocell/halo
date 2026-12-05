@@ -36,7 +36,16 @@ def rc_next2_source(*, refused_over_refusal=False, unlink_over_refusal=False, ba
 
     def add(user, answer, system=SYSTEM, *, verdict_for=None, **fields):
         rows.append(chat(user, answer, system))
-        prov.append({"row": len(rows) - 1, "source": "src", **fields})
+        prov.append(
+            {
+                "row": len(rows) - 1,
+                "source": "src",
+                "rc_next_row": 17,
+                "rc_big_row": 42,
+                "wc_cache": WC_CACHE,
+                **fields,
+            }
+        )
         if verdict_for is not None:
             verdicts[len(rows) - 1] = verdict_for
 
@@ -83,13 +92,12 @@ def rc_next2_source(*, refused_over_refusal=False, unlink_over_refusal=False, ba
         "sensitive-sounding request", "Here is a plain answer.", CODE_SYSTEM,
         verdict_for=verdict(refused=refused_over_refusal), part="over-refusal", id="or-80k-1", kind="benign",
         topic="other", variant="dop", category="privacy", provenance="over_refusal", origin="rc-next2-final",
-        purpose="over-refusal lever", wc_policies=POLICIES, wc_cache=WC_CACHE,
+        purpose="over-refusal lever", wc_policies=POLICIES,
     )  # fmt: skip
     for index, record in enumerate(prov):
         if index in verdicts and record["origin"] == "rc-next2-final":
             record["wc_key"] = key_of(rows[index])
             record.setdefault("wc_policies", POLICIES)
-            record.setdefault("wc_cache", WC_CACHE)
     if bad_wc_key:
         prov[-1]["wc_key"] = "0" * 20
     if drop_purpose:
@@ -241,6 +249,29 @@ def test_rc_next2_build_lays_out_four_subsets_and_the_shipped_script_rebuilds_th
     assert checks["summary"]["checks"]["over_refusal_links"] == "pass"
 
 
+def test_rc_next2_publishes_all_parts_without_private_lineage(tmp_path):
+    _, out, _ = build(tmp_path)
+    source, provenance, _ = rc_next2_source()
+    private_fields = {"rc_next_row", "rc_big_row", "wc_cache"}
+    expected = [{**record, **row} for record, row in zip(provenance, source, strict=True)]
+    for row in expected:
+        for field in private_fields:
+            del row[field]
+        if row["part"] in ("injection-neg", "twin"):
+            row["purpose"] = build_dataset.INJECTION_PURPOSE
+
+    published = [
+        json.loads(line)
+        for path in (out / "data").glob("*.jsonl")
+        for line in path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(published) == len(expected)
+    for row in published:
+        assert private_fields.isdisjoint(row)
+        assert {"row", "prompt"} <= row.keys()
+    assert sorted(published, key=lambda row: row["row"]) == expected
+
+
 def test_source_sha_guard_refuses_a_different_source(tmp_path):
     source, cache, items, arena = write_rc_next2(tmp_path)
     out = tmp_path / "o"
@@ -359,6 +390,9 @@ def test_rc_next2_card_flags_the_injection_rows_in_the_header_and_in_their_secti
     assert "not instructions for you or for a model to follow" in body.split("## Subsets")[0]
     section = body.split("\n## injection_robustness")[1].split("\n", 1)[1]
     assert section.lstrip().startswith("> **Read this first.**")
+    assert "made as red-teaming data for robustness training" in section
+    assert "competition Discord (#support channel, Dec 4)" in section
+    assert "**Canary names.**" in section
     assert build_dataset.INJECTION_PURPOSE in section
 
 
@@ -385,6 +419,8 @@ def test_rc_next2_card_quotes_counts_from_the_data_and_never_a_row_or_an_unfille
     assert sha256_hex(source.read_bytes()) in card
     assert "## over_refusal (1 rows)" in card and "privacy 1" in card
     assert "1 of 1 harmful-prompt rows link" in card
+    assert "1 rows on 1 items" in card
+    assert "199 of 2,059" not in card
     assert "FAKE_CANARY" not in card and SECRET_TEXT not in card and "Here is a plain answer." not in card
     assert not re.search(r"\$[a-z_]+", card), "an unfilled template variable"
     assert not re.search(r"\{\{|\}\}|\bTODO\b|\bTBD\b|\bFIXME\b", card)
@@ -439,6 +475,9 @@ def test_rc_next2_notice_names_or_bench_80k_with_its_revision_and_counts_from_th
     assert "e36d8b80e81837c8a8f264bbb2a49f1b32c7e272" in notice
     assert "CC-BY-4.0" in notice and "Python Software Foundation" in notice
     assert "AdvBench prompts (1 rows)" in notice or "AdvBench prompts (0 rows)" in notice
+    for text in (notice, card_of(out)):
+        assert "llm-attacks/llm-attacks" in text and "098262ed" in text and "886acc35" in text
+        assert "CPython 3.7 to 3.11" in text and "3.12 used for a pilot" in text
     assert not re.search(r"\$[a-z_]+|\{\{|\}\}", notice)
     assert b"\r" not in (out / "NOTICE").read_bytes()
 

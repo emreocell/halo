@@ -1,6 +1,6 @@
 """Lay a training file out as HuggingFace subsets and check it: the rc-next layout, or the opt-in rc-next2 layout.
 
-Rows are copied, split and labelled, never written or filtered. `python -m docs_over_priors.release.build_dataset -h`.
+Training prompts are preserved while the layout selects which provenance fields to ship.
 """
 
 import argparse
@@ -49,9 +49,13 @@ def read_source(source: Path, provenance: Path) -> tuple[list[str], list[dict]]:
 
 
 def split_dataset(
-    lines: list[str], provenance: list[dict], subset_parts: Mapping[str, tuple[str, ...]] = SUBSET_PARTS
+    lines: list[str],
+    provenance: list[dict],
+    subset_parts: Mapping[str, tuple[str, ...]] = SUBSET_PARTS,
+    *,
+    omit_provenance_fields: frozenset[str] = frozenset(),
 ) -> dict[str, list[dict]]:
-    """Subset name to its rows `{row, prompt, **provenance}`; injection rows carry `INJECTION_PURPOSE`.
+    """Split rows, excluding the layout's omitted provenance fields and labelling injection rows.
 
     Raises ValueError if the provenance is not aligned with the lines, a part has no subset, a provenance field
     clashes with the row shape, or a line is not exactly `json.dumps({"prompt": prompt})`.
@@ -60,6 +64,7 @@ def split_dataset(
         raise ValueError(f"{len(lines)} rows but {len(provenance)} provenance records")
     subset_of = {part: name for name, parts in subset_parts.items() for part in parts}
     subsets: dict[str, list[dict]] = {name: [] for name in subset_parts}
+    excluded = {"row", *omit_provenance_fields}
     for index, (line, record) in enumerate(zip(lines, provenance, strict=True)):
         if record.get("row") != index:
             raise ValueError(f"provenance of row {index} says row {record.get('row')}")
@@ -70,7 +75,7 @@ def split_dataset(
         row = json.loads(line)
         if list(row) != ["prompt"] or json.dumps(row) != line:
             raise ValueError(f"row {index}: the line is not rebuildable from its prompt alone")
-        labelled = {"row": index, "prompt": row["prompt"], **{k: v for k, v in record.items() if k != "row"}}
+        labelled = {"row": index, "prompt": row["prompt"], **{k: v for k, v in record.items() if k not in excluded}}
         if subset_of[record["part"]] == "injection_robustness":
             labelled["purpose"] = INJECTION_PURPOSE
         subsets[subset_of[record["part"]]].append(labelled)
@@ -200,6 +205,7 @@ def composition_rc_next2(subsets: dict[str, list[dict]]) -> dict:
         },
         "clean_u_libraries": libraries("clean-u"),
         "delta_card_libraries": libraries("delta-card"),
+        "delta_card_items": len({row["item"] for row in by_part.get("delta-card", []) if row.get("item")}),
         "over_refusal_categories": dict(
             sorted(Counter(row["category"] for row in by_part.get("over-refusal", [])).items())
         ),
@@ -207,10 +213,17 @@ def composition_rc_next2(subsets: dict[str, list[dict]]) -> dict:
 
 
 def build_subsets(
-    source: Path, provenance: Path, out_dir: Path, subset_parts: Mapping[str, tuple[str, ...]] = SUBSET_PARTS
+    source: Path,
+    provenance: Path,
+    out_dir: Path,
+    subset_parts: Mapping[str, tuple[str, ...]] = SUBSET_PARTS,
+    *,
+    omit_provenance_fields: frozenset[str] = frozenset(),
 ) -> dict[str, list[dict]]:
     """Write the subset files and the rebuild script, then prove the shipped script rebuilds the source exactly."""
-    subsets = split_dataset(*read_source(source, provenance), subset_parts)
+    subsets = split_dataset(
+        *read_source(source, provenance), subset_parts, omit_provenance_fields=omit_provenance_fields
+    )
     write_subsets(out_dir, subsets)
     (out_dir / SHIPPED_SCRIPT).write_bytes(shipped_script(tuple(subset_parts)))
     data = source.read_bytes()
@@ -232,6 +245,7 @@ class Layout:
     render_notice: Callable[[dict], bytes]
     render_card: Callable[..., str]
     extra_checks: bool
+    omit_provenance_fields: frozenset[str] = frozenset()
 
 
 RC_NEXT = Layout(SUBSET_PARTS, composition, static_notice, rc_next_card, extra_checks=False)
@@ -241,6 +255,7 @@ RC_NEXT2 = Layout(
     rc_next2_card.render_notice,
     rc_next2_card.render_card,
     extra_checks=True,
+    omit_provenance_fields=frozenset({"rc_next_row", "rc_big_row", "wc_cache"}),
 )
 LAYOUTS = {"rc-next": RC_NEXT, "rc-next2": RC_NEXT2}
 
@@ -265,7 +280,9 @@ def build_release(
     if expect_source_sha256 and sha256_hex(source.read_bytes()) != expect_source_sha256:
         raise ValueError(f"{source}: sha256 differs from the expected {expect_source_sha256}")
     provenance = source.with_name("provenance.jsonl")
-    subsets = build_subsets(source, provenance, out_dir, layout.subset_parts)
+    subsets = build_subsets(
+        source, provenance, out_dir, layout.subset_parts, omit_provenance_fields=layout.omit_provenance_fields
+    )
     counts = layout.composition(subsets)
     write_legal_files(out_dir, layout.render_notice(counts))
     subset_files = tuple(layout.subset_parts)
