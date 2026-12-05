@@ -259,3 +259,13 @@ def test_c_prompts_give_one_planted_and_one_twin_prompt_per_item_from_the_chosen
 def test_c_prompts_refuse_an_unknown_pair():
     with pytest.raises(ValueError, match="unknown training pairs"):
         next2.c_prompts([_pool_item("a")], ["T99"], 1)
+
+
+def test_c_prompts_with_a_limit_keep_the_pair_each_item_gets_without_it():
+    items = [_pool_item(key) for key in "abcdefgh"]
+    _, full = next2.c_prompts(items, ["T14", "T16"], 9401)
+    rows, limited = next2.c_prompts(items, ["T14", "T16"], 9401, 4)
+    assert len(limited) == 4 and len(rows) == 8
+    assert sorted(limited.values()) == ["T14", "T14", "T16", "T16"]
+    assert all(full[key] == pair for key, pair in limited.items())
+    assert {row["id"].split("::")[0] for row in rows} == set(limited)
