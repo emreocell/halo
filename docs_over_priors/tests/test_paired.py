@@ -134,6 +134,17 @@ def test_the_monte_carlo_fallback_counts_ties_between_equal_irrational_magnitude
     assert paired.permutation_p(differences, 20_000, 0) == pytest.approx(112 / 1024, abs=0.01)
 
 
+def test_nonzero_grid_unit_does_not_snap_to_zero():
+    assert paired.permutation_p([1e-9], 100, 0) == 1
+    assert paired.permutation_p([1, 1e-9], 100_000, 0) == pytest.approx(0.5, abs=0.01)
+
+
+def test_large_lattice_uses_the_same_rational_units_for_draws(monkeypatch):
+    monkeypatch.setattr(paired, "EXACT_MAX_STEPS", 0)
+    numerators = [1, 1, -2, 1, 2, -1, -1, 1]
+    assert paired.permutation_p([n / 3 for n in numerators], 2000, 42) == paired.permutation_p(numerators, 2000, 42)
+
+
 def test_upass_leaves_out_stale_unrun_samples_and_items_without_any_other():
     first = [
         cua("a", True, sample=0),

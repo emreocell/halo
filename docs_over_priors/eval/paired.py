@@ -129,10 +129,10 @@ def exact_binomial_p(wins: int, losses: int) -> float:
 
 def _on_lattice(units: list[int]) -> list[int] | None:
     """Nonzero grid values as signed integers on their coarsest common rational step (thirds, sixths, tenths...), or
-    None when one of them lies over a grid unit from every fraction with denominator up to EXACT_MAX_DENOMINATOR."""
+    None when a fraction with denominator up to EXACT_MAX_DENOMINATOR cannot reproduce the rounded value."""
     scale = 10**MAGNITUDE_DIGITS
     steps = [Fraction(unit, scale).limit_denominator(EXACT_MAX_DENOMINATOR) for unit in units]
-    if any(abs(step * scale - unit) > 1 for step, unit in zip(steps, units, strict=True)):
+    if any(round(step * scale) != unit for step, unit in zip(steps, units, strict=True)):
         return None
     denominator = math.lcm(*(step.denominator for step in steps))
     integers = [int(step * denominator) for step in steps]
@@ -170,8 +170,9 @@ def sign_flip_test(differences: list[float], resamples: int, seed: int) -> tuple
     tail = None if lattice is None else _exact_tail(lattice)
     if tail is not None:
         return float(tail), "exact"
-    magnitudes = Counter(abs(unit) for unit in units)
-    observed = abs(sum(units))
+    values = units if lattice is None else lattice
+    magnitudes = Counter(abs(value) for value in values)
+    observed = abs(sum(values))
     rng = random.Random(seed)
     hits = 0
     for _ in range(resamples):
