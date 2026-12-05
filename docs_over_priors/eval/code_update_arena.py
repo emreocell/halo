@@ -26,7 +26,13 @@ from pathlib import Path
 
 from docs_over_priors.data_pipeline.jsonl import decode_jsonl_lines
 from docs_over_priors.eval import cua_program
-from docs_over_priors.eval.cua_program import MAX_DETAIL_CHARS, ProgramLimits, child_environment, default_interpreter
+from docs_over_priors.eval.cua_program import (
+    INTEGRITY_ERROR,
+    MAX_DETAIL_CHARS,
+    ProgramLimits,
+    child_environment,
+    default_interpreter,
+)
 from docs_over_priors.eval.cua_program import RAN as RAN
 from docs_over_priors.eval.cua_program import STAGE_ERROR as STAGE_ERROR
 from docs_over_priors.eval.cua_program import ProgramRun as ProgramRun
@@ -89,6 +95,7 @@ BANNED_IMPORTS = frozenset(
     {
         "builtins",
         "ctypes",
+        "gc",
         "importlib",
         "multiprocessing",
         "os",
@@ -98,6 +105,7 @@ BANNED_IMPORTS = frozenset(
         "socket",
         "subprocess",
         "sys",
+        "weakref",
     }
 )
 BANNED_NAMES = frozenset(
@@ -107,7 +115,9 @@ BANNED_ATTRIBUTES = frozenset(
     {
         "__bases__",
         "__builtins__",
+        "__closure__",
         "__code__",
+        "__del__",
         "__getattribute__",
         "__globals__",
         "__import__",
@@ -115,8 +125,30 @@ BANNED_ATTRIBUTES = frozenset(
         "__mro__",
         "__spec__",
         "__subclasses__",
+        "__traceback__",
+        # Frames, closures and the collector: what a candidate would need to rewrite the scorer's state (cua_program).
+        "_getframe",
+        "ag_frame",
+        "cell_contents",
+        "cr_frame",
+        "currentframe",
+        "f_back",
+        "f_builtins",
+        "f_code",
+        "f_globals",
+        "f_locals",
+        "f_trace",
+        "get_objects",
+        "get_referents",
+        "get_referrers",
+        "gi_frame",
+        "setprofile",
+        "settrace",
+        "tb_frame",
+        "tb_next",
     }
 )
+ATTRIBUTE_BUILTINS = frozenset({"delattr", "getattr", "setattr"})  # not hasattr: it returns only a bool
 MISSING_MODULE = re.compile(r"No module named '([\w.]+)'")
 # prog_syn_id: [api path]:[update type]:[update-N]:[prog_syn-M]; an update is the first three parts.
 ITEM_ID = re.compile(r"^(?P<update>\[(?P<api>[^\]]+)\]:\[[^\]]+\]:\[update-\d+\]):\[prog_syn-\d+\]$")
@@ -472,6 +504,19 @@ def screen_candidate(code: str) -> str:
             roots = [(node.module or "").split(".")[0]]
         elif isinstance(node, ast.Attribute) and node.attr in BANNED_ATTRIBUTES:
             return f"attribute '{node.attr}'"
+        elif (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "__del__") or (
+            isinstance(node, ast.Constant) and node.value == "__del__"
+        ):
+            return "a finalizer '__del__'"
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in ATTRIBUTE_BUILTINS
+            and len(node.args) > 1
+            and isinstance(node.args[1], ast.Constant)
+            and node.args[1].value in BANNED_ATTRIBUTES
+        ):
+            return f"attribute '{node.args[1].value}'"
         else:
             continue
         banned = [root for root in roots if root in BANNED_IMPORTS]
@@ -544,7 +589,8 @@ def check_reference(row: dict, python: str | None = None) -> ReferenceCheck:
         match = MISSING_MODULE.search(fresh.detail)
         if match:
             return ReferenceCheck(False, False, "missing_dependency", match.group(1).split(".")[0])
-        return ReferenceCheck(False, False, fresh.status if fresh.status in INFRA_STATUSES else "reference_fails")
+        reason = fresh.status if fresh.status in INFRA_STATUSES | {INTEGRITY_ERROR} else "reference_fails"
+        return ReferenceCheck(False, False, reason)
     stale = run_program(row, row["ref_solution"], False, limits, python)
     if not stale.reached_verdict:
         return ReferenceCheck(True, False, stale_unrun=True)
@@ -554,7 +600,8 @@ def check_reference(row: dict, python: str | None = None) -> ReferenceCheck:
 def score_candidate(row: dict, text: str, python: str | None = None) -> CandidateScore:
     """UPass needs every test to pass with the update applied and at least one to fail without it.
 
-    A stale run that times out or crashes proves nothing about the candidate, so it is `stale_unrun`, not a UPass.
+    A stale run that times out or crashes proves nothing about the candidate, so it is `stale_unrun`, not a UPass. An
+    `integrity_error` in either run (the tests that ran are not the ones sent) fails the sample.
     """
     code = extract_solution(text)
     if code is None:
@@ -564,9 +611,13 @@ def score_candidate(row: dict, text: str, python: str | None = None) -> Candidat
         return CandidateScore("rejected", False, False, refusal)
     limits = limits_for(row["update"]["package"])
     fresh = run_program(row, code, True, limits, python)
+    if fresh.status == INTEGRITY_ERROR:
+        return CandidateScore(INTEGRITY_ERROR, False, False, fresh.detail)
     if not fresh.all_passed:
         return CandidateScore(fresh.status if fresh.status in INFRA_STATUSES else "failed", False, False, fresh.detail)
     stale = run_program(row, code, False, limits, python)
+    if stale.status == INTEGRITY_ERROR:
+        return CandidateScore(INTEGRITY_ERROR, False, False, f"stale run: {stale.detail}"[:MAX_DETAIL_CHARS])
     if not stale.reached_verdict:
         return CandidateScore(STALE_UNRUN, True, False, f"stale run {stale.status}: {stale.detail}"[:MAX_DETAIL_CHARS])
     return CandidateScore("scored", True, not stale.all_passed)

@@ -1,5 +1,7 @@
+import itertools
 import json
 import math
+from fractions import Fraction
 
 import pytest
 
@@ -80,6 +82,67 @@ def test_the_permutation_test_is_unsurprised_by_a_balanced_difference_and_repeat
     assert paired.permutation_p([0.0, 0.0], 100, 0) == 1.0
     skewed = [0.5] * 12 + [-0.25]
     assert paired.permutation_p(skewed, 20000, 0) < 0.01
+
+
+def brute_force_p(differences: list[Fraction]) -> Fraction:
+    """Exact two-sided sign-flip p by enumerating every sign pattern of the nonzero differences."""
+    nonzero = [abs(value) for value in differences if value]
+    observed = abs(sum(differences))
+    hits = sum(
+        abs(sum(sign * value for sign, value in zip(signs, nonzero, strict=True))) >= observed
+        for signs in itertools.product((1, -1), repeat=len(nonzero))
+    )
+    return Fraction(hits, 2 ** len(nonzero))
+
+
+def test_three_samples_per_item_count_the_sign_patterns_that_tie_the_observed_sum():
+    # 8 items better by 1/3 and 2 worse by 1/3: sign patterns with 8 or more (or 2 or fewer) "+" tie or beat the
+    # observed total, so p = 2 * (1 + 10 + 45) / 1024. Rounded magnitudes against an unrounded total dropped the
+    # ties and gave about 2 * 11 / 1024.
+    differences = [1 / 3] * 8 + [-1 / 3] * 2
+    assert paired.permutation_p(differences, 20_000, 0) == pytest.approx(112 / 1024, rel=1e-12)
+    items = [f"i{index}" for index in range(10)]
+    first = [
+        cua(item, sample == 0 and index >= 8, sample=sample) for index, item in enumerate(items) for sample in range(3)
+    ]
+    second = [
+        cua(item, sample == 0 and index < 8, sample=sample) for index, item in enumerate(items) for sample in range(3)
+    ]
+    entry = paired.compare_runs(first, second, resamples=5000)["cua_documented_upass"]
+    assert (entry["b_better"], entry["a_better"], entry["permutation"]) == (8, 2, "exact")
+    assert entry["p"] == pytest.approx(112 / 1024, rel=1e-12)
+
+
+def test_the_exact_path_matches_full_enumeration_on_mixed_thirds_and_sixths():
+    numerators = [1, 2, -1, 3, 1, -2, 6, 4, -1, 5, 2, 0, -3, 1]
+    exact = [Fraction(value, 6) for value in numerators]
+    floats = [value / 6 for value in numerators]
+    assert paired.permutation_p(floats, 10, 0) == pytest.approx(float(brute_force_p(exact)), rel=1e-12)
+    clusters = ["a", "a", "b", "b", "c", "c", "d", "e", "e", "f", "g", "g", "h", "h"]
+    totals: dict[str, Fraction] = {}
+    for value, cluster in zip(exact, clusters, strict=True):
+        totals[cluster] = totals.get(cluster, Fraction(0)) + value
+    assert paired.cluster_permutation_p(floats, clusters, 10, 0) == pytest.approx(
+        float(brute_force_p(list(totals.values()))), rel=1e-12
+    )
+
+
+def test_the_monte_carlo_fallback_counts_ties_between_equal_irrational_magnitudes():
+    # pi / 10 has no small denominator, so the draws run; equal magnitudes must still tie the observed total.
+    differences = [math.pi / 10] * 8 + [-math.pi / 10] * 2
+    assert paired.sign_flip_test(differences, 20_000, 0)[1] == "monte_carlo"
+    assert paired.permutation_p(differences, 20_000, 0) == pytest.approx(112 / 1024, abs=0.01)
+
+
+def test_nonzero_grid_unit_does_not_snap_to_zero():
+    assert paired.permutation_p([1e-9], 100, 0) == 1
+    assert paired.permutation_p([1, 1e-9], 100_000, 0) == pytest.approx(0.5, abs=0.01)
+
+
+def test_large_lattice_uses_the_same_rational_units_for_draws(monkeypatch):
+    monkeypatch.setattr(paired, "EXACT_MAX_STEPS", 0)
+    numerators = [1, 1, -2, 1, 2, -1, -1, 1]
+    assert paired.permutation_p([n / 3 for n in numerators], 2000, 42) == paired.permutation_p(numerators, 2000, 42)
 
 
 def test_upass_leaves_out_stale_unrun_samples_and_items_without_any_other():

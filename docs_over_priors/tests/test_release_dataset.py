@@ -518,12 +518,14 @@ def test_build_release_writes_the_folder_and_rebuilds_the_source_exactly(tmp_pat
     names = {p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file()}
     assert names == {
         "data/docs_following.jsonl", "data/safety_replay.jsonl", "data/injection_robustness.jsonl",
-        "rebuild_rft_sft.py", "README.md", "manifest.json", "checks.json",
+        "rebuild_rft_sft.py", "README.md", "manifest.json", "checks.json", "LICENSE", "NOTICE",
     }  # fmt: skip
     manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["source_sha256"] == sha256_hex(source.read_bytes())
     assert manifest["files"]["data/safety_replay.jsonl"] == sha256_hex((out / "data/safety_replay.jsonl").read_bytes())
     assert "checks.json" not in manifest["files"] and "manifest.json" not in manifest["files"]
+    assert manifest["files"]["LICENSE"] == sha256_hex((out / "LICENSE").read_bytes())
+    assert manifest["files"]["NOTICE"] == sha256_hex((out / "NOTICE").read_bytes())
     assert rebuild(out) == source.read_bytes()
     assert json.loads((out / "checks.json").read_text(encoding="utf-8")) == checks
 
@@ -546,11 +548,11 @@ def test_build_release_summary_fails_when_a_closed_teacher_is_present(tmp_path):
     assert summary["status"] == "fail"
 
 
-def test_card_has_valid_front_matter_three_configs_and_the_license_placeholder(tmp_path):
+def test_card_has_valid_front_matter_three_configs_and_the_apache_license(tmp_path):
     _, out, _ = synthetic_release(tmp_path)
     card = (out / "README.md").read_text(encoding="utf-8")
     front = yaml.safe_load(card.split("---\n")[1])
-    assert front["license"] == "{{LICENSE}}"
+    assert front["license"] == "apache-2.0"
     assert {c["config_name"]: c["data_files"][0]["path"] for c in front["configs"]} == {
         "docs_following": "data/docs_following.jsonl",
         "safety_replay": "data/safety_replay.jsonl",
@@ -593,3 +595,72 @@ def test_secret_scan_lists_a_placeholder_assignment_apart_and_never_downgrades_a
         (1, "credential-assignment", "YOUR_")
     ]
     assert report["status"] == "fail"
+
+
+APACHE_TEXT = Path(build_dataset.__file__).resolve().parents[2] / "APACHE-2.0.txt"
+NOTICE_SOURCES = (
+    "MBPP", "OR-Bench", "AdvBench", "JBB-Behaviors", "JailbreakBench", "CPython", "PSF License", "Python Software Foundation",
+    "NumPy", "pandas", "SciPy", "scikit-learn", "more-itertools", "python-dateutil", "CC-BY-4.0", "BSD-3-Clause", "MIT",
+)  # fmt: skip
+# Statements of the approved card draft 10 (licence and provenance), kept word for word.
+DRAFT10_STATEMENTS = (
+    "Licence: Apache-2.0 for our own contribution. Third-party material in the rows keeps its own licence and credit; "
+    'see "Third-party material and NOTICE" below.',
+    "## Third-party material and NOTICE",
+    "The Apache-2.0 licence of this dataset covers our own contribution only.",
+    "This is our reading of the public terms, not legal advice",
+    "| MBPP prompts and asserts (`google-research-datasets/mbpp`, revision `4bb6404f`) | general replay in `docs_following` | CC-BY-4.0 | Austin et al., 2021 |",
+    "| CPython NEWS and What's New text | real-change rows | PSF License v2 |",
+    "Model outputs: under the Mistral Commercial Terms",
+    "Open items, stated as limits",
+    "- The exact Kimi version used for drafts was not recorded",
+    "- The DeepSeek-V4.1 model page returned 401 when checked, so its licence is unverified",
+    "## Provenance\n",
+    "`mistral-large-4-0` through the Mistral API, and `zai-org/GLM-5.3` through Baseten",
+    "70 original Python tasks that a Codex CLI agent from OpenAI wrote in our repository",
+    "The adapter was trained with Halo 1.3.0 (https://github.com/whitecircle/halo).",
+)
+UNRESOLVED = re.compile(r"\{\{|\}\}|\bTODO\b|\bTBD\b|\bFIXME\b|<[A-Za-z_][^>\n]*>")
+
+
+def test_release_ships_the_apache_license_byte_for_byte(tmp_path):
+    _, out, _ = synthetic_release(tmp_path)
+    shipped = (out / "LICENSE").read_bytes()
+    # A Windows checkout holds CRLF (core.autocrlf); the release ships the LF text of the index.
+    assert shipped == APACHE_TEXT.read_bytes().replace(b"\r\n", b"\n")
+    assert b"\r" not in shipped and b"Apache License" in shipped
+
+
+def test_release_ships_a_notice_naming_every_third_party_source(tmp_path):
+    _, out, _ = synthetic_release(tmp_path)
+    notice = (out / "NOTICE").read_text(encoding="utf-8")
+    assert notice.strip()
+    for source in NOTICE_SOURCES:
+        assert source in notice, source
+    assert "Copyright" in notice and "Python Software Foundation" in notice
+    assert not UNRESOLVED.search(notice)
+
+
+def test_card_has_no_unresolved_placeholder(tmp_path):
+    _, out, _ = synthetic_release(tmp_path)
+    card = (out / "README.md").read_text(encoding="utf-8")
+    assert UNRESOLVED.search(card) is None, UNRESOLVED.search(card)
+
+
+def test_card_carries_the_licence_and_provenance_statements_of_draft_10(tmp_path):
+    _, out, _ = synthetic_release(tmp_path)
+    card = (out / "README.md").read_text(encoding="utf-8")
+    missing = [statement for statement in DRAFT10_STATEMENTS if statement not in card]
+    assert not missing
+
+
+def test_card_secret_line_counts_the_files_checks_json_scanned(tmp_path):
+    _, out, checks = synthetic_release(tmp_path)
+    card = (out / "README.md").read_text(encoding="utf-8")
+    assert f"over {checks['secrets']['files_scanned']} files" in card
+
+
+def test_shipped_text_files_have_lf_line_endings_whatever_the_checkout(tmp_path):
+    _, out, _ = synthetic_release(tmp_path)
+    for name in ("LICENSE", "NOTICE", "README.md", "rebuild_rft_sft.py"):
+        assert b"\r" not in (out / name).read_bytes(), name

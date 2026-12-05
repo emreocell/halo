@@ -3,7 +3,8 @@
     python -m docs_over_priors.eval.paired --a base.jsonl --b tuned.jsonl
 
 The difference is b minus a. With one sample per item, binary metrics use exact McNemar and other scores use an
-exact sign test. With several samples, a sign test and sign-flip permutation test use the per-item means.
+exact sign test. With several samples, a sign test and sign-flip permutation test use the per-item means; the
+permutation p is exact (every sign pattern counted) when those means are fractions with a small denominator.
 `--clusters` adds, for CodeUpdateArena, sign-flip p-values over API and update clusters (items sharing one API or one
 update are not independent); `--half dev|test` keeps only that half of CodeUpdateArena.
 """
@@ -16,6 +17,7 @@ import statistics
 import sys
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping
+from fractions import Fraction
 from pathlib import Path
 
 from docs_over_priors.catalog.in_place import MODULE
@@ -37,8 +39,13 @@ PASS_BENCHMARKS = (
     gsm8k.NAME,
     faithqa.NAME,
 )
-# Float noise between equal per-item means must not split one magnitude into two.
+# Differences are compared on an integer grid of 10**-MAGNITUDE_DIGITS, so float noise between equal per-item means
+# neither splits one magnitude in two nor drops a sign pattern that ties the observed sum.
 MAGNITUDE_DIGITS = 9
+# The sign-flip p is exact when every difference is a fraction with at most this denominator (lcm of 1..10 samples)
+# and the dynamic programme over reachable sums stays under this many steps; otherwise it is drawn.
+EXACT_MAX_DENOMINATOR = 2520
+EXACT_MAX_STEPS = 20_000_000
 
 # metric name -> item key -> one value per sample
 Metrics = dict[str, dict[tuple, list[float]]]
@@ -120,26 +127,75 @@ def exact_binomial_p(wins: int, losses: int) -> float:
     return min(1.0, 2 * tail / 2**total)
 
 
-def permutation_p(differences: list[float], resamples: int, seed: int) -> float:
-    """Sign-flip permutation p of the mean difference; ties between magnitudes are drawn together, bit-counted."""
-    magnitudes = Counter(round(abs(value), MAGNITUDE_DIGITS) for value in differences if value)
-    if not magnitudes:
-        return 1.0
-    observed = abs(sum(differences))
+def _on_lattice(units: list[int]) -> list[int] | None:
+    """Nonzero grid values as signed integers on their coarsest common rational step (thirds, sixths, tenths...), or
+    None when a fraction with denominator up to EXACT_MAX_DENOMINATOR cannot reproduce the rounded value."""
+    scale = 10**MAGNITUDE_DIGITS
+    steps = [Fraction(unit, scale).limit_denominator(EXACT_MAX_DENOMINATOR) for unit in units]
+    if any(round(step * scale) != unit for step, unit in zip(steps, units, strict=True)):
+        return None
+    denominator = math.lcm(*(step.denominator for step in steps))
+    integers = [int(step * denominator) for step in steps]
+    divisor = math.gcd(*integers)
+    return [value // divisor for value in integers]
+
+
+def _exact_tail(values: list[int]) -> Fraction | None:
+    """Share of the 2**n sign patterns of `values` whose |sum| reaches the observed |sum|, by a dynamic programme over
+    the reachable sums; None when that programme would exceed EXACT_MAX_STEPS."""
+    magnitudes = Counter(abs(value) for value in values)
+    width = 2 * sum(abs(value) for value in values) + 1
+    if width * sum(count + 1 for count in magnitudes.values()) > EXACT_MAX_STEPS:
+        return None
+    counts = {0: 1}
+    for size, count in magnitudes.items():
+        weights = {size * (2 * plus - count): math.comb(count, plus) for plus in range(count + 1)}
+        merged: dict[int, int] = defaultdict(int)
+        for total, ways in counts.items():
+            for shift, weight in weights.items():
+                merged[total + shift] += ways * weight
+        counts = merged
+    observed = abs(sum(values))
+    return Fraction(sum(ways for total, ways in counts.items() if abs(total) >= observed), 2 ** len(values))
+
+
+def sign_flip_test(differences: list[float], resamples: int, seed: int) -> tuple[float, str]:
+    """Two-sided sign-flip p of the summed differences and how it was found: "exact" over every sign pattern when the
+    differences sit on a small rational lattice, else "monte_carlo" over `resamples` seeded draws (ties counted, as
+    observed and flipped sums share one integer grid)."""
+    units = [unit for unit in (round(value * 10**MAGNITUDE_DIGITS) for value in differences) if unit]
+    if not units:
+        return 1.0, "exact"
+    lattice = _on_lattice(units)
+    tail = None if lattice is None else _exact_tail(lattice)
+    if tail is not None:
+        return float(tail), "exact"
+    values = units if lattice is None else lattice
+    magnitudes = Counter(abs(value) for value in values)
+    observed = abs(sum(values))
     rng = random.Random(seed)
     hits = 0
     for _ in range(resamples):
         flipped = sum(size * (2 * rng.getrandbits(count).bit_count() - count) for size, count in magnitudes.items())
-        hits += abs(flipped) >= observed - 1e-9
-    return (hits + 1) / (resamples + 1)
+        hits += abs(flipped) >= observed
+    return (hits + 1) / (resamples + 1), "monte_carlo"
+
+
+def permutation_p(differences: list[float], resamples: int, seed: int) -> float:
+    """Two-sided sign-flip p of the mean difference (see `sign_flip_test`)."""
+    return sign_flip_test(differences, resamples, seed)[0]
+
+
+def _cluster_totals(differences: list[float], clusters: list[str]) -> list[float]:
+    totals: dict[str, float] = defaultdict(float)
+    for difference, cluster in zip(differences, clusters, strict=True):
+        totals[cluster] += difference
+    return list(totals.values())
 
 
 def cluster_permutation_p(differences: list[float], clusters: list[str], resamples: int, seed: int) -> float:
     """Sign-flip permutation p of the mean difference, flipping each cluster's items together."""
-    totals: dict[str, float] = defaultdict(float)
-    for difference, cluster in zip(differences, clusters, strict=True):
-        totals[cluster] += difference
-    return permutation_p(list(totals.values()), resamples, seed)
+    return permutation_p(_cluster_totals(differences, clusters), resamples, seed)
 
 
 def compare_metric(
@@ -181,20 +237,20 @@ def compare_metric(
     if samples_a == samples_b == 1:
         result |= {"test": "mcnemar_exact" if binary else "sign_exact", "p": exact_binomial_p(wins, losses)}
     elif keys:
+        p, method = sign_flip_test(differences, resamples, seed)
         result |= {
             "test": "sign_and_permutation",
-            "p": permutation_p(differences, resamples, seed),
+            "p": p,
             "sign_p": exact_binomial_p(wins, losses),
+            "permutation": method,
             "permutation_resamples": resamples,
         }
     if clusterings and keys:
         result["cluster_p"] = {}
         for level, cluster_of in clusterings.items():
             clusters = [cluster_of(key) for key in keys]
-            result["cluster_p"][level] = {
-                "clusters": len(set(clusters)),
-                "p": cluster_permutation_p(differences, clusters, resamples, seed),
-            }
+            p, method = sign_flip_test(_cluster_totals(differences, clusters), resamples, seed)
+            result["cluster_p"][level] = {"clusters": len(set(clusters)), "p": p, "permutation": method}
     return result
 
 
