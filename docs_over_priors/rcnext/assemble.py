@@ -40,16 +40,22 @@ def row_key(line: str) -> str:
     return json.dumps(json.loads(line)["prompt"], sort_keys=True)
 
 
-def mix(parts: Sequence[Part], seed: int) -> tuple[list[str], list[dict]]:
+def mix(parts: Sequence[Part], seed: int, *, keep_base_parts: bool = False) -> tuple[list[str], list[dict]]:
     """Every part's lines once, the base part first, shuffled with `seed`; refuses an added row (prompt and answer)
-    that the base part or another added row already holds."""
+    that the base part or another added row already holds. With `keep_base_parts` the base entries keep their own
+    `part` (a base that is itself an assembled file)."""
     base, *extra = parts
     held = {row_key(line) for line in base.lines}
     added = Counter(row_key(line) for part in extra for line in part.lines)
     repeated = [key for key, count in added.items() if count > 1 or key in held]
     if repeated:
         raise ValueError(f"{len(repeated)} added rows repeat a row already in the file")
-    stamped = [[{**entry, "part": part.name} for entry in part.provenance] for part in parts]
+    if keep_base_parts and any("part" not in entry for entry in base.provenance):
+        raise ValueError(f"part {base.name}: keep_base_parts needs a `part` on every base entry")
+    stamped = [
+        [entry if keep_base_parts and part is base else {**entry, "part": part.name} for entry in part.provenance]
+        for part in parts
+    ]
     lines = mix_replay(list(base.lines), [line for part in extra for line in part.lines], None, seed)
     provenance = mix_replay(stamped[0], [entry for found in stamped[1:] for entry in found], None, seed)
     return lines, [{**entry, "row": index} for index, entry in enumerate(provenance)]
