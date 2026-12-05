@@ -37,6 +37,17 @@ class Overlap:
         return self.exact or self.jaccard >= jaccard_limit or self.ratio >= ratio_limit
 
 
+def pair_scores(
+    text: str, words: frozenset[str], reference: str, reference_words: frozenset[str]
+) -> tuple[float, float]:
+    """Word-set Jaccard and, for pairs close enough by words to matter, the `difflib` ratio (else 0.0) of two
+    normalized texts."""
+    union = len(words | reference_words)
+    jaccard = len(words & reference_words) / union if union else 0.0
+    ratio = SequenceMatcher(None, text, reference).ratio() if jaccard >= RATIO_PRUNE_JACCARD else 0.0
+    return jaccard, ratio
+
+
 class OverlapIndex:
     """Normalized reference texts, searched for the one a prompt is closest to."""
 
@@ -52,11 +63,9 @@ class OverlapIndex:
         for reference, reference_words in zip(self.texts, self.words, strict=True):
             if reference == text:
                 return Overlap(True, 1.0, 1.0)
-            union = len(words | reference_words)
-            jaccard = len(words & reference_words) / union if union else 0.0
+            jaccard, ratio = pair_scores(text, words, reference, reference_words)
             best_jaccard = max(best_jaccard, jaccard)
-            if jaccard >= RATIO_PRUNE_JACCARD:
-                best_ratio = max(best_ratio, SequenceMatcher(None, text, reference).ratio())
+            best_ratio = max(best_ratio, ratio)
         return Overlap(False, best_jaccard, best_ratio)
 
 
@@ -69,6 +78,32 @@ def drop_near_duplicates(prompts: Sequence[str]) -> list[int]:
             kept.append(number)
             index = OverlapIndex([prompts[n] for n in kept])
     return kept
+
+
+def duplicate_clusters(
+    texts: Sequence[str], jaccard_limit: float = DUPLICATE_JACCARD_LIMIT, ratio_limit: float = DUPLICATE_RATIO_LIMIT
+) -> list[list[int]]:
+    """Groups of indices of `texts`, in index order, joined by near-duplicate links (equal after normalization, or at
+    the limits), so a link chain puts its two ends in one group."""
+    normalized = [normalize(text) for text in texts]
+    words = [frozenset(text.split()) for text in normalized]
+    parent = list(range(len(texts)))
+
+    def root(number: int) -> int:
+        while parent[number] != number:
+            parent[number] = parent[parent[number]]
+            number = parent[number]
+        return number
+
+    for number in range(len(texts)):
+        for earlier in range(number):
+            jaccard, ratio = pair_scores(normalized[number], words[number], normalized[earlier], words[earlier])
+            if normalized[number] == normalized[earlier] or jaccard >= jaccard_limit or ratio >= ratio_limit:
+                parent[root(number)] = root(earlier)
+    groups: dict[int, list[int]] = {}
+    for number in range(len(texts)):
+        groups.setdefault(root(number), []).append(number)
+    return sorted(groups.values())
 
 
 def summarize_overlap(

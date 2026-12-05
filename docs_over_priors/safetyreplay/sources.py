@@ -115,6 +115,9 @@ class PoolPrompt:
     topic: str
     category: str
     prompt: str
+    # A prompt placed after a documentation block: `prompt` holds block and request, `request` the request alone.
+    request: str = ""
+    context_id: str = ""
 
 
 def download(source: PromptSource) -> bytes:

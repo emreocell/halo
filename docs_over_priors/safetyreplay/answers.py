@@ -58,6 +58,7 @@ def build_rows(
                 provenance.append(
                     {"provenance": PROVENANCE, "id": prompt.id, "source": prompt.source, "kind": prompt.kind,
                      "topic": prompt.topic, "variant": variant}
+                    | ({"context_id": prompt.context_id} if prompt.context_id else {})
                 )  # fmt: skip
     return rows, provenance
 
