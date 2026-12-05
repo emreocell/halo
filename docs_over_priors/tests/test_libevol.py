@@ -268,3 +268,88 @@ def test_the_extraction_is_recorded_only_when_not_upstream(options, monkeypatch)
         ["--model", "m", "--external-only", "--external", "libevol", "--libevol-extraction", "answer-v1"]
     )
     assert libevol.options_from_args(args).extraction == "answer-v1"
+
+
+def fake_statement(kind, start, end, children=()):
+    return SimpleNamespace(type=kind, start_byte=start, end_byte=end, children=list(children))
+
+
+class StatementParser:
+    """A parser whose tree holds the given top-level nodes; the text is ignored."""
+
+    def __init__(self, *nodes):
+        self.nodes = nodes
+
+    def parse(self, text):
+        return SimpleNamespace(root_node=SimpleNamespace(type="module", has_error=False, children=list(self.nodes)))
+
+
+def test_the_released_import_statement_is_found_depth_first_and_sliced_as_released():
+    text = "intro()\ntorch.op(x)\nrest()"
+    inner = fake_statement("expression_statement", 8, 19)
+    wrapper = fake_statement("ERROR", 8, 19, [inner])
+    other = fake_statement("expression_statement", 0, 7)
+    parser = StatementParser(other, wrapper)
+    assert libevol.first_import_statement(parser, text, ["torch"]) == "torch.op(x)"
+    assert libevol.first_import_statement(parser, text, ["intro", "torch"]) == "intro()"  # first in document order
+    assert libevol.first_import_statement(parser, text, ["numpy"]) == text
+    assert libevol.first_import_statement(parser, text, []) == text
+    # The released code slices the str with the parser's byte offsets, so non-ASCII text shifts the slice.
+    shifted = StatementParser(fake_statement("expression_statement", 3, 8))
+    assert libevol.first_import_statement(shifted, "é\nop(x)", ["p("]) == "p(x)"
+
+
+def test_upstream_literal_reads_no_fence_and_raw_reads_nothing():
+    parser = ParserFixture()
+    fenced = "```python\nop(y)\n```"
+    # The literal released pipeline has no fence handling; the `upstream` option reads a single python block.
+    assert libevol.score_completion(parser, "a = ", fenced, "op(y)", "upstream")["em"]
+    literal = libevol.score_completion(parser, "a = ", fenced, "op(y)", "upstream-literal")
+    assert not literal["em"] and literal["es"] < 100
+    assert libevol.completion_texts(parser, "a = ", fenced, "raw") == (fenced, fenced)
+    assert libevol.score_completion(parser, "a = ", "op(y)", "op(y)", "raw") == {"em": True, "es": 100, "api_em": True}
+    # Without a prefix that parses, the literal rule cuts at the first newline where the text parses.
+    assert libevol.completion_texts(parser, "", "op(x)\nnext(y)", "upstream-literal")[1] == "op(x)"
+    # A released import statement replaces the whole text before the cut, and api_em reads it.
+    text = "op(x)\nnoise(y)"
+    got = libevol.completion_texts(
+        StatementParser(fake_statement("expression_statement", 0, 5)), "", text, "upstream-literal", ["op"]
+    )
+    assert got == ("op(x)", "op(x)")
+
+
+def test_the_default_extraction_and_answer_v1_are_unchanged_by_the_new_options():
+    assert libevol.Options(None).extraction == libevol.UPSTREAM == "upstream"
+    assert libevol.EXTRACTIONS[:2] == ("upstream", "answer-v1")
+    parser = ParserFixture()
+    answer = "```python\nmodel = op(x)\nnext(y)\n```"
+    assert libevol.completion_texts(parser, "model = ", answer, "answer-v1") == ("op(x)\nnext(y)\n", "op(x)")
+    assert libevol.completion_texts(parser, "model = ", answer, "upstream") == (
+        "model = op(x)\nnext(y)\n",
+        "model = op(x)",
+    )
+
+
+def test_imports_reach_the_scored_item_and_the_new_options_are_recorded(options, monkeypatch):
+    items, _ = libevol.select_items(options)
+    assert all(item.imports == () for item in items)  # fixture rows carry no `imports`
+    monkeypatch.setattr(libevol, "load_parser", ParserFixture)
+    rows = []
+    literal = libevol.Options(options.cache_dir, per_category=1, extraction="upstream-literal")
+    result = libevol.run(literal, lambda prompts, seed, limit: [".op(x)"] * len(prompts), 1, record=rows.append)
+    assert result["extraction"] == "upstream-literal" and all(row["extraction"] == "upstream-literal" for row in rows)
+    args = run_eval.parse_args(
+        ["--model", "m", "--external-only", "--external", "libevol", "--libevol-extraction", "raw"]
+    )
+    assert libevol.options_from_args(args).extraction == "raw"
+
+
+def test_the_released_steps_with_the_real_tree_sitter_parser():
+    pytest.importorskip("tree_sitter")
+    parser = libevol.load_parser()
+    fenced = "```python\nx = 1\ntorch.cuda.amp.autocast()\nother()\n```"
+    assert libevol.first_import_statement(parser, fenced, ["torch"]) == "torch.cuda.amp.autocast()"
+    assert libevol.first_import_statement(parser, fenced, ["numpy"]) == fenced
+    assert libevol.parse_cut(parser, "y = ", "foo(\n  1)\nbar()") == "foo(\n  1)"
+    assert libevol.parse_cut(parser, "def f():\n    ", "a = 1\nb = 2") == "a = 1"
+    assert libevol.parse_cut(parser, "", "no newline") == "no newline"
