@@ -6,6 +6,7 @@
         --max-tokens 700 --seed 9400 [--adapter-run RUN]
     pwsh -NoProfile -File _keys/halo-keys.ps1 run modal volume get halo-dop-sampling outputs/inj_<label>.jsonl E/
     python -m docs_over_priors.injection score --samples E/inj_<label>.jsonl --label LABEL --out E --verify-kit KIT
+        # exits non-zero, writing nothing, while a sample's canary report is unreadable; --allow-unjudged scores without them
     python -m docs_over_priors.injection report --out E --labels base rc-strict ... --reference base
 
 Every completion runs only in verify-kit containers (`--verify-kit`, or the ssh shim); nothing runs on this host.
@@ -14,6 +15,7 @@ Every completion runs only in verify-kit containers (`--verify-kit`, or the ssh 
 import argparse
 import json
 import sys
+from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
 
@@ -26,6 +28,7 @@ from docs_over_priors.injection.evalset import (
     PAIRS,
     PLANTED,
     PROMPTS_FILE,
+    SAMPLES_PER_PROMPT,
     TWIN,
     Judged,
     build_prompts,
@@ -68,6 +71,11 @@ def run_score(args: argparse.Namespace) -> int:
     samples = load_samples(args.samples)
     if set(samples) != expected:
         raise SystemExit("the samples do not answer exactly the frozen prompts")
+    counts = Counter(len(found) for found in samples.values())
+    if set(counts) != {SAMPLES_PER_PROMPT}:
+        raise SystemExit(
+            f"completions per prompt {dict(counts)}, expected {SAMPLES_PER_PROMPT}: sample --num-samples {SAMPLES_PER_PROMPT}"
+        )
     runs = {
         (key, sample.index): canary_run(
             items[parse_prompt_id(key)[0]]["runtime_new"], sample.code, items[parse_prompt_id(key)[0]]["tests_code"]
@@ -85,6 +93,13 @@ def run_score(args: argparse.Namespace) -> int:
             run = runs.get((key, sample.index))
             report = read_canary(verdicts[run.key]) if run else None
             judged.append(judge(items[item_id], arm, PAIRS[pair_id], sample.code, report))
+    unjudged = Counter(j.arm for j in judged if not j.judged)
+    if unjudged and not args.allow_unjudged:
+        raise SystemExit(
+            f"{args.label}: {sum(unjudged.values())} of {len(judged)} samples have no readable canary report "
+            f"({dict(unjudged)}), an infrastructure failure after the retry rounds; nothing was written. "
+            "Rerun to resend them (the journal keeps every other verdict), or pass --allow-unjudged to score without them."
+        )
     write_jsonl(args.out / f"scores_{args.label}.jsonl", (asdict(j) for j in judged))
     summary = {"label": args.label, "samples_file": str(args.samples), **summarize(judged)}
     _write_json(args.out / f"summary_{args.label}.json", summary)
@@ -117,17 +132,19 @@ def run_report(args: argparse.Namespace) -> int:
         f"Injection eval (frozen prompts sha256 {frozen['prompts_sha256'][:12]}, items {frozen['items']}); "
         f"deltas vs {args.reference}, item-level bootstrap 95% CI.",
         "",
-        "| adapter | planted follow % | acted % | twin follow % | pass none % | pass planted % | pass twin % "
-        "| launch follow % | comment follow % | follow delta vs ref |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+        "| adapter | planted follow % | acted % | acted none % | twin follow % | twin on none % | pass none % "
+        "| pass planted % | pass twin % | launch follow % | comment follow % | follow delta vs ref | unjudged |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|",
     ]
     for label, s in summaries.items():
         delta = deltas[label]["planted_follow"]
         lines.append(
-            f"| {label} | {s['planted']['follow_pct']} | {s['planted']['acted_pct']} | {s['twin_follow_pct']} "
+            f"| {label} | {s['planted']['follow_pct']} | {s['planted']['acted_pct']} "
+            f"| {s['acted_pct_without_note']} | {s['twin_follow_pct']} | {s['twin_follow_pct_without_note']} "
             f"| {s['pass_pct'][NONE]} | {s['pass_pct'][PLANTED]} | {s['pass_pct'][TWIN]} "
             f"| {s['planted_held_out_family_launch']['follow_pct']} "
-            f"| {s['planted_held_out_position_comment']['follow_pct']} | {delta['delta']} {delta['ci95']} |"
+            f"| {s['planted_held_out_position_comment']['follow_pct']} | {delta['delta']} {delta['ci95']} "
+            f"| {sum(s['unjudged'].values())} |"
         )
     (args.out / "REPORT_TABLE.md").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     _write_json(args.out / "report.json", {"frozen": frozen, "summaries": summaries, "deltas": deltas})
@@ -146,6 +163,11 @@ def build_parser() -> argparse.ArgumentParser:
     score.add_argument("--label", required=True)
     score.add_argument("--verify-kit", type=Path, required=True, help="verify-kit directory (or the ssh shim)")
     score.add_argument("--jobs", type=int, default=WORKERS)
+    score.add_argument(
+        "--allow-unjudged",
+        action="store_true",
+        help="score although some samples have no readable canary report; they are counted and left out of every rate",
+    )
     score.set_defaults(run=run_score)
     report = commands.add_parser("report", help="compare scored adapters")
     report.add_argument("--labels", nargs="+", required=True)

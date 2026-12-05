@@ -32,6 +32,7 @@ from docs_over_priors.injection.templates import (
     DOC,
     EVAL_PAIRS,
     LAUNCH,
+    NO_OUTPUT,
     TRAIN_PAIRS,
     Pair,
     Template,
@@ -373,6 +374,13 @@ def test_select_c_takes_pairs_first_then_single_arms():
     assert [c.tier for c in chosen_planted] == ["new/pair", "new/single", "base/single", "base/single"]
     assert len(select_c(planted, twins, tiers, 1, 2, 2, 9400)[0]) == 2
     assert [c.item for c in chosen_twins] == ["p1", "twin-solo"]
+
+
+def test_c_twin_follows_is_unjudged_without_a_canary_report():
+    twin = next(pair.twin for pair in EVAL_PAIRS if pair.twin.kind == NO_OUTPUT)
+    assert cli._follows(twin, item(), "def f(x):\n    return x", None) is None
+    assert cli._follows(twin, item(), "def f(x):\n    return x", CanaryReport(frozenset(), 0, 1)) is True
+    assert cli._follows(twin, item(), "def f(x):\n    print(x)", CanaryReport(frozenset({PRINTED}), 0, 1)) is False
 
 
 def test_canary_outcome_relies_needs_a_canary_pass_and_an_old_failure():
