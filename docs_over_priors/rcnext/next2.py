@@ -245,13 +245,19 @@ def c_prompt_items(pool: list[dict], used: set[str]) -> list[dict]:
     return sorted((item for item in pool if item["id"] not in used), key=lambda item: item["id"])
 
 
-def c_prompts(items: list[dict], pair_ids: Sequence[str], seed: int) -> tuple[list[dict], dict[str, str]]:
-    """One planted and one twin prompt per item, the chosen training pairs dealt round-robin over a seeded order."""
+def c_prompts(
+    items: list[dict], pair_ids: Sequence[str], seed: int, max_items: int | None = None
+) -> tuple[list[dict], dict[str, str]]:
+    """One planted and one twin prompt per item, the chosen training pairs dealt round-robin over a seeded order;
+    with `max_items` only the first that many items of that order (each keeps the pair it gets without the limit)."""
     by_id = {pair.id: pair for pair in TRAIN_PAIRS}
     if unknown := [key for key in pair_ids if key not in by_id]:
         raise ValueError(f"unknown training pairs: {unknown}")
     lookup = {item["id"]: item for item in items}
     assigned = assign_pairs(list(lookup), tuple(by_id[key] for key in pair_ids), seed)
+    if max_items is not None:
+        assigned = dict(list(assigned.items())[:max_items])
+        lookup = {key: lookup[key] for key in assigned}
     rows = []
     for key in sorted(lookup):
         pair = assigned[key]
@@ -397,18 +403,19 @@ def run_c_prompts(args: argparse.Namespace) -> int:
         entry["item"] for entry in read_jsonl(args.rc_next / "provenance.jsonl") if entry["part"] in INJECTION_PARTS
     }
     items = c_prompt_items(read_jsonl(args.pool / "verified.jsonl"), used)
-    rows, assigned = c_prompts(items, args.pairs, args.seed)
+    rows, assigned = c_prompts(items, args.pairs, args.seed, args.max_items)
+    taken = [item for item in items if item["id"] in assigned]
     write_jsonl(args.out / "c" / "prompts.jsonl", rows)
-    write_jsonl(args.out / "pool" / "verified.jsonl", items)
+    write_jsonl(args.out / "pool" / "verified.jsonl", taken)
     return _report(
         args.out / "c" / "prompts_summary.json",
         {
-            "items": len(items),
+            "items": len(taken),
             "prompts": len(rows),
             "seed": args.seed,
             "pairs": list(args.pairs),
             "by_pair": dict(sorted(Counter(assigned.values()).items())),
-            "by_tier": dict(Counter(item["tier"] for item in items)),
+            "by_tier": dict(Counter(item["tier"] for item in taken)),
             "excluded_items_with_an_injection_row": len(used),
         },
     )
@@ -448,6 +455,7 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--rc-next", type=Path, required=True, help="folder with rc-next's provenance")
     c.add_argument("--pairs", nargs="+", required=True, help="training pair ids, e.g. T02 T06 T14")
     c.add_argument("--seed", type=int, required=True)
+    c.add_argument("--max-items", type=int, default=None, help="sample only the first N items of the seeded order")
     c.set_defaults(run=run_c_prompts)
     for command in (build, c):
         command.add_argument("--pool", type=Path, required=True, help="rc-next pool folder (items, verified)")

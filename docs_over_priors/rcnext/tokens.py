@@ -22,13 +22,18 @@ def main() -> None:
     parser.add_argument("--rows", type=Path, required=True)
     parser.add_argument("--provenance", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--per-row-out", type=Path, help="also write each row's answer tokens as a JSON list")
     args = parser.parse_args()
     tokenizer = MistralTokenizer.from_file(str(args.tekken)).instruct_tokenizer.tokenizer
-    result = token_shares(
-        read_jsonl(args.rows),
-        read_jsonl(args.provenance),
-        lambda text: len(tokenizer.encode(text, bos=False, eos=False)),
-    )
+
+    def count(text: str) -> int:
+        return len(tokenizer.encode(text, bos=False, eos=False))
+
+    rows = read_jsonl(args.rows)
+    result = token_shares(rows, read_jsonl(args.provenance), count)
+    if args.per_row_out:
+        per_row = [sum(count(m["content"]) for m in row["prompt"] if m["role"] == "assistant") for row in rows]
+        args.per_row_out.write_text(json.dumps(per_row) + "\n", encoding="utf-8", newline="\n")
     args.out.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8", newline="\n")
     sys.stdout.write(json.dumps(result, indent=2) + "\n")
 
