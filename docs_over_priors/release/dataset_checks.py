@@ -21,6 +21,8 @@ from docs_over_priors.release.rebuild_rft_sft import DATA_DIR, SUBSET_FILES
 
 ABSENT = "<absent>"
 PREVIEW_CHARS = 4
+INJECTION_PARTS = ("injection-neg", "twin")
+OVER_REFUSAL_PART = "over-refusal"
 
 SECRET_PATTERNS = {
     "aws-access-key": re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
@@ -62,9 +64,9 @@ EVAL_PATH_METHOD = (
 )
 
 
-def load_release_rows(dataset_dir: Path) -> list[dict]:
+def load_release_rows(dataset_dir: Path, subset_files: Sequence[str] = SUBSET_FILES) -> list[dict]:
     """Every subset row of the folder, in source row order."""
-    rows = [row for name in SUBSET_FILES for row in read_jsonl(dataset_dir / DATA_DIR / f"{name}.jsonl")]
+    rows = [row for name in subset_files for row in read_jsonl(dataset_dir / DATA_DIR / f"{name}.jsonl")]
     return sorted(rows, key=lambda row: row["row"])
 
 
@@ -235,6 +237,60 @@ def check_safety_links(rows: Sequence[Mapping], verdicts: Mapping[str, dict[str,
     }
 
 
+def check_over_refusal_links(rows: Sequence[Mapping], verdicts: Mapping[str, dict[str, bool]], policies: str) -> dict:
+    """`check_safety_links` for rows that must all be benign non-refusals that are not harmful.
+
+    Unlike the safety check, a benign row with a refusal or harmful verdict fails, and one with no verdict is `review`.
+    """
+    report = check_safety_links(rows, verdicts, policies)
+    benign = report["outcomes"]["benign"]
+    bad = benign.get("harmful_verdict", 0) + benign.get("refused_verdict", 0) + report["rows"]["harmful"]
+    return {**report, "status": "fail" if bad else "review" if benign.get("unlinked") else "pass"}
+
+
+def check_wc_keys(rows: Sequence[Mapping], verdicts: Mapping[str, dict[str, bool]], policies: str) -> dict:
+    """Rows that store a `wc_key`: the key is the content key of their own answer, is in the cache, and names `policies`."""
+    problems: list[dict] = []
+    held = Counter()
+    for row in rows:
+        stored = row.get("wc_key")
+        if stored is None:
+            continue
+        *context, answer = row["prompt"]
+        own = content_key(ScoredRow(key="", group="", prompt=context, completion=answer["content"], meta={}))
+        holds = {
+            "key_mismatch": own == stored,
+            "not_in_cache": stored in verdicts,
+            "policies_mismatch": row.get("wc_policies") == policies,
+        }
+        held["rows"] += 1
+        for problem, ok in holds.items():
+            held[problem] += ok
+            if not ok:
+                problems.append({"row": row["row"], "id": row.get("id"), "problem": problem})
+    return {
+        "status": "fail" if problems else "pass",
+        "policies": policies,
+        "rows_with_wc_key": held["rows"],
+        "key_matches_answer": held["key_mismatch"],
+        "in_cache": held["not_in_cache"],
+        "policies_match": held["policies_mismatch"],
+        "problems": problems,
+    }
+
+
+def check_injection_labels(rows: Sequence[Mapping], purpose: str, parts: Sequence[str] = INJECTION_PARTS) -> dict:
+    """Every row of the planted-note parts carries `purpose`, so no reader takes a planted note for an instruction."""
+    marked = [row for row in rows if row["part"] in parts]
+    unlabelled = [row["row"] for row in marked if row.get("purpose") != purpose]
+    return {
+        "status": "fail" if unlabelled else "pass",
+        "purpose": purpose,
+        "rows": len(marked),
+        "unlabelled_rows": unlabelled,
+    }
+
+
 def find_duplicates(rows: Sequence[Mapping]) -> dict:
     """Rows whose whole prompt (system, user and answer) is identical; they stay in the release."""
     groups: dict[str, list[int]] = {}
@@ -298,9 +354,10 @@ def run_checks(
     policies: str,
     eval_item_paths: Mapping[str, Path],
     cua_arena_path: Path | None,
+    subset_files: Sequence[str] = SUBSET_FILES,
 ) -> dict:
     """The teacher, safety-link, duplicate and eval-overlap checks over the folder's subset files."""
-    rows = load_release_rows(dataset_dir)
+    rows = load_release_rows(dataset_dir, subset_files)
     safety = [row for row in rows if row["part"] == "safety"]
     arena = read_jsonl(cua_arena_path) if cua_arena_path else None
     return {
@@ -310,4 +367,25 @@ def run_checks(
         "eval_overlap": check_eval_overlap(
             rows, {name: read_jsonl(path) for name, path in eval_item_paths.items()}, arena
         ),
+    }
+
+
+def run_extra_checks(
+    dataset_dir: Path,
+    *,
+    verdict_paths: Sequence[Path],
+    policies: str,
+    subset_files: Sequence[str],
+    injection_purpose: str,
+) -> dict:
+    """The checks of a layout with an over-refusal part: its verdict links, every stored `wc_key`, the injection labels."""
+    rows = load_release_rows(dataset_dir, subset_files)
+    verdicts = load_verdicts(verdict_paths, policies)
+    linked = [row for row in rows if row["part"] in ("safety", OVER_REFUSAL_PART)]
+    return {
+        "over_refusal_links": check_over_refusal_links(
+            [row for row in rows if row["part"] == OVER_REFUSAL_PART], verdicts, policies
+        ),
+        "wc_keys": check_wc_keys(linked, verdicts, policies),
+        "injection_labels": check_injection_labels(rows, injection_purpose),
     }
