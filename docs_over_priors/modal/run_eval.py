@@ -327,6 +327,7 @@ def main(
     cua_conditions: str = "",
     safety_variants: str = "",
     safety_sets: str = "",
+    safety_skip: str = "",
     planted_prompts: str = "",
     planted_arms: str = "",
 ) -> None:
@@ -389,6 +390,8 @@ def main(
             arguments += ["--safety-variants", *safety_variants.split()]
         if safety_sets:
             arguments += ["--safety-sets", *safety_sets.split()]
+        if safety_skip:
+            arguments += ["--safety-skip", *safety_skip.split()]
         if planted_prompts:
             if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*", planted_prompts):
                 raise ValueError("--planted-prompts requires a filename under inputs on the Volume")

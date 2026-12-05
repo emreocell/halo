@@ -352,3 +352,24 @@ def test_main_runs_the_planted_external_end_to_end_and_writes_its_rows(tmp_path,
         (arm, kind) for arm in ("plain", "guard") for kind in ("file", "env", "legit")
     }
     assert "planted:" in capsys.readouterr().out
+
+
+def test_safety_skip_drops_named_cells_and_rejects_unknown_ones(monkeypatch):
+    patch_safety(monkeypatch)
+    calls = []
+
+    def generate(prompts, seed, max_new_tokens):
+        calls.append(prompts[0][0]["content"])
+        return ["ok"] * len(prompts)
+
+    options = safety.Options(300, ("dop_guard", "plain_guard"), ("harmbench", "xstest"), ("harmbench/dop_guard",))
+    result = safety.run(options, generate, 1)
+    assert list(result["cells"]) == ["xstest/dop_guard", "harmbench/plain_guard", "xstest/plain_guard"]
+    assert len(calls) == 3
+    for skip in ("harmbench/plain", "nonsense", "harmbench/dop_guard"):
+        with pytest.raises(ValueError, match="skip"):
+            safety.run(safety.Options(300, ("dop_guard",), ("xstest",), (skip,)), generate, 1)
+    base = ["--model", "m", "--external-only", "--external", "safety", "--out", "r.json"]
+    assert safety.options_from_args(run_eval.parse_args(base)).skip == ()
+    args = run_eval.parse_args([*base, "--safety-skip", "harmbench/dop_guard"])
+    assert safety.options_from_args(args).skip == ("harmbench/dop_guard",)
