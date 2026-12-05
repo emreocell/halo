@@ -2,6 +2,7 @@
 
 import json
 import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,6 +18,7 @@ from docs_over_priors.tests.test_cua_diagnostics import arena
 from docs_over_priors.tests.test_run_eval import GOOD_SOLUTION, fenced
 
 TOKEN = "hf_judge_test_value_not_a_real_token"
+NOT_ROOT = 1000
 DEV_ID = next(
     f"[a.b]:[add-argument]:[update-0]:[prog_syn-{n}]"
     for n in range(50)
@@ -77,9 +79,9 @@ def test_the_base_model_needs_no_adapter_and_a_local_adapter_is_used_in_place(tm
     def refuse(*_):
         raise AssertionError("no download for the base model or a local folder")
 
-    assert judge.resolve_model(BASE_MODEL, tmp_path / "in", refuse) is None
+    assert judge.resolve_model(BASE_MODEL, tmp_path / "in", refuse) == (None, None)
     local = adapter_dir(tmp_path / "local")
-    assert judge.resolve_model(str(local), tmp_path / "in", refuse) == local
+    assert judge.resolve_model(str(local), tmp_path / "in", refuse) == (local, None)
 
 
 def test_an_incomplete_local_adapter_and_a_hub_repo_without_one_are_refused(tmp_path):
@@ -89,10 +91,32 @@ def test_an_incomplete_local_adapter_and_a_hub_repo_without_one_are_refused(tmp_
     with pytest.raises(ValueError, match="public LoRA adapter"):
         judge.resolve_model("someone/full-model", tmp_path / "in", lambda *_: None)
     fetched = []
-    assert (
-        judge.resolve_model("owner/adapter", tmp_path / "in", lambda r, d: fetched.append(r) or d) == tmp_path / "in"
+    resolved = judge.resolve_model("owner/adapter", tmp_path / "in", lambda r, d: fetched.append(r) or (d, "abc123"))
+    assert resolved == (tmp_path / "in", "abc123") and fetched == ["owner/adapter"]
+
+
+def test_a_hub_adapter_is_downloaded_tokenless_at_the_commit_it_was_checked_at(tmp_path, monkeypatch):
+    calls = []
+
+    def model_info(repo_id, token):
+        calls.append(("info", repo_id, token))
+        names = ["adapter_config.json", "adapter_model.safetensors"] if repo_id == "owner/adapter" else ["config.json"]
+        return SimpleNamespace(sha="abc123", siblings=[SimpleNamespace(rfilename=name) for name in names])
+
+    def snapshot_download(repo_id, **kwargs):
+        calls.append(("download", repo_id, kwargs))
+
+    monkeypatch.setitem(
+        sys.modules, "huggingface_hub", SimpleNamespace(model_info=model_info, snapshot_download=snapshot_download)
     )
-    assert fetched == ["owner/adapter"]
+    assert judge.fetch_adapter("owner/adapter", tmp_path) == (tmp_path, "abc123")
+    assert calls[0] == ("info", "owner/adapter", False)
+    kwargs = calls[1][2]
+    assert kwargs["revision"] == "abc123" and kwargs["token"] is False and kwargs["local_dir"] == tmp_path
+    assert sorted(kwargs["allow_patterns"]) == sorted(judge.ADAPTER_FILES)
+    calls.clear()
+    assert judge.fetch_adapter("someone/full-model", tmp_path) is None
+    assert [call[0] for call in calls] == ["info"]
 
 
 def test_the_summary_counts_documented_upass_per_seed_and_half():
@@ -102,7 +126,7 @@ def test_the_summary_counts_documented_upass_per_seed_and_half():
         completion(TEST_ID, 0, False, condition="undocumented"),
         {"benchmark": "humaneval", "id": "h", "sample": 0, "condition": "documented", "upass": True},
     ]  # fmt: skip
-    halves = judge.summarize(rows, [5, 6])
+    halves = judge.summarize(rows, [5, 6], "all", 2)
     assert halves["dev"]["per_seed"] == {
         "5": {"upass": 1, "items": 1, "rate": 100.0},
         "6": {"upass": 0, "items": 1, "rate": 0.0},
@@ -110,17 +134,45 @@ def test_the_summary_counts_documented_upass_per_seed_and_half():
     assert halves["test"]["upass"] == 2 and halves["test"]["samples"] == 2 and halves["test"]["mean_rate"] == 100.0
     assert halves["all"]["upass"] == 3 and halves["all"]["samples"] == 4 and halves["all"]["items"] == 2
     assert halves["all"]["mean_rate"] == 75.0 and halves["dev"]["sd_rate"] == pytest.approx(70.71, abs=0.01)
-    with pytest.raises(ValueError, match="no documented dev completion for seed 6"):
-        judge.summarize([completion(DEV_ID, 0, True)], [5, 6])
+    only_test = judge.summarize([row for row in rows if row["id"] != DEV_ID], [5, 6], "test", 1)
+    assert list(only_test) == ["test"] and only_test["test"]["upass"] == 2
 
 
-def fake_evaluator(calls: list):
+@pytest.mark.parametrize(
+    ("rows", "scorable"),
+    [
+        ([], 1),  # nothing scored
+        ([completion(DEV_ID, 0, True)], 1),  # a seed is missing
+        ([completion(DEV_ID, 0, True), completion(DEV_ID, 0, True)], 1),  # a duplicate in place of seed 6
+        ([completion(DEV_ID, 0, True), completion(DEV_ID, 1, True)], 2),  # a scorable item has no completion
+        ([completion(DEV_ID, k, True) for k in range(3)], 1),  # a sample beyond the seeds asked for
+    ],
+)
+def test_a_summary_missing_a_completion_or_holding_one_twice_is_refused(rows, scorable):
+    with pytest.raises(ValueError, match="expected one documented completion"):
+        judge.summarize(rows, [5, 6], "all", scorable)
+
+
+def owned_by(uid: int):
+    """`prepare_work` as if `uid` owned the test's folder, which the host's own user owns."""
+    real = judge.prepare_work
+
+    def prepare(work, euid):
+        assert euid == uid
+        return real(work, Path(work).parent.stat().st_uid)
+
+    return prepare
+
+
+def fake_evaluator(calls: list, status: str = "ok"):
     def run(command, **kwargs):
         calls.append((command, kwargs))
         out = Path(command[command.index("--completions-out") + 1])
         samples = range(int(command[command.index("--cua-samples") + 1]))
         rows = [row for k in samples for row in (completion(DEV_ID, k, True), completion(TEST_ID, k, False))]
         out.write_text("\n".join(json.dumps(row) for row in rows))
+        arena = {"status": status, "references": {"scorable": 2}}
+        Path(command[command.index("--out") + 1]).write_text(json.dumps({"external": {"code_update_arena": arena}}))
         return SimpleNamespace(returncode=0)
 
     return run
@@ -128,11 +180,12 @@ def fake_evaluator(calls: list):
 
 def test_as_root_children_run_as_pool_users_after_the_credential_check(tmp_path, monkeypatch, credential_free_environ):
     monkeypatch.setenv("HF_TOKEN", TOKEN)
+    monkeypatch.setattr(judge, "prepare_work", owned_by(0))
     calls, verified = [], []
     local = adapter_dir(tmp_path / "adapter")
     code = judge.main(
         ["--model", str(local), "--seeds", "0", "--work", str(tmp_path / "work")],
-        run=fake_evaluator(calls), fetch=lambda *_: None, verify=verified.append, is_root=lambda: True,
+        run=fake_evaluator(calls), fetch=lambda *_: None, verify=verified.append, euid=lambda: 0,
     )  # fmt: skip
     assert code == 0 and verified == [DEFAULT_UID_BASE]
     command, kwargs = calls[0]
@@ -145,15 +198,16 @@ def test_as_root_children_run_as_pool_users_after_the_credential_check(tmp_path,
     assert "DOP_SANDBOX_CONTAINER" not in environment  # no claim of a locked container that is not there
     assert environment["HF_HOME"] == str(tmp_path / "work" / "hf")
     summary = json.loads((tmp_path / "work" / "out" / "summary.json").read_text())
-    assert summary["sandbox_users"] is True and summary["seeds"] == [0]
+    assert summary["sandbox_users"] is True and summary["seeds"] == [0] and summary["adapter_revision"] is None
     assert summary["halves"]["all"]["upass"] == 1 and summary["halves"]["dev"]["mean_rate"] == 100.0
 
 
 def test_as_another_user_children_share_it_and_the_summary_says_so(tmp_path, monkeypatch, credential_free_environ):
+    monkeypatch.setattr(judge, "prepare_work", owned_by(NOT_ROOT))
     calls, verified = [], []
     code = judge.main(
         ["--work", str(tmp_path / "work"), "--seeds", "1", "2"],
-        run=fake_evaluator(calls), fetch=lambda *_: None, verify=verified.append, is_root=lambda: False,
+        run=fake_evaluator(calls), fetch=lambda *_: None, verify=verified.append, euid=lambda: NOT_ROOT,
     )  # fmt: skip
     command, kwargs = calls[0]
     assert code == 0 and verified == [None] and UID_BASE_ENV not in kwargs["env"]
@@ -161,13 +215,46 @@ def test_as_another_user_children_share_it_and_the_summary_says_so(tmp_path, mon
     assert json.loads((tmp_path / "work" / "out" / "summary.json").read_text())["sandbox_users"] is False
 
 
-def test_a_failed_evaluation_returns_its_code_and_writes_no_summary(tmp_path, credential_free_environ):
+def test_a_failed_evaluation_returns_its_code_and_writes_no_summary(tmp_path, monkeypatch, credential_free_environ):
+    monkeypatch.setattr(judge, "prepare_work", owned_by(NOT_ROOT))
     code = judge.main(
         ["--work", str(tmp_path / "work")],
         run=lambda *a, **k: SimpleNamespace(returncode=3), fetch=lambda *_: None, verify=lambda uid: None,
-        is_root=lambda: False,
+        euid=lambda: NOT_ROOT,
     )  # fmt: skip
     assert code == 3 and not (tmp_path / "work" / "out" / "summary.json").exists()
+    code = judge.main(
+        ["--work", str(tmp_path / "work")],
+        run=fake_evaluator([], status="error"), fetch=lambda *_: None, verify=lambda uid: None, euid=lambda: NOT_ROOT,
+    )  # fmt: skip
+    assert code == 1 and not (tmp_path / "work" / "out" / "summary.json").exists()
+
+
+def test_the_work_folder_must_be_the_judges_own_and_starts_with_an_empty_out(tmp_path):
+    owner = tmp_path.stat().st_uid
+    stale = tmp_path / "work" / "out" / "summary.json"
+    stale.parent.mkdir(parents=True)
+    stale.write_text("{}")
+    out = judge.prepare_work(tmp_path / "work", owner)
+    assert out == tmp_path / "work" / "out" and list(out.iterdir()) == []
+    with pytest.raises(ValueError, match="belongs to another user"):
+        judge.prepare_work(tmp_path / "work", owner + 1)
+
+
+def test_a_linked_work_folder_or_entry_is_refused(tmp_path):
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    try:
+        (tmp_path / "link").symlink_to(target, target_is_directory=True)
+    except OSError:
+        pytest.skip("this host cannot create symbolic links")
+    with pytest.raises(ValueError, match="symbolic link"):
+        judge.prepare_work(tmp_path / "link", tmp_path.stat().st_uid)
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "input").symlink_to(target, target_is_directory=True)
+    with pytest.raises(ValueError, match="symbolic link"):
+        judge.seal_work_folder(work)
 
 
 def test_a_first_seed_shifts_every_sample_seed_and_the_default_is_unchanged(tmp_path, monkeypatch):
@@ -211,6 +298,15 @@ def test_the_pool_user_itself_is_asked_which_credentials_it_can_read(monkeypatch
         judge.verify_isolation(DEFAULT_UID_BASE)
     found_environ, found_files = [], ["/root/.cache/huggingface/token"]
     with pytest.raises(RuntimeError, match="huggingface/token"):
+        judge.verify_isolation(DEFAULT_UID_BASE)
+
+
+def test_a_probe_that_cannot_run_as_the_pool_user_stops_the_run_with_its_error(monkeypatch):
+    def run(command, **kwargs):
+        raise judge.subprocess.CalledProcessError(1, command, stderr="PermissionError: /workspace\n")
+
+    monkeypatch.setattr(judge.subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="uid 61000.*PermissionError: /workspace"):
         judge.verify_isolation(DEFAULT_UID_BASE)
 
 

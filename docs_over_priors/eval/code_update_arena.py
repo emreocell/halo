@@ -209,7 +209,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "--cua-first-seed",
         type=int,
         default=0,
-        help="sampling seed of the first sample; sample k uses this plus k, so runs with other seeds repeat none",
+        help="sampling seed of the first sample; sample k uses this plus k, so runs whose seed ranges do not overlap share no sample",
     )
 
 
