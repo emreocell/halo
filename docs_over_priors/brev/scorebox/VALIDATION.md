@@ -1,12 +1,12 @@
 # Scorebox validation
 
-**Historical parity is blocked.** The archive totals and input conversion were checked. The three historical runs still need execution in the exact Modal-derived image.
+**Parity checked on 2026-12-07** in image `e1d627c6` on `webioo` (4 GB, 4 CPUs, one worker). The two checks named in PREREG A1.3 reproduce exactly. Each CUA case differs from its archive in one sample; the rc-next2 one is in the undocumented condition, the base one on a `torch.Tensor.view` item.
 
 | Case | Archived score | Scorebox rescore | Per-item comparison |
 | --- | ---: | --- | --- |
-| rc-next2 seed 42 CUA DEV, documented UPass | 548/984 | Pending | Pending |
-| rc-next2 seed 42 HumanEval, pass@1 | 130/162 | Pending | Pending |
-| Base CUA DEV, documented UPass | 387/984 | Pending | Pending |
+| rc-next2 seed 42 CUA DEV, documented UPass | 548/984 | 548/984 | 1 of 1,968 samples differs (undocumented condition) |
+| rc-next2 seed 42 HumanEval, pass@1 | 130/162 | 130/162 | Identical |
+| Base CUA DEV, documented UPass | 387/984 | 388/984 | 1 of 1,968 samples differs (documented, torch item) |
 
 ## Historical inputs and archived verdicts
 
