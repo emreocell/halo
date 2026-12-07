@@ -114,9 +114,18 @@ def build_replay(gate: str, prompts: list[dict], samples: list[dict]) -> Callabl
         rows, sample = batch
         if (seed, max_tokens) != (initial_seed + sample, token_limit):
             raise ValueError(f"{gate} replay seed or token limit differs from the frozen sampler")
-        if messages != [row["prompt"] for row in rows]:
+        # A reference check can pass in this runtime for an item the frozen cohort lacks (a flaky reference): that item
+        # gets an empty answer, which runs no code, and the caller drops its verdicts. Every frozen item stays required.
+        answers, position = [], 0
+        for message in messages:
+            if position < len(rows) and message == rows[position]["prompt"]:
+                answers.append(by_id[rows[position]["id"]][sample])
+                position += 1
+            else:
+                answers.append("")
+        if position != len(rows):
             raise ValueError(f"{gate} scorer selected a different cohort or prompt order")
-        return [by_id[row["id"]][sample] for row in rows]
+        return answers
 
     return generate
 

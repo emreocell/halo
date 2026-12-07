@@ -38,7 +38,7 @@ chmod 0444 "$stage/input.jsonl"
 SECONDS=0
 timeout --kill-after=10s 7200s docker run --rm --init --pull never --cidfile "$stage/container" \
     --network none --read-only --tmpfs /tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777 \
-    --cpus 1 --memory 512m --memory-swap 512m --pids-limit 64 \
+    --cpus 4 --memory 4g --memory-swap 4g --pids-limit 64 \
     --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
     --env NVIDIA_VISIBLE_DEVICES=void --log-driver none \
     --mount "type=bind,source=$stage/input.jsonl,target=/input.jsonl,readonly" \

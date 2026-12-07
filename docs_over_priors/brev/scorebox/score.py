@@ -45,10 +45,13 @@ def score_gate(gate: str, source: Path, samples: list[dict]) -> list[dict]:
         raise ValueError(f"Unsupported benchmark {gate!r}")
     prompts = replay.render_prompts(gate, source, ids)
     callback = replay.build_replay(gate, prompts, samples)
+    cohort = {row["id"] for row in prompts}
     rows = []
 
     def record(row: dict) -> None:
-        rows.append({key: value for key, value in row.items() if key not in PRIVATE_FIELDS})
+        item = f"{row['condition']}/{row['id']}" if gate == replay.CUA_DEV else row["id"]
+        if item in cohort:
+            rows.append({key: value for key, value in row.items() if key not in PRIVATE_FIELDS})
 
     if gate == replay.CUA_DEV:
         options = cua.Options(

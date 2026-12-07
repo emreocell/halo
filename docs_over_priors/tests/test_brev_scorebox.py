@@ -97,3 +97,29 @@ def test_cua_fails_closed_on_changed_reference_cohort(tmp_path, monkeypatch):
     monkeypatch.setattr(cua, "check_references", lambda *_: {item: cua.ReferenceCheck(False, False)})
     with pytest.raises(ValueError, match="coverage"):
         score.score_gate("cua-dev", source, samples)
+
+
+def test_cua_scores_only_the_frozen_cohort_when_an_extra_reference_passes(tmp_path, monkeypatch):
+    item = ARENA_PROBLEM["prog_syn_id"]
+    extra = next(f"test/{index}" for index in range(64) if cua.is_dev(f"test/{index}") and f"test/{index}" != item)
+    source = tmp_path / "source.jsonl"
+    write_jsonl(source, [ARENA_PROBLEM, {**ARENA_PROBLEM, "prog_syn_id": extra, "problem": "Halve the number."}])
+    monkeypatch.setitem(replay.SOURCE_SHA256, "cua-dev", hashlib.sha256(source.read_bytes()).hexdigest())
+    samples = [
+        {"id": f"{condition}/{item}", "completions": ["zero", "one", "two"], "finish_reasons": ["stop"] * 3}
+        for condition in ("documented", "undocumented")
+    ]
+    answered = []
+
+    def judge(row, text):
+        answered.append((row["prog_syn_id"], text))
+        return cua.CandidateScore("scored", True, text == "one")
+
+    monkeypatch.setattr(cua, "probe_modules", dict)
+    monkeypatch.setattr(cua, "check_references", lambda rows, _: {r["prog_syn_id"]: cua.ReferenceCheck(True, True) for r in rows})
+    monkeypatch.setattr(cua, "score_candidate", judge)
+    rows = score.score_gate("cua-dev", source, samples)
+    assert {row["id"] for row in rows} == {item} and len(rows) == 6
+    assert collect_metrics(rows)["cua_documented_upass"][(item,)] == [0., 1., 0.]
+    assert {text for row_id, text in answered if row_id == extra} == {""}
+    assert len([1 for row_id, _ in answered if row_id == item]) == 6

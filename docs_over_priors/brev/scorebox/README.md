@@ -25,7 +25,7 @@ bash docs_over_priors/brev/scorebox/run.sh cua-dev \
 
 Use `humaneval` for the other gate. The runner takes the Brev generator's JSONL with `id`, `completions` and `finish_reasons`. It writes `<gate>-scores.jsonl` into the existing output directory. The existing evaluators check the reference cohort and produce the per-item fields consumed by `docs_over_priors.eval.paired`, including both CUA conditions and every sample. The score file excludes answer text and raw diagnostic strings.
 
-Docker uses UID/GID 65534, no network, a read-only root filesystem, a 64 MiB tmpfs, 512 MiB RAM with no additional swap, a 64 PID limit, dropped capabilities and no new privileges. Scoring uses one worker with one CPU and retains the evaluators' child timeouts. A two-hour wall clock limit bounds the batch. Docker sees only a read-only staged copy of the completions file. The host runner receives JSONL over stdout and commits it to the private output directory after Docker succeeds.
+Docker uses UID/GID 65534, no network, a read-only root filesystem, a 64 MiB tmpfs, 4 GiB RAM with no additional swap, a 64 PID limit, dropped capabilities and no new privileges. Scoring uses one worker with up to four CPUs and retains the evaluators' child timeouts. A two-hour wall clock limit bounds the batch. Docker sees only a read-only staged copy of the completions file. The host runner receives JSONL over stdout and commits it to the private output directory after Docker succeeds.
 
 ## Reproduce the parity check
 
