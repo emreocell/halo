@@ -1,0 +1,76 @@
+{
+  "cua_documented_new_env_pass": {
+    "n": 307,
+    "unpaired": {
+      "a": 0,
+      "b": 0
+    },
+    "samples": {
+      "a": 3,
+      "b": 3
+    },
+    "mean_a": 0.5548317046688382,
+    "mean_b": 0.6210640608034744,
+    "difference": 0.06623235613463627,
+    "ci95": [
+      0.028769624298282517,
+      0.10369508797099002
+    ],
+    "b_better": 79,
+    "a_better": 45,
+    "test": "sign_and_permutation",
+    "p": 0.0007089807291870254,
+    "sign_p": 0.002888242668470822,
+    "permutation": "exact",
+    "permutation_resamples": 100000,
+    "cluster_p": {
+      "api": {
+        "clusters": 51,
+        "p": 0.022519448823004495,
+        "permutation": "exact"
+      },
+      "update": {
+        "clusters": 144,
+        "p": 0.004161320366757041,
+        "permutation": "exact"
+      }
+    }
+  },
+  "cua_documented_upass": {
+    "n": 307,
+    "unpaired": {
+      "a": 0,
+      "b": 0
+    },
+    "samples": {
+      "a": 3,
+      "b": 3
+    },
+    "mean_a": 0.41368078175895767,
+    "mean_b": 0.5635179153094463,
+    "difference": 0.1498371335504886,
+    "ci95": [
+      0.10894784035467384,
+      0.19072642674630338
+    ],
+    "b_better": 112,
+    "a_better": 35,
+    "test": "sign_and_permutation",
+    "p": 3.092030333559623e-12,
+    "sign_p": 1.3652082593637387e-10,
+    "permutation": "exact",
+    "permutation_resamples": 100000,
+    "cluster_p": {
+      "api": {
+        "clusters": 51,
+        "p": 9.045470505952835e-08,
+        "permutation": "exact"
+      },
+      "update": {
+        "clusters": 144,
+        "p": 2.731129114544503e-09,
+        "permutation": "exact"
+      }
+    }
+  }
+}

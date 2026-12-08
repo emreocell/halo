@@ -1,0 +1,3 @@
+metric                              n  k a/b       a       b   b - a  95% CI           test                        p
+cua_documented_new_env_pass       307    3/3   0.573   0.547  -0.026  [-0.055, +0.003] sign_and_permutation   0.0915  api 0.1399 (51)  update 0.1075 (144)
+cua_documented_upass              307    3/3   0.441   0.422  -0.018  [-0.048, +0.011] sign_and_permutation   0.2451  api 0.2296 (51)  update 0.2584 (144)

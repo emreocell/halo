@@ -1,0 +1,66 @@
+Docs over Priors: evaluation artifacts
+=======================================
+
+Small result files behind the numbers in the writeup and the submission manifest.
+Model: rc-next2 (LoRA on mistralai/Ministral-3-8B-Instruct-2512-BF16). Seed 42 is the
+shipped adapter; seed 43 is the control. Metric: CodeUpdateArena documented UPass
+(the answer passes under the new API and fails under the old one), TEST half,
+307 items x 3 sampling seeds (0 1 2) = 921 samples per model.
+Paired tests are clustered by API (51 APIs on TEST, 54 on DEV); a printed p of
+0.0000 means p < 1e-4.
+
+round3_REPORT.md
+    Round-3 report (NVIDIA Brev H100, Dec 7-8 2026): candidates C1 and C2, gate
+    table, selection outcome (nothing selected, rc-next2 ships unchanged) and the
+    report-only second looks. Host names and private paths removed.
+round3_PREREG.md
+    Round-3 pre-registration with amendments A1-A4 and the A1.3 outcome note,
+    timestamped before the data each amendment governs. Host names and private
+    paths removed.
+
+judge_h100/   Judge command on one H100 (Brev), public halo:hopper-1.3.0 image,
+              base and adapters in the same job queue, adapters as local folders
+              (the "model" field shows the folder they were mounted at).
+    summary_base_test_s0-2.json            base: 389/921 = 42.24 (sd 0.75)
+    summary_rc-next2-s42_test_s0-2.json    seed 42: 514/921 = 55.81 (sd 1.54)
+    summary_rc-next2-s43_test_s0-2.json    seed 43: 500/921 = 54.29 (sd 2.12)
+    paired_base_vs_s42.txt                 base vs seed 42, paired
+    paired_base_vs_s43.txt                 base vs seed 43, paired
+    paired_h200base_vs_h100base.txt        stored H200 base run vs H100 base run
+    paired_h200s42_vs_h100s42.txt          stored H200 seed-42 run vs H100 seed-42 run
+    summary_hub_s42_test_s0.json           the published adapter loaded by Hub id
+                                           (emreocell/docs-over-priors-ministral3-8b-lora,
+                                           revision fcbb57a6), seed 0 only: 173/307 = 56.35,
+                                           the same count as the local-folder seed-0 run
+
+judge_h200/   The earlier judge-command run on one H200 (Modal), same command.
+    base-test-s012-summary.json            base: 406/921 = 44.08
+    rcnext2-s42-test-s012-summary.json     seed 42: 519/921 = 56.4
+    paired_test_judgebase_vs_rcnext2.txt   base vs seed 42, both from this run (+ .json)
+    paired_test.txt                        two cross-run comparisons: an earlier base
+                                           sample (41.4) vs seed 42, and the previous
+                                           candidate rc-next seed 42 vs rc-next2 seed 42
+    paired_test_base_vs_rcnext2.json       first comparison above, full output
+    paired_test_rcnext-s42_vs_rcnext2.json second comparison above, full output
+
+selection/    Round-3 selection inputs and decision (CUA DEV, 328 items x 3 seeds = 984).
+    DECISION.json                          the stage-1 decision record
+    rule1_brev-c1-s42.json                 selection rule 1 (as amended in A3) for C1
+    rule1_brev-c2-s42.json                 the same for C2 (not eligible: failed a gate)
+    cua_base_vs_rc-next2-s42.json          paired CUA DEV, base vs seed 42
+    cua_c1-s42_vs_rc-next2-s42.json        paired CUA DEV, C1 vs seed 42
+    cua_c2-s42_vs_rc-next2-s42.json        paired CUA DEV, C2 vs seed 42
+
+limits_gates/
+    limits_brev.json                       gate limits re-anchored on the Brev base run
+                                           (written before any candidate was sampled)
+    gates_brev-c1-s42.json                 every gate for C1
+    gates_brev-c2-s42.json                 every gate for C2
+
+untouched_h100/
+    results.json                           second run of the untouched safety set on
+                                           Brev (300 prompts x code and plain system
+                                           prompts; counts and exact McNemar tests only,
+                                           no model outputs)
+
+Not included: model completions and the injection evaluation set.

@@ -1,0 +1,10 @@
+== base -> rc-next2 s42 (TEST, judge run)  a=final-recipe/evals/completions_base.jsonl
+metric                              n  k a/b       a       b   b - a  95% CI           test                        p
+cua_documented_new_env_pass       307    3/3   0.555   0.621  +0.066  [+0.029, +0.104] sign_and_permutation   0.0007  api 0.0225 (51)  update 0.0042 (144)
+cua_documented_upass              307    3/3   0.414   0.564  +0.150  [+0.109, +0.191] sign_and_permutation   0.0000  api 0.0000 (51)  update 0.0000 (144)
+exit 0
+== rc-next s42 -> rc-next2 s42 (TEST, judge run)  a=rc-next-train/modal/completions_cua-test.jsonl
+metric                              n  k a/b       a       b   b - a  95% CI           test                        p
+cua_documented_new_env_pass       307    3/3   0.611   0.621  +0.010  [-0.017, +0.036] sign_and_permutation   0.5246  api 0.5496 (51)  update 0.5309 (144)
+cua_documented_upass              307    3/3   0.541   0.564  +0.023  [-0.004, +0.050] sign_and_permutation   0.1149  api 0.1998 (51)  update 0.1244 (144)
+exit 0

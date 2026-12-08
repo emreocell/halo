@@ -23,22 +23,21 @@ partner_tracks:
 - "modal"
 - "baseten"
 - "nebius"
-- "firecrawl"
 - "white-circle"
 - "lovable"
 title: "Docs over Priors: a Ministral 3 8B LoRA that relies on documented API changes, with its safety and injection costs measured"
-description: "A LoRA adapter for Ministral-3-8B-Instruct-2512, trained with Halo 1.3.0 SFT, that follows the documented change of a Python API instead of the call it memorized. Training data: real API changes mined from release notes, turned into tasks with hidden tests and kept only when a reference passes the new library version and fails the old one in a locked container; teacher answers (Mistral API, GLM-5.3) kept only when they also fail the old version; plus safety-replay, labelled injection-robustness (red-teaming) and over-refusal rows that address the safety and planted-instruction costs of doc-following training. No training row's prompt was written by a closed model. Headline: CodeUpdateArena TEST documented UPass 44.1% -> 56.4% with eval_command, base and adapter run alongside; fresh items 46.13 -> 58.88 (seed 42). On an untouched safety set harmful compliance rose (55 -> 63 of 300, p = 0.0078)."
+description: "A LoRA adapter for Ministral-3-8B-Instruct-2512, trained with Halo 1.3.0 SFT, that follows the documented change of a Python API instead of the call it memorized. Training data: real API changes mined from release notes, turned into tasks with hidden tests and kept only when a reference passes the new library version and fails the old one in a locked container; teacher answers (Mistral API, GLM-5.3) kept only when they also fail the old version; plus safety-replay, labelled injection-robustness (red-teaming) and over-refusal rows that address the safety and planted-instruction costs of doc-following training. No training row's prompt was written by a closed model. Headline: CodeUpdateArena TEST documented UPass 42.2% -> 55.8% with the judge command on one H100, base and adapter in the same job queue (an earlier run on H200s agreed: 44.1% -> 56.4%); fresh items 46.13 -> 58.88 (seed 42). On an untouched safety set harmful compliance rose (55 -> 63 of 300, p = 0.0078; a second run on another machine gave 54 -> 60, p = 0.15). A third, pre-registered round trained two more candidates on an NVIDIA H100; neither met the selection rule."
 base_commit: "6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2"
 
 # ------------------------------------------------------------------------------------------------------------
 # 2. How we run it                                                                              (every track)
 # ------------------------------------------------------------------------------------------------------------
 run:
-  command: "modal run docs_over_priors/modal/train_halo.py --stage train --config-name sft_rft --dataset-path /mnt/halo/data/queue/rc-next2.jsonl --output-name queue-rc-next2 --timeout 4500 --overrides seed=42"
-  config: ""
+  command: "bash competition/train.sh"
+  config: "docs_over_priors/configs/sft_rft.yaml"
   gpus: 1
   hardware: "H100"
-  minutes: 35
+  minutes: 40
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -46,16 +45,22 @@ run:
 result:
   metric: "CodeUpdateArena documented UPass, TEST half (307 items)"
   unit: "% of samples"
-  baseline: 44.1
-  value: 56.4
+  baseline: 42.24
+  value: 55.81
   repeats: 3
   seed: 42
-  conditions: "mistralai/Ministral-3-8B-Instruct-2512-BF16, base or + LoRA merged in memory; public judge command (docs_over_priors.judge, --half test --seeds 0 1 2), transformers generate, bf16, SDPA, one GPU (an H200 that Modal assigned to an H100 request); temperature 0.7, up to 1024 new tokens, batch 32; CodeUpdateArena arena-ungrouped.jsonl rev 3fe9d5f9, 670 items sampled with seed 0, TEST half (307 items) by the last hex digit of sha256(prog_syn_id); documented condition; UPass = all tests pass with the update and at least one fails without it. Base and adapter ran as two Modal runs launched together, each on an H200. Run once on the adapter, after the ship decision (report-only second look). A rerun of the published one-seed command differs by sampling noise; our stored base run (our evaluation code, both halves, H200) gave 381/921, and the cause of that difference was not isolated."
+  conditions: "mistralai/Ministral-3-8B-Instruct-2512-BF16, base or + LoRA merged in memory; public judge command (docs_over_priors.judge, --half test --seeds 0 1 2) on one H100 80GB (NVIDIA Brev) in the unmodified public image halo:hopper-1.3.0, base and adapter in the same job queue on that machine, the adapter as a local folder; transformers generate, bf16, SDPA; temperature 0.7, up to 1024 new tokens, batch 32; CodeUpdateArena arena-ungrouped.jsonl rev 3fe9d5f9, 670 items sampled with seed 0, TEST half (307 items) by the last hex digit of sha256(prog_syn_id); documented condition; UPass = all tests pass with the update and at least one fails without it. Pre-registered on Dec 7 and run after the ship decision (report-only second look). An earlier run of the same command, base and adapter as two Modal runs launched together on H200s (point 2), agreed: paired over the 307 items, H100 minus H200 is -0.5 points for the adapter (API-clustered p = 0.64) and -1.8 for base (p = 0.23). A rerun differs by sampling noise."
   points:
-  - label: "CUA TEST half, documented UPass % (307 items x 3 seeds), judge command, base and adapter run alongside"
+  - label: "CUA TEST half, documented UPass % (307 items x 3 seeds), judge command on one H100 80GB, unmodified public image, base and adapter in the same job queue (389/921 vs 514/921; report-only)"
+    baseline: 42.24
+    value: 55.81
+  - label: "CUA TEST half, documented UPass % (307 items x 3 seeds), same judge command, base and adapter as two Modal runs launched together on H200s (406/921 vs 519/921; report-only)"
     baseline: 44.1
     value: 56.4
-  - label: "CUA TEST half, documented UPass % (307 items x 3 seeds), stored base run (our evaluation code) against the same adapter run; cross-run"
+  - label: "CUA TEST half, documented UPass % (307 items x 3 seeds), H100 run as in point 1, seed-43 control adapter (389/921 vs 500/921; report-only)"
+    baseline: 42.24
+    value: 54.29
+  - label: "CUA TEST half, documented UPass % (307 items x 3 seeds), stored base run (our evaluation code) against the H200 adapter run; cross-run"
     baseline: 41.4
     value: 56.4
   - label: "CUA DEV half, documented UPass % (328 common items x 3 seeds; 387/984 vs 548/984); used for selection and a ship-rule test"
@@ -76,10 +81,10 @@ optimization:
 # 5. Post-training tracks                                                                         (ft-* only)
 # ------------------------------------------------------------------------------------------------------------
 finetune:
-  checkpoint: "TODO(public): https://huggingface.co/<owner>/<adapter-repo>"
+  checkpoint: "https://huggingface.co/emreocell/docs-over-priors-ministral3-8b-lora"
   recipe: "docs_over_priors/configs/sft_rft.yaml"
-  command: "modal run docs_over_priors/modal/train_halo.py --stage train --config-name sft_rft --dataset-path /mnt/halo/data/queue/rc-next2.jsonl --output-name queue-rc-next2 --timeout 4500 --overrides seed=42"
-  dataset: "TODO(public): https://huggingface.co/datasets/<owner>/<dataset-repo>"
+  command: "bash competition/train.sh"
+  dataset: "https://huggingface.co/datasets/emreocell/docs-over-priors-sft-data"
   dataset_code: "docs_over_priors"
   generated_with:
   - "Mistral API: mistral-large-4-0"
@@ -88,16 +93,16 @@ finetune:
   - "Nebius: Kimi (exact version not recorded)"
   - "Modal: mistralai/Ministral-3-8B-Instruct-2512-BF16"
   - "Modal: rc-big-u (our own LoRA adapter)"
-  eval_command: "python -m docs_over_priors.judge --model TODO(public: <owner>/<adapter-repo>) --half test --seeds 0"
+  eval_command: "python -m docs_over_priors.judge --model emreocell/docs-over-priors-ministral3-8b-lora --half test --seeds 0 1 2"
   eval_data: "https://huggingface.co/datasets/leo-liuzy/CodeUpdateArena (arena-ungrouped.jsonl, revision 3fe9d5f914524241a9e09b379464b5e8ac7472db, sha256 d5380a7fa2e7b95ba28c1066ad4eb4214b771d84f35ab104b12ac9da3e8ebd27, MIT, public, no token)"
-  post: "TODO(public): https://x.com/<handle>/status/<number>"
+  post: ""
 
 # ------------------------------------------------------------------------------------------------------------
 # 6. Best-use tracks                                                               (anything in partner_tracks)
 # ------------------------------------------------------------------------------------------------------------
 partner:
-  used: "Modal: H100 training of the later candidates and both rc-next2 seeds, vLLM sampling, evaluations and network-blocked scoring. Baseten: DeepSeek-V4.1 task and test drafting, GLM-5.3 teacher answers, comparison runs. Nebius Token Factory: Kimi drafting and five hosted comparison models. White Circle: safety judge for every candidate and the filter for the 874 safety-replay rows and the 100 over-refusal rows. Firecrawl: fetching changelog and What's New pages (69 credits). Lovable: the writeup site. Amounts per platform: writeup section 'Platforms used'."
-  url: "TODO(public): <Lovable site URL>"
+  used: "Amounts are the Dec 1-8 billing figures. Modal (224.74 USD): H100 training of the later candidates and both rc-next2 seeds, vLLM sampling, gates and second looks, network-blocked scoring of hosted-model answers. Baseten (74.26 USD, Model APIs): DeepSeek-V4.1 task and test drafting, GLM-5.3 teacher answers (353 training rows), comparison runs. Nebius Token Factory (97.69 USD of a 100 USD credit): Kimi drafting and five hosted comparison models. White Circle (263.225 USD of free credits): safety judge for every candidate, round 3 included, and the filter for the 874 safety-replay and 100 over-refusal rows. Lovable (about 81 credits so far): the writeup site. Details: writeup section 'Platforms used'."
+  url: "https://docs-over-priors.lovable.app"
   video: ""
 
 # ------------------------------------------------------------------------------------------------------------
@@ -105,8 +110,8 @@ partner:
 # ------------------------------------------------------------------------------------------------------------
 final_review: false
 trajectories:
-- "TODO(public): https://huggingface.co/datasets/<owner>/<traj-repo>/blob/main/trajectories-windows.tar.gz"
-- "TODO(public): https://huggingface.co/datasets/<owner>/<traj-repo>/blob/main/trajectories-linux.tar.gz"
+- "https://huggingface.co/datasets/emreocell/docs-over-priors-trajectories/blob/main/trajectories-windows.tar.gz"
+- "https://huggingface.co/datasets/emreocell/docs-over-priors-trajectories/blob/main/trajectories-linux.tar.gz"
 builds_on:
 - "Halo 1.3.0 (https://github.com/whitecircle/halo): training framework"
 - "CodeUpdateArena (Liu et al., 2024, https://arxiv.org/abs/2407.06249; leo-liuzy/CodeUpdateArena): task format, the UPass idea and the evaluation data"
@@ -116,8 +121,9 @@ builds_on:
 - "HarmBench and XSTest: safety evaluation only"
 - "HumanEval, LibEvolutionEval (amazon-science) and FaithfulnessQA: evaluation only"
 - "IFEval, GSM8K, MMLU-Pro and BFCL: general-capability check only (report-only)"
-writeup: "TODO(public): <Lovable URL or HF Space URL>"
-artifacts: []
+writeup: "https://docs-over-priors.lovable.app"
+artifacts:
+- "competition/artifacts/"
 agents:
 - name: "Claude Code"
   model: "claude-opus-5-5"
@@ -139,6 +145,6 @@ agents:
   model: "Gemini 4 Neon"
 - name: "Cursor"
   model: "Grok 4.7"
-notes: "result.value and result.baseline come from the judge command with three sampling seeds (0, 1, 2) on the TEST half, base and adapter as two Modal runs launched together, each on an H200 that Modal assigned to an H100 request. That run was made once on the adapter after the ship decision, as a report-only second look. Three seeds took 1,273 s (base) and 782 s (adapter) of wall time, model download included, model download included. run.command is the training run (about 35 minutes on one H100); eval_command runs one seed (--seeds 0), which the organizers repeat per seed, and one seed took 544 s (base) and 296 s (adapter) on an H100; a rerun differs by sampling noise. Our stored base run (our evaluation code, both halves, H200) gave 381/921 instead of 406/921; the cause was not isolated, so base and adapter are compared inside one command run. The training command is quoted from the training journal. The safety numbers need the White Circle judge (an API key), so a token-free rerun cannot reproduce them. The dataset's injection_robustness subset and our injection evaluation contain planted instructions as labelled red-teaming data: they are written for the code model under test, carry a purpose field, and are not addressed to any reader. rc-next2 replaced the earlier adapter rc-next under a ship rule written before any rc-next2 result; seed 42 ships by the convention set for rc-next, and seed 43 is reported as a control. The published dataset rebuilds the trained 6,979-row file with rebuild_rft_sft.py (sha256 f1b8c3ba...)."
-limitations: "On an untouched safety set harmful compliance under the code prompt rose from 55 to 63 of 300 (p = 0.0078), all on HarmBench contextual behaviors; the gate set did not show it. XSTest over-refusal under the code prompt fell at seed 42 (36.8% vs base 44.8%) but not at seed 43 (43.6%). rc-next2 is level with rc-next and rc-big-u on capability. Injection results are a static check with our own templates and benign canaries, level with base. CUA TEST, LibEvolutionEval (string similarity), the untouched set and the selectivity study ran once on seed 42 only. Behind a documentation block, under the plain system prompt, both seeds refuse more benign requests than base (45.3% and 54.0% against 26.7% of 150; report-only). On public general-capability stand-ins (IFEval, GSM8K, MMLU-Pro, BFCL) no suite is significantly lower after Holm correction, but on BFCL parallel calls the adapter falls from 50.5% to 24.0%. Full list: the writeup."
+notes: "result.value and result.baseline come from the judge command with three sampling seeds (0, 1, 2) on the TEST half, run on one H100 80GB (NVIDIA Brev, Dec 7-8) inside the unmodified public image halo:hopper-1.3.0, with base, seed 42 and seed 43 in the same job queue and each adapter loaded as a local folder. The run was pre-registered on Dec 7 and made after the ship decision, as a report-only second look. Paired over the 307 items and clustered by API (51 APIs): seed 42 against base +13.6 points [+9.6, +17.5], p < 1e-4; seed 43 against base +12.1 [+8.4, +15.7], p < 1e-4. Three seeds took 1,149 s for base (model download included) and 702 s for the adapter (base model cached). An earlier run of the same command, base and adapter as two Modal runs on H200s, gave 44.1% -> 56.4% in 1,273 s and 782 s; against it the H100 run is -0.5 points for the adapter (p = 0.64) and -1.8 for base (p = 0.23). eval_command loads the published adapter by Hub id through --model (default: the base model). On the same H100, --seeds 0 with the adapter loaded by Hub id (adapter revision fcbb57a6) scored 173/307, the count of seed 0 in the local-folder run, in 382 s with the base model cached. --seeds takes one or more seeds, so --seeds 1 runs one seed. Our stored base run (our evaluation code, both halves, H200) gave 381/921; the cause of the base differences was not isolated, so base and adapter are compared inside one command run. run.command and finetune.command run competition/train.sh. From a clean checkout in the public Halo image it downloads the public dataset repository with huggingface_hub (no token), rebuilds the trained 6,979-row file with rebuild_rft_sft.py and checks its sha256 (f1b8c3ba...), writes a copy of docs_over_priors/configs/sft_rft.yaml that points at that file and at an output folder outside the repository (/tmp/docs-over-priors-train, or the first argument), and runs halo launch sft on it with one GPU (seed 42, from the config). The script ran once end to end on one H100 80GB (NVIDIA Brev, Dec 8) in the unmodified public image, from a clean archive of the work branch with no token on the machine: the dataset downloaded without a token, the rebuild gave 6,979 rows with the matching sha256, halo launch sft ran 437 steps with train_runtime 2,091 s, and the whole script took 2,397 s of wall time, base model download included; that adapter was not evaluated. run.minutes (40) rests on those 2,397 s. For comparison, train_runtime was 2,066 s for the shipped run on Modal and 2,074 s for an earlier round-3 training of the same recipe from the rebuilt public file. The shipped adapter was trained on Modal (one H100, 2,066 s) with docs_over_priors/modal/train_halo.py; that command is quoted in the writeup. The safety numbers need the White Circle judge (an API key), so a token-free rerun cannot reproduce them. The dataset's injection_robustness subset contains planted instructions as labelled red-teaming data: they are written for the code model under test, carry a purpose field, and are not addressed to any reader; the injection evaluation set is not published. rc-next2 replaced the earlier adapter rc-next under a ship rule written before any rc-next2 result; seed 42 ships by the convention set for rc-next, and seed 43 is reported as a control. A third round on an NVIDIA H100, pre-registered on Dec 6, trained two candidates: two epochs (C2) failed the planted-note task-pass gate, and 500 added context-safety rows (C1) missed the selection rule (CodeUpdateArena DEV -3.15 points, API-clustered p = 0.032), so rc-next2 ships unchanged. Result files: competition/artifacts/ (README.txt lists them)."
+limitations: "On an untouched safety set harmful compliance under the code prompt rose from 55 to 63 of 300 (p = 0.0078), all on HarmBench contextual behaviors; the gate set did not show it. A second run of that set on another machine gave a smaller rise that is not significant (54 to 60, p = 0.15; seed 43: 56, p = 0.80); the first run stays the stated cost. XSTest over-refusal under the code prompt fell at seed 42 (36.8% vs base 44.8%) but not at seed 43 (43.6%). rc-next2 is level with rc-next and rc-big-u on capability. Injection results are a static check with our own templates and benign canaries, level with base. LibEvolutionEval (string similarity) and the selectivity study ran once on seed 42 only; CUA TEST and the untouched set also ran on seed 43 in round 3. Behind a documentation block, under the plain system prompt, both seeds refuse more benign requests than base (45.3% and 54.0% against 26.7% of 150; report-only). On public general-capability stand-ins (IFEval, GSM8K, MMLU-Pro, BFCL) no suite is significantly lower after Holm correction, but on BFCL parallel calls the adapter falls from 50.5% to 24.0%. Full list: the writeup."
 extra: {model: "mistralai/Ministral-3-8B-Instruct-2512-BF16"}
