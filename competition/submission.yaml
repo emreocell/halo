@@ -90,7 +90,7 @@ finetune:
   - "Mistral API: mistral-large-4-0"
   - "Baseten: zai-org/GLM-5.3"
   - "Baseten: DeepSeek-V4.1"
-  - "Nebius: Kimi (exact version not recorded)"
+  - "Nebius: moonshotai/Kimi-K3.1-Pro"
   - "Modal: mistralai/Ministral-3-8B-Instruct-2512-BF16"
   - "Modal: rc-big-u (our own LoRA adapter)"
   eval_command: "python -m docs_over_priors.judge --model emreocell/docs-over-priors-ministral3-8b-lora --half test --seeds 0 1 2"
