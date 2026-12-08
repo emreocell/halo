@@ -95,7 +95,7 @@ finetune:
   - "Modal: rc-big-u (our own LoRA adapter)"
   eval_command: "python -m docs_over_priors.judge --model emreocell/docs-over-priors-ministral3-8b-lora --half test --seeds 0 1 2"
   eval_data: "https://huggingface.co/datasets/leo-liuzy/CodeUpdateArena (arena-ungrouped.jsonl, revision 3fe9d5f914524241a9e09b379464b5e8ac7472db, sha256 d5380a7fa2e7b95ba28c1066ad4eb4214b771d84f35ab104b12ac9da3e8ebd27, MIT, public, no token)"
-  post: ""
+  post: "https://x.com/emreocell1219/status/2130099853023678877"
 
 # ------------------------------------------------------------------------------------------------------------
 # 6. Best-use tracks                                                               (anything in partner_tracks)
