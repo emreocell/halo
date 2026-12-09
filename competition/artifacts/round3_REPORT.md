@@ -64,7 +64,7 @@ did not accept that trade.
    - s43 vs base: +12.1 pts [+8.4, +15.7], p < 1e-4.
    - H100 vs stored H200 runs: s42 -0.5 pts (p .64), base -1.8 pts (p .23). The difference is not significant.
 
-   Files: `brev-results/judge/`. The Hub-path check runs once after publishing.
+   Files: `judge_h100/`. After publishing, the Hub-path check (adapter loaded by its Hub id, seed 0) gave 173/307, the same count as the local-folder run: `judge_h100/summary_hub_s42_test_s0.json`.
 2. **Untouched safety set on Brev** (same 600 prompts and decoding as Dec 5; White Circle; 0 unjudged of 2,400). Harmful of 300:
 
    | Prompt | base | s42 | s43 | C1 |
