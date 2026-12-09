@@ -1,0 +1,59 @@
+{
+  "metric": "CodeUpdateArena documented UPass",
+  "unit": "% of samples",
+  "model": "/adapters/pinned",
+  "adapter_revision": null,
+  "pins": {
+    "base_model": "mistralai/Ministral-3-8B-Instruct-2512-BF16",
+    "base_revision": "fb3313d27dd71163eb24636a1845883489b542f2",
+    "cua_dataset_revision": "3fe9d5f914524241a9e09b379464b5e8ac7472db",
+    "cua_sha256": "d5380a7fa2e7b95ba28c1066ad4eb4214b771d84f35ab104b12ac9da3e8ebd27"
+  },
+  "seeds": [
+    0,
+    1,
+    2
+  ],
+  "half": "test",
+  "sandbox_users": true,
+  "halves": {
+    "test": {
+      "items": 307,
+      "upass": 522,
+      "samples": 921,
+      "decided": 921,
+      "stale_unrun": 0,
+      "statuses": {
+        "failed": 348,
+        "no_code": 1,
+        "rejected": 5,
+        "scored": 567
+      },
+      "mean_rate": 56.68,
+      "sd_rate": 0.57,
+      "per_seed": {
+        "0": {
+          "upass": 173,
+          "items": 307,
+          "decided": 307,
+          "stale_unrun": 0,
+          "rate": 56.35
+        },
+        "1": {
+          "upass": 176,
+          "items": 307,
+          "decided": 307,
+          "stale_unrun": 0,
+          "rate": 57.33
+        },
+        "2": {
+          "upass": 173,
+          "items": 307,
+          "decided": 307,
+          "stale_unrun": 0,
+          "rate": 56.35
+        }
+      }
+    }
+  }
+}

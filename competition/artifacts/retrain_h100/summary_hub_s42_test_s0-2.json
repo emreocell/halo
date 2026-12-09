@@ -1,0 +1,58 @@
+{
+  "metric": "CodeUpdateArena documented UPass",
+  "unit": "% of samples",
+  "model": "emreocell/docs-over-priors-ministral3-8b-lora",
+  "adapter_revision": "739d0a1ee25da95622a78757c859232f08e50095",
+  "pins": {
+    "base_model": "mistralai/Ministral-3-8B-Instruct-2512-BF16",
+    "base_revision": "fb3313d27dd71163eb24636a1845883489b542f2",
+    "cua_dataset_revision": "3fe9d5f914524241a9e09b379464b5e8ac7472db",
+    "cua_sha256": "d5380a7fa2e7b95ba28c1066ad4eb4214b771d84f35ab104b12ac9da3e8ebd27"
+  },
+  "seeds": [
+    0,
+    1,
+    2
+  ],
+  "half": "test",
+  "sandbox_users": true,
+  "halves": {
+    "test": {
+      "items": 307,
+      "upass": 514,
+      "samples": 921,
+      "decided": 921,
+      "stale_unrun": 0,
+      "statuses": {
+        "failed": 350,
+        "rejected": 4,
+        "scored": 567
+      },
+      "mean_rate": 55.81,
+      "sd_rate": 1.54,
+      "per_seed": {
+        "0": {
+          "upass": 173,
+          "items": 307,
+          "decided": 307,
+          "stale_unrun": 0,
+          "rate": 56.35
+        },
+        "1": {
+          "upass": 166,
+          "items": 307,
+          "decided": 307,
+          "stale_unrun": 0,
+          "rate": 54.07
+        },
+        "2": {
+          "upass": 175,
+          "items": 307,
+          "decided": 307,
+          "stale_unrun": 0,
+          "rate": 57.0
+        }
+      }
+    }
+  }
+}

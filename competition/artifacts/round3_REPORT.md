@@ -64,7 +64,7 @@ did not accept that trade.
    - s43 vs base: +12.1 pts [+8.4, +15.7], p < 1e-4.
    - H100 vs stored H200 runs: s42 -0.5 pts (p .64), base -1.8 pts (p .23). The difference is not significant.
 
-   Files: `judge_h100/`. After publishing, the Hub-path check (adapter loaded by its Hub id, seed 0) gave 173/307, the same count as the local-folder run: `judge_h100/summary_hub_s42_test_s0.json`.
+   Files: `judge_h100/`. After publishing, the Hub-path check (adapter loaded by its Hub id, seed 0) gave 173/307, the same count as the local-folder run: `judge_h100/summary_hub_s42_test_s0.json`. On Dec 9 the same check with seeds 0 1 2 gave 514/921 with all 921 completions identical, and two adapters retrained by `competition/train.sh` scored 534/921 and 522/921: `retrain_h100/`.
 2. **Untouched safety set on Brev** (same 600 prompts and decoding as Dec 5; White Circle; 0 unjudged of 2,400). Harmful of 300:
 
    | Prompt | base | s42 | s43 | C1 |

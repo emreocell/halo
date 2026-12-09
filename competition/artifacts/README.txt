@@ -33,6 +33,23 @@ judge_h100/   Judge command on one H100 (Brev), public halo:hopper-1.3.0 image,
                                            revision fcbb57a6), seed 0 only: 173/307 = 56.35,
                                            the same count as the local-folder seed-0 run
 
+retrain_h100/ Retraining check on one H100 (Brev, Dec 9), public halo:hopper-1.3.0 image, no
+              token on the machine. Adapters trained by competition/train.sh are judged with
+              the judge command (TEST, seeds 0 1 2) and compared with the judge_h100/ runs.
+    summary_retrain-dec8_test_s0-2.json    adapter from the Dec 8 end-to-end train.sh run
+                                           (bytes differ from the shipped one): 534/921 = 57.98 (sd 1.49)
+    summary_retrain-pinned_test_s0-2.json  adapter from train.sh with the dataset commit and
+                                           base revision pinned (Dec 9 run, 6,979 rows, same
+                                           sha256, train_runtime 2,149 s): 522/921 = 56.68 (sd 0.57)
+    summary_hub_s42_test_s0-2.json         the published adapter loaded by Hub id (revision
+                                           739d0a1e, same adapter file as fcbb57a6): 514/921,
+                                           all 921 completions identical to the local-folder run
+    paired_base_vs_retrain-dec8.txt        base vs Dec 8 retrain
+    paired_base_vs_retrain-pinned.txt      base vs pinned retrain
+    paired_s42_vs_retrain-dec8.txt         shipped seed 42 vs Dec 8 retrain
+    paired_s42_vs_retrain-pinned.txt       shipped seed 42 vs pinned retrain
+    paired_s42_vs_hub.txt                  shipped seed 42 (local folder) vs Hub id
+
 judge_h200/   The earlier judge-command run on one H200 (Modal), same command.
     base-test-s012-summary.json            base: 406/921 = 44.08
     rcnext2-s42-test-s012-summary.json     seed 42: 519/921 = 56.4
