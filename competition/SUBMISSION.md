@@ -63,6 +63,8 @@ Runs on one GPU in the unmodified public image, from the branch root, with no to
 
 - Untouched safety set, code prompt: harmful compliance 55 → 63 of 300 (p = 0.0078); a second run on another machine gave 54 → 60 (p = 0.15). The first stays the stated cost.
 - XSTest over-refusal (code prompt) fell at seed 42 (36.8% vs 44.8%) but not at seed 43 (43.6%).
+- Behind a documentation block, under the plain system prompt, both seeds refuse more benign requests than base (45.3% and 54.0% against 26.7% of 150; report-only).
+- General-capability stand-ins (IFEval, GSM8K, MMLU-Pro, BFCL): no suite significantly lower after Holm correction, but BFCL parallel calls fall from 50.5% to 24.0%.
 - Level with our earlier adapters on capability; injection results come from a static check with our own templates.
 - Safety numbers need the White Circle judge (an API key). Full list: https://docs-over-priors.lovable.app.
 

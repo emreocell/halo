@@ -120,7 +120,7 @@ Model outputs
 
 Open items, stated as limits
 
-- The exact Kimi version used for drafts was not recorded (the K3 and K3.1-Pro licences are MIT-style).
+- Kimi drafts used `moonshotai/Kimi-K3.1-Pro`, the model id set in the drafting code; the served build was not checked in the provider's logs. Its licence is MIT-style.
 - The DeepSeek-V4.1 model page returned 401 when checked, so its licence is unverified (DeepSeek-V4-Flash is MIT).
 - Whether the NumPy, SciPy and pandas code licences also cover their documentation is unconfirmed.
 - Whether our Mistral API key falls under the Commercial Terms (account tier) was not confirmed.
@@ -353,7 +353,7 @@ The Apache-2.0 licence of this dataset covers our own contribution only. The mat
 Model outputs: under the Mistral Commercial Terms §3.1 the customer owns all output, and the only training limit concerns image outputs; the GLM-5.3 Licence is MIT-style, keeps its notice and does not restrict outputs; on Baseten, outputs are customer content and the model licence governs; under the Nebius Token Factory terms §10(b) the customer owns outputs.
 
 Open items, stated as limits:
-- The exact Kimi version used for drafts was not recorded (the K3 and K3.1-Pro licences are MIT-style).
+- Kimi drafts used `moonshotai/Kimi-K3.1-Pro`, the model id set in the drafting code; the served build was not checked in the provider's logs. Its licence is MIT-style.
 - The DeepSeek-V4.1 model page returned 401 when checked, so its licence is unverified (DeepSeek-V4-Flash is MIT).
 - Whether the NumPy, SciPy and pandas code licences also cover their documentation is unconfirmed.
 - Whether our Mistral API key falls under the Commercial Terms (account tier) was not confirmed.

@@ -613,7 +613,7 @@ DRAFT10_STATEMENTS = (
     "| CPython NEWS and What's New text | real-change rows | PSF License v2 |",
     "Model outputs: under the Mistral Commercial Terms",
     "Open items, stated as limits",
-    "- The exact Kimi version used for drafts was not recorded",
+    "- Kimi drafts used `moonshotai/Kimi-K3.1-Pro`, the model id set in the drafting code",
     "- The DeepSeek-V4.1 model page returned 401 when checked, so its licence is unverified",
     "## Provenance\n",
     "`mistral-large-4-0` through the Mistral API, and `zai-org/GLM-5.3` through Baseten",
