@@ -77,7 +77,7 @@ did not accept that trade.
    `brev-results/untouched/results.json`.
 3. **Training-command rehearsal.** The shipped recipe (`sft_rft`, seed 42), trained from the public rebuilt dataset file
    (sha f1b8c3ba, byte-identical to the training file) in the public Halo image on the H100: train_runtime 2,074 s, 437 steps.
-   The shipped run took 2,066 s. The adapter was not evaluated.
+   The shipped run took 2,066 s. The adapter was not evaluated; two later `competition/train.sh` adapters were (Dec 9, `retrain_h100/`).
 
 ## Cost and state
 

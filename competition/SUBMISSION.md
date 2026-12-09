@@ -31,7 +31,7 @@ CodeUpdateArena documented UPass, TEST half (307 items, sampling seeds 0, 1, 2),
 
 ## How to reproduce
 
-Training (`run.command`, one H100, about 40 minutes): downloads the public dataset (no token), rebuilds the 6,979-row file, checks its sha256 and runs `halo launch sft` with seed 42. Run twice end to end on a Brev H100 (Dec 8, 2,397 s wall; Dec 9 with the dataset and base revisions pinned): the two adapters scored 58.0% and 56.7% on TEST, level with the shipped 55.8% (API-clustered p = 0.12, 0.55). Loaded by Hub id, the published adapter gave the same 921 completions as the local folder.
+Training (`run.command`, one H100, about 40 minutes): downloads the public dataset (no token), rebuilds the 6,979-row file, checks its sha256 and runs `halo launch sft` with seed 42. Run twice end to end on a Brev H100 (Dec 8, 2,397 s wall; Dec 9 with the dataset and base revisions pinned): the two adapters scored 58.0% and 56.7% on TEST, level with the shipped 55.8% (API-clustered p = 0.12, 0.55).
 
 ```bash
 bash competition/train.sh
@@ -49,7 +49,7 @@ Evaluation (`finetune.eval_command`; base: the same with `--model mistralai/Mini
 python -m docs_over_priors.judge --model emreocell/docs-over-priors-ministral3-8b-lora --half test --seeds 0 1 2
 ```
 
-Runs on one GPU in the unmodified public image, from the branch root, with no token, install or upload. On the H100: base 1,149 s, adapter 702 s for three seeds. Loaded by Hub id, the adapter scored 173/307 on seed 0, the same count as the local-folder run (382 s). Result files: `competition/artifacts/` (`README.txt` lists them).
+Runs on one GPU in the unmodified public image, from the branch root, with no token, install or upload. On the H100: base 1,149 s, adapter 702 s for three seeds. Loaded by Hub id, the adapter gave 514/921 on three seeds, every completion identical to the local-folder run (718 s). Result files: `competition/artifacts/` (`README.txt` lists them).
 
 ## What it builds on
 
