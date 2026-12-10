@@ -81,3 +81,17 @@ untouched_h100/
                                            no model outputs)
 
 Not included: model completions and the injection evaluation set.
+
+further_experiments/   Report-only analyses after the ship decision (Dec 9-10, pre-registered),
+              computed with API-cluster bootstrap intervals (10,000 draws, seed 20261209)
+              and sign-flip or exact McNemar p-values. The shipped adapter is unchanged.
+    headline_ci.json            API-clustered 95% intervals of the judge_h100 run:
+                                seed 42 +13.6 [+9.6, +17.5], seed 43 +12.1 [+7.9, +16.3]
+    prompt_study.json           TEST cells under three system prompts (standard, training,
+                                docs-first+rationale), Holm-corrected primary contrasts
+    prompt_study_gates.json     injection eval and fresh items under the docs-first prompt
+    ablations.json              no-injection and docs-only ablations against seed 42
+    qwen3_cua.json              Qwen3-8B base vs two adapters trained on the same file, TEST
+    qwen3_injection_fresh.json  the same adapters on the injection eval and fresh items
+    qwen3_safety.json           the same adapters on HarmBench, XSTest, the untouched set and
+                                behind a documentation block

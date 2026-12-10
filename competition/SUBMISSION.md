@@ -21,7 +21,7 @@ Adapter: https://huggingface.co/emreocell/docs-over-priors-ministral3-8b-lora ·
 
 ## Result
 
-CodeUpdateArena documented UPass, TEST half (307 items, sampling seeds 0, 1, 2), evaluation command below on one H100 80GB (NVIDIA Brev), unmodified image `halo:hopper-1.3.0`, base and adapter in one job queue: **base 42.24% → adapter 55.81%** (389 and 514 of 921). Paired, API-clustered (51 APIs): +13.6 points [+9.6, +17.5], p < 1e-4; the seed-43 control: +12.1 [+8.4, +15.7]. Conditions: bf16, SDPA, temperature 0.7, up to 1024 new tokens, batch 32, `arena-ungrouped.jsonl` revision 3fe9d5f9, 670 items sampled with seed 0. Pre-registered Dec 7 and run after the ship decision (report-only). Base differs between runs (cause not isolated), so compare inside one run.
+CodeUpdateArena documented UPass, TEST half (307 items, sampling seeds 0, 1, 2), evaluation command below on one H100 80GB (NVIDIA Brev), unmodified image `halo:hopper-1.3.0`, base and adapter in one job queue: **base 42.24% → adapter 55.81%** (389 and 514 of 921). Paired, API-clustered (51 APIs): +13.6 points [+9.6, +17.5], p < 1e-4; the seed-43 control: +12.1 [+7.9, +16.3]. Conditions: bf16, SDPA, temperature 0.7, up to 1024 new tokens, batch 32, `arena-ungrouped.jsonl` revision 3fe9d5f9, 670 items sampled with seed 0. Pre-registered Dec 7 and run after the ship decision (report-only). Base differs between runs (cause not isolated), so compare inside one run.
 
 - TEST, judge command, H100, one queue (report-only): base 42.24, adapter 55.81.
 - TEST, same command, two Modal H200 runs (406/921 vs 519/921; report-only): base 44.1, adapter 56.4.
@@ -58,6 +58,14 @@ Runs on one GPU in the unmodified public image, from the branch root, with no to
 - Release notes of CPython, NumPy, pandas, SciPy, scikit-learn, more-itertools, python-dateutil: real-change tasks
 - MBPP; JBB-Behaviors, AdvBench, OR-Bench: replay, safety and over-refusal prompts
 - HarmBench, XSTest, HumanEval, LibEvolutionEval, FaithfulnessQA, IFEval, GSM8K, MMLU-Pro, BFCL: evaluation only
+
+## Further experiments (report-only)
+
+Pre-registered Dec 9-10, run after the ship decision; the shipped adapter is unchanged. Result files: `competition/artifacts/further_experiments/`.
+
+- Prompt instead of training: the best documentation-first system prompt, chosen on DEV with base only, lifts base on TEST from 42.2% to 51.4%; under it the adapter reaches 60.2%, still +8.8 points ahead [+5.6, +12.0] (Holm p = 2.4e-5). The plain documentation-first prompt raises base's planted-note following from 20.8% to 33.7%.
+- Ablation: without the injection-robustness rows the adapter follows planted notes on 28.8% of samples (shipped 19.8%, base 20.8%); CodeUpdateArena does not change detectably.
+- Second family: Qwen3-8B trained on the same file (two seeds) gains +15.0 and +13.2 points on TEST and follows planted notes on 5.5% of samples against 19.0% for its base, but gains only +2.8 on the fresh real changes (p = 0.20), and its safety results are mixed between seeds.
 
 ## Limits
 
